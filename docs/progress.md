@@ -3175,3 +3175,36 @@ passes 962 tests. Isolated Arch launcher/GUI and wheel install/CLI checks pass.
 Final artifacts include these notes; all shipped Python modules are compared
 with the checkout. No package was installed on the host. Physical validation
 remains deferred and the prepared wired retry has not run.
+
+### V3 re-pairing VM — 2026-11-28 (in progress)
+
+The V3 works over Bluetooth but not through its receiver. It has never touched
+Windows or Synapse, and the receiver last worked in the Nov 11 18:05 control
+test. Every later V3 test used the cable, and the wired code can send only
+normal/driver mode switches and the journaled side12 F24/original binding write.
+All runs recorded normal mode and unchanged saved state. Nothing sent was a
+pairing or radio command; the cause is unknown. No Linux-native pairing tool
+is known, so the owner chose a temporary Windows VM running Razer's standalone
+pairing utility (not Synapse), with the USB traffic captured so Gillete might
+pair natively later.
+
+Host prep done: the CI maintenance guard refused the update while the 14
+`actions.runner.*` services ran. With the owner's go-ahead, they were checked
+idle (no `Runner.Worker`) and stopped. Four orphaned `fm-startup-network.sh`
+test fixtures (ghrunner, about 5 h old, their lock owner and /tmp folder gone)
+were still in the `kun-agent-workspace.homeimage` runner cgroup and were
+terminated (worth reporting to the fleet: that suite leaks loops under
+KillMode=process). The guard then passed and `pacman -Syu` ran (snapper
+746 pre/post) with qemu-desktop, edk2-ovmf, swtpm, spice-gtk and virt-viewer;
+`quickemu-git` came from the AUR. 1,219 tests pass on PySide6 6.12; the
+installed package still imports. The runners are enabled and start at boot.
+
+After the reboot:
+1. Run the login check above.
+2. `gillete control disable --model v3`; plug in the V3 receiver as well as the cable.
+3. `~/VMs/razer-pairing`: `quickget windows 11`, add
+   `usb_devices=("1532:00e7" "1532:00e8")` to the conf, then `quickemu --vm`.
+4. `sudo modprobe usbmon`; capture the receiver's bus with `dumpcap` while pairing.
+5. In Windows: Razer's Naga V3 Pro pairing utility only; pair the mouse.
+6. Shut the VM down, unplug the cable, check the V3 through the receiver, then
+   run `tools/compare_saved_layout.py` against the Nov 11 references.
