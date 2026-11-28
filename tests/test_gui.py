@@ -1040,6 +1040,23 @@ def recording_event(timestamp, kind, code, value):
     return InputEvent(seconds, round((timestamp - seconds) * 1_000_000), kind, code, value)
 
 
+def test_recording_skips_uinput_devices_but_keeps_bluetooth_uhid_keyboards(tmp_path):
+    from gillete.gui_recording import virtual_source
+    devices, classes = tmp_path / 'devices', tmp_path / 'class'
+    targets = {
+        'event1': devices / 'virtual/input/input198',  # uinput: Gillete's own output
+        'event2': devices / 'virtual/misc/uhid/0005:16C0:27DB.00AB/input/input191',  # Bluetooth keyboard
+        'event3': devices / 'pci0000:00/usb5/5-1/5-1.1:1.0/0003:16C0:27DB.0054/input/input104',
+    }
+    for name, target in targets.items():
+        target.mkdir(parents=True)
+        (classes / name).mkdir(parents=True)
+        (classes / name / 'device').symlink_to(target)
+    assert virtual_source('/dev/input/event1', classes, devices)
+    assert not virtual_source('/dev/input/event2', classes, devices)
+    assert not virtual_source('/dev/input/event3', classes, devices)
+
+
 def setup_recording(monkeypatch, sources, *, virtual=()):
     from gillete import gui_recording as recording
     monkeypatch.setattr(recording, 'list_devices', lambda: [*sources, *virtual])

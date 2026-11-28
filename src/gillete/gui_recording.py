@@ -12,9 +12,14 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLabel
 from .recorder import Recorder
 
 
-def virtual_source(path):
-    resolved = (Path('/sys/class/input') / Path(path).name / 'device').resolve()
-    return '/virtual/' in str(resolved)
+def virtual_source(path, classes=Path('/sys/class/input'), devices=Path('/sys/devices')):
+    """True for uinput devices (Gillete's own output, other remappers).
+
+    Only /sys/devices/virtual/input is uinput. Bluetooth keyboards are real
+    hardware even though the kernel parents them under virtual/misc/uhid.
+    """
+    resolved = (classes / Path(path).name / 'device').resolve()
+    return resolved.is_relative_to(devices.resolve() / 'virtual/input')
 
 
 def recordable(capabilities):

@@ -159,6 +159,51 @@ receipt are in `evidence/daily-use-20261112-01.local/`; restore the V2 preset
 with `tools/remapper_handoff.py restore` on that receipt. The review that led
 to the daily-use priority is `docs/codex-review-2026-11-12.md`.
 
+### Pre-cutover session — 2026-11-28
+
+A 2026-11-24 reboot had ended the Nov 12 trial (transient units gone, the V2
+back on input-remapper). This session restarted it and ran the remaining
+physical checks. Evidence: `evidence/daily-use-20261128-01.local/` (config
+backup, layout check, V2 handoff receipt, key logs).
+
+- **V3 wireless is not working.** The V3 receiver (00e8) enumerates and
+  answers, but the mouse never replies through it (getter timeout, then "no
+  matching completed reply"), with the switch on 2.4 GHz and no pointer
+  motion. On the cable (00e7) it works. Cause not found: battery, or a lost
+  pairing. The session ran on the cable with the receiver unplugged, because
+  the service refuses a mouse with two transports connected.
+- Layouts: V2 42 rows and wired V3 50 rows matched the Nov 11 reads. The V3
+  read 800 DPI again; the owner returned it to 1600 and a re-read confirmed it.
+- The V2 had been pinned to Everyday since Nov 13; the owner chose Automatic
+  (`control pin --model v2 --profile automatic`).
+- Passed: **emergency stop.** V3 top-rear toggle-1 ran at 9.9/s (91 presses) in
+  a "World of Warcraft" window; the last 1 came within about 0.25 s of
+  Ctrl+Alt+Escape, and Hyprland consumed the Escape.
+- **Fixed: the macro recorder ignored Bluetooth keyboards.** It skipped any
+  input whose sysfs path contained `/virtual/`, and Bluetooth HID devices sit
+  under `/sys/devices/virtual/misc/uhid/`, so the Glove80 was never read.
+  `virtual_source` now skips only `/sys/devices/virtual/input` (uinput: Gillete's
+  own output and input-remapper's), with a regression test.
+- Passed: **recorded macro.** With the fix, `hi` was recorded from the Glove80
+  and played back with its recorded timing (H 149 ms, gap 121 ms, I 106 ms;
+  recorded 149/120/105). It was saved in Shared mappings mode, so the V3's
+  "Disabled" override on DPI down still won and the V2 (no override) got the
+  macro on its DPI down instead. The test used that V2 button, then the shared
+  value was removed; the config again equals the backup except the pin.
+  UX follow-up: a shared edit hidden by a mouse override should offer to save
+  to that mouse's override.
+- Passed: **suspend/resume.** Both mice returned to normal mode within 0.3 s of
+  PrepareForSleep; after wake the V2 was mapped again in 2.4 s and the V3 in
+  5.4 s; V2 side1 gave Ctrl+W and V3 side1 gave 1. Besides `agent-awake`, T3
+  Code holds a *block* sleep inhibitor while an agent works, so the test used
+  `systemctl suspend --check-inhibitors=no`.
+
+Trial running again: `gillete-trial` and `gillete-trial-tray` (dev build,
+config revision 16); the V2 preset "Browsing copy" is stopped (receipt in the
+evidence folder). Rollback as above with that receipt. Remaining before
+cutover: login startup and package install/uninstall, plus a decision on the
+V3 transport while its wireless link is down.
+
 ## Latest user interaction
 
 The owner resumed and completed the wired V3's 50-tap software test. `.02.local`
