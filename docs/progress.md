@@ -204,6 +204,38 @@ evidence folder). Rollback as above with that receipt. Remaining before
 cutover: login startup and package install/uninstall, plus a decision on the
 V3 transport while its wireless link is down.
 
+### Cutover — 2026-11-28 (awaiting the login check)
+
+The owner chose to switch over today.
+
+- Package rebuilt with the recorder fix; `tools/check_package.py` passes.
+  Install, uninstall (no file of the 323 left, no site-packages directory) and
+  reinstall are done: `gillete 0.1.0-1` is installed. `/etc/udev/rules.d/70-gillete.rules`
+  is an older manual copy, identical to the packaged `/usr/lib` rule.
+- Start at login: `~/.config/autostart/org.gillete.Gillete.desktop`, written by
+  the installed build's `AutostartEntry` (`/usr/bin/python -m gillete.cli ...
+  gui --background --start-service`). uwsm generates
+  `app-org.gillete.Gillete@autostart.service` from it.
+- input-remapper: the V2 autoload entry is removed (`autoload` is now empty);
+  the "Browsing copy" preset file is untouched. Backup:
+  `evidence/daily-use-20261128-01.local/input-remapper-config.before.json`.
+  The handoff receipt's config hash no longer matches, so to roll back, first
+  restore that backup, then run `tools/remapper_handoff.py restore` on the receipt (or
+  just log in again), and remove the autostart entry.
+- V3 wireless: after about 20 min on the cable, a receiver replug and an
+  Off/2.4 GHz cycle, the receiver still enumerates and answers but reports no
+  reply from the mouse, and the cursor doesn't move. A lost pairing is the likely
+  cause. Re-pairing needs Razer's Windows pairing tool or Synapse (dual-boot
+  Windows); Synapse may sync settings to the mouse, so re-read the V3 layout
+  against the Nov 11 wired reference afterwards. Until then the V3 runs on the
+  cable with the receiver unplugged.
+
+**Login check for the next session:** `app-org.gillete.Gillete@autostart.service`
+ran; `gillete control status` shows both mice active with no errors and the
+daemon is the installed `/usr/bin/python` build (not `.venv`); `gillete-trial*`
+units are gone; `tools/remapper_handoff.py state` shows the V2 not RUNNING;
+V2 side1 = Ctrl+W and V3 side1 = 1 in a key-check window.
+
 ## Latest user interaction
 
 The owner resumed and completed the wired V3's 50-tap software test. `.02.local`
