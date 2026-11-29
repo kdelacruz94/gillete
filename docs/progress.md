@@ -3239,3 +3239,31 @@ After the reboot:
   0x00/0x24, so how the pairing was lost after Nov 11 is still unknown.
 - Host: the temporary USB ACLs were removed. The VM was deleted on the
   owner's request; the captures are in the evidence folder.
+
+### Receiver dropouts and the editor save prompt — 2026-11-28 night
+
+- **Editor:** a shared edit hidden by the edited mouse's own override now asks
+  where to save: this mouse's override (default), shared anyway (naming the
+  mice it reaches) or cancel. A HyperShift trigger keeps the direct shared save.
+  Installed and live.
+- **V3 "lost again" after idle:** with Gillete out of the way, the receiver's
+  link flapped (up 2–13 s, then `05 09 02 01` down). Battery read 100%, mode
+  normal, pairing intact. Moving the receiver from hub port 6-2.4 (next to the
+  webcam, audio interfaces and RGB controller) onto the extension at 6-2.3 near
+  the mouse gave 17,378 motion reports in 45 s with no dropout. It was
+  interference.
+- **Gillete bug the dropouts exposed:** on link loss the receiver sends a zero
+  Consumer Control report (interface 01, report ID 2). The driver-mode decoder
+  raised a permanent error for it, so the service stopped retrying and left
+  the mouse in driver mode with a dead cursor. Fixed in 3e18990: the zero
+  report is a release notification, and other unmapped composite reports
+  raise `UnexpectedInput`, which is retryable. Installed; after a restart that
+  caught the V2 asleep, it came back within seconds of waking.
+- Restarting the service while a wireless mouse sleeps leaves that mouse in
+  driver mode until the next retry after it wakes (up to about 5 s). The retry
+  restores it on its own now.
+- **UI mock-ups:** three directions on the Design canvas "Gillete UI mock-ups"
+  (https://claude.ai/artifact/Rj9fTBEWVXyzxEjRDeo6u6), made by a Fable 5.2
+  subagent: A mouse diagram, B list + inspector, C keyboard palette. Its
+  recommendation is A, borrowing B's collapsed untouched controls and C's
+  "why this profile" trace.
