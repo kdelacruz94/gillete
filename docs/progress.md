@@ -3267,3 +3267,11 @@ After the reboot:
   subagent: A mouse diagram, B list + inspector, C keyboard palette. Its
   recommendation is A, borrowing B's collapsed untouched controls and C's
   "why this profile" trace.
+- **Option A v2** (owner's choice of direction): page "Option A v2" on the same
+  canvas (#page-a2), three artboards: V2 main, V3 main in its press-to-find
+  state, and the macro editor. It has per-model drawings, real stored values
+  tagged "from mouse", both layers on every key, editing in a side panel and
+  the Everforest palette by role. Values were checked against the real
+  bindings. The owner confirmed the physical positions: on both mice the DPI
+  buttons sit beside the left click; the V3's top-front and top-rear buttons
+  sit behind the wheel.
