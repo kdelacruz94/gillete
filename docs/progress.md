@@ -3208,3 +3208,34 @@ After the reboot:
 5. In Windows: Razer's Naga V3 Pro pairing utility only; pair the mouse.
 6. Shut the VM down, unplug the cable, check the V3 through the receiver, then
    run `tools/compare_saved_layout.py` against the Nov 11 references.
+
+### Outcome — 2026-11-28 evening
+
+- **Login startup passed** after the reboot: the uwsm autostart unit ran the
+  installed build (`/usr/bin/python -m gillete.cli ... gui --background
+  --start-service`), which started the daemon. The V2 was active with no
+  input-remapper preset running, and V2 side1 = Ctrl+W, V3 side1 = 1 in a
+  key-check window. The switchover is complete.
+- **V3 receiver re-paired.** A quickemu Windows 11 VM in `~/VMs/razer-pairing`
+  (about 22 GB; local account Quickemu) got only the cable and the receiver,
+  through its own xhci controller, with QEMU's per-device `pcap=` capture (bus
+  6 also carries a webcam and audio interfaces, so it wasn't captured
+  wholesale). Razer's generic Mouse Pairing Utility v1.00.07_r2 doesn't list
+  this model. The Naga V3 Pro utility (`RazerNagaV3ProPairingUtility_v1.00.00_r1.exe`,
+  rzr.to/5ususb → dl.razerzone.com, from support article 21025 → Drivers &
+  Downloads) paired it. Synapse was declined; there was no firmware update.
+  On Linux afterwards, the cursor works through the receiver, and a getter
+  read shows the same mouse, 50 rows unchanged, 1600 DPI, firmware 0101.
+  Gillete has the V3 active on the receiver.
+- **Pairing protocol** (captures and parsers in
+  `evidence/v3-pairing-20261128-01.local/`), all status 0x02:
+  1. receiver 00e8: get class 0x00 id 0x95 (6 bytes) returns the receiver ID;
+  2. mouse 00e7 (cable): set class 0x00 id 0x24 with that ID;
+  3. mouse: get class 0x00 id 0xa4 reads it back (it matches).
+  The utility then reset the mouse (the cable dropped off USB).
+  Follow-ups: a getter-only check that the mouse's 0xa4 ID equals the
+  receiver's 0x95 ID would have diagnosed today's fault directly; a native
+  `pair` command is three commands once that check exists. Gillete never sent
+  0x00/0x24, so how the pairing was lost after Nov 11 is still unknown.
+- Host: the temporary USB ACLs were removed. The VM is kept (delete
+  `~/VMs/razer-pairing` to reclaim the space).
