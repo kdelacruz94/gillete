@@ -599,9 +599,12 @@ def test_shared_editor_uses_shared_value_and_keeps_mouse_overrides(app, tmp_path
         return dialog.DialogCode.Accepted
     from PySide6.QtWidgets import QLabel
     monkeypatch.setattr(ActionDialog, 'exec', edit)
+    asked = []
+    window.choose_hidden_shared_scope = lambda *args: asked.append(args) or 'common'
     try:
         row = MODEL_CONTROLS[MODELS[0]].index('side_1')
         window.edit_mapping(row, 1)
+        assert asked == [(MODELS[0], 'side_1', False, [MODELS[1]])]
         assert seen[0][0] == a and seen[0][1].startswith('Shared mapping')
         assert any('override takes priority' in text for text in seen[0][2])
         saved = store.read().profiles['default']
@@ -611,6 +614,74 @@ def test_shared_editor_uses_shared_value_and_keeps_mouse_overrides(app, tmp_path
         assert window.mapping.item(row, 1).text() == 'B\nThis mouse’s override'
         window.model.setCurrentIndex(1)
         assert window.mapping.item(row, 1).text() == 'C\nShared mapping'
+    finally:
+        shiboken6.delete(window)
+
+
+def hidden_shared_edit(app, tmp_path, monkeypatch, choice):
+    a, b, c = (Action('keys', keys=('KEY_' + key,)) for key in ('A', 'B', 'C'))
+    profile = Profile('default', 'Default', Layers(normal={'side_1': a}),
+                      {MODELS[0]: Layers(normal={'side_1': b})})
+    window, store = profile_editor(tmp_path, profile)
+    def edit(dialog):
+        dialog.action = c
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', edit)
+    window.choose_hidden_shared_scope = lambda *args: choice
+    try:
+        window.edit_mapping(MODEL_CONTROLS[MODELS[0]].index('side_1'), 1)
+        return store.read().profiles['default'], (a, b, c)
+    finally:
+        shiboken6.delete(window)
+
+
+def test_hidden_shared_edit_can_be_saved_to_the_edited_mouse_override(app, tmp_path, monkeypatch):
+    saved, (a, b, c) = hidden_shared_edit(app, tmp_path, monkeypatch, 'device')
+    assert saved.overrides[MODELS[0]].normal['side_1'] == c
+    assert saved.common.normal['side_1'] == a  # the other mouse keeps its shared value
+    assert saved.resolve(MODELS[0], 'side_1') == c
+    assert saved.resolve(MODELS[1], 'side_1') == a
+
+
+def test_hidden_shared_edit_cancel_saves_nothing(app, tmp_path, monkeypatch):
+    saved, (a, b, c) = hidden_shared_edit(app, tmp_path, monkeypatch, None)
+    assert saved.common.normal['side_1'] == a
+    assert saved.overrides[MODELS[0]].normal['side_1'] == b
+
+
+def test_shared_edit_without_hiding_override_does_not_ask(app, tmp_path, monkeypatch):
+    a, c = Action('keys', keys=('KEY_A',)), Action('keys', keys=('KEY_C',))
+    window, store = profile_editor(tmp_path, Profile('default', 'Default', Layers(normal={'side_1': a})))
+    def edit(dialog):
+        dialog.action = c
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', edit)
+    window.choose_hidden_shared_scope = lambda *args: pytest.fail('asked without a hiding override')
+    try:
+        window.edit_mapping(MODEL_CONTROLS[MODELS[0]].index('side_1'), 1)
+        assert store.read().profiles['default'].common.normal['side_1'] == c
+    finally:
+        shiboken6.delete(window)
+
+
+def test_hidden_shared_prompt_names_the_mice_it_would_reach(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    window, _ = profile_editor(tmp_path, Profile('default', 'Default'))
+    seen = []
+    def answer(box):
+        seen.append((box.text(), box.informativeText(), [b.text() for b in box.buttons()]))
+        next(b for b in box.buttons() if b.text() == 'Save to this mouse’s override').click()
+        return 0
+    monkeypatch.setattr(QMessageBox, 'exec', answer)
+    try:
+        assert window.choose_hidden_shared_scope(MODELS[0], 'dpi_down', False, [MODELS[1]]) == 'device'
+        text, info, buttons = seen[0]
+        assert 'Dpi Down' in text and 'won’t reach it' in text
+        assert 'Naga V3 Pro' in info
+        assert 'Save as shared anyway' in buttons
+        seen.clear()
+        assert window.choose_hidden_shared_scope(MODELS[0], 'dpi_down', True, []) == 'device'
+        assert 'no other mouse' in seen[0][1] and 'HyperShift' in seen[0][0]
     finally:
         shiboken6.delete(window)
 
@@ -714,6 +785,8 @@ def test_shared_shift_edit_is_available_behind_a_mouse_specific_trigger(app, tmp
         dialog.action = b
         return dialog.DialogCode.Accepted
     monkeypatch.setattr(ActionDialog, 'exec', edit)
+    # An override there would not reach this mouse either: the trigger stays active.
+    window.choose_hidden_shared_scope = lambda *args: pytest.fail('asked behind a HyperShift trigger')
     try:
         window.edit_mapping(MODEL_CONTROLS[MODELS[0]].index('side_1'), 2)
         saved = store.read().profiles['default']

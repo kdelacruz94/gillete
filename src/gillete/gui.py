@@ -60,6 +60,11 @@ def spin(value, low=1, high=3600000):
     return widget
 
 
+def overridden(view):
+    """True when a mapping's effective value comes from the mouse's own override."""
+    return 'This mouse’s override' in view.source
+
+
 class ActionDialog(QDialog):
     def __init__(self, action: Action, profiles, parent=None, *, standalone_model=None, control=None, model=None, snapshot=None):
         super().__init__(parent)
@@ -720,21 +725,51 @@ class MainWindow(QMainWindow):
         name = 'Shared mapping' if scope == 'common' else MODEL_NAMES[model] + ' override'
         dialog.setWindowTitle(name + ' — ' + control.replace('_', ' ').title() + (' · HyperShift' if column == 2 else ' · Normal'))
         current = mapping_view(profile, model, control, column == 2, stored)
+        hidden = scope == 'common' and overridden(current)
         explanation = f'{name}. Currently on {MODEL_NAMES[model]}: {current.description} ({current.source}).'
-        if scope == 'common' and 'This mouse’s override' in current.source:
+        if hidden:
             explanation += '\nThis mouse’s override takes priority over this shared value.'
         note = QLabel(explanation, dialog)
         note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
         dialog.layout().insertWidget(0, note)
-        if dialog.exec():
-            self.change_mapping(control, column == 2, dialog.action)
+        if not dialog.exec():
+            return
+        # Behind a HyperShift trigger an override would not reach this mouse
+        # either, so a shared edit there is deliberately for the other mice.
+        if hidden and 'trigger stays active' not in current.source:
+            # A shared save here would change nothing on this mouse and could
+            # silently change every mouse without an override (2026-11-28).
+            reached = [other for other in MODELS if other != model and control in MODEL_CONTROLS[other]
+                       and not overridden(mapping_view(profile, other, control, column == 2, None))]
+            scope = self.choose_hidden_shared_scope(model, control, column == 2, reached)
+            if scope is None:
+                return
+        self.change_mapping(control, column == 2, dialog.action, scope=scope)
 
-    def change_mapping(self, control, shifted, action):
+    def choose_hidden_shared_scope(self, model, control, shifted, reached):
+        """Ask where a shared edit hidden by this mouse's override should go."""
+        layer = 'HyperShift' if shifted else 'Normal'
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle('This mouse’s override wins')
+        box.setText(f'The {MODEL_NAMES[model]} has its own override for '
+                    f'{control.replace("_", " ").title()} ({layer}), so a shared change won’t reach it.')
+        box.setInformativeText(
+            'Saved as shared, it would apply to: ' + ', '.join(MODEL_NAMES[m] for m in reached) + '.'
+            if reached else 'Saved as shared, it would apply to no other mouse right now.')
+        device = box.addButton('Save to this mouse’s override', QMessageBox.ButtonRole.AcceptRole)
+        shared = box.addButton('Save as shared anyway', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(device)
+        box.exec()
+        return {device: 'device', shared: 'common'}.get(box.clickedButton())
+
+    def change_mapping(self, control, shifted, action, scope=None):
         model, profile = self.model.currentData(), self.current()
         if control not in MODEL_CONTROLS[model]:
             raise ValueError('Select the mouse that has this physical control before editing it')
-        scope = self.scope.currentData()
+        scope = scope or self.scope.currentData()
         if action is None and explicit_action(profile, model, control, shifted, scope) is None:
             return
         layers = profile.common if scope == 'common' else profile.overrides.setdefault(model, Layers())
