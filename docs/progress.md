@@ -3275,3 +3275,22 @@ After the reboot:
   bindings. The owner confirmed the physical positions: on both mice the DPI
   buttons sit beside the left click; the V3's top-front and top-rear buttons
   sit behind the wheel.
+- **Option A v10, after a UI review council** (page "Option A v10 (council)" on
+  the same canvas, 21 artboards): a fixed 10-category rubric, then seven council
+  rounds with Fable 5.2, GPT-6.2 Astra, GPT-6.2 Sol and Opus 5.5 scoring
+  without the designer's scores. Every finding was folded in each round. No
+  round reached the target (every reviewer at 9+ in every category): the count
+  of 9s went 10, 7, 7, 17, 18 of 40 over rounds 3 to 7, with each round raising
+  new Medium issues in the newest areas. The owner chose to stop at v10. The
+  workspace (rubric, briefs, peer scores, dispositions, generator, renders) is
+  in `~/.review-loop/gillete-ui/`.
+  - The design now covers the app's full feature set (Mouse memory: save to
+    mouse, DPI and polling, backup, restore, verify, stored macros; every
+    action type; import and export; service, tray and cable states).
+  - Behaviour rules checked against the code: a layer left to the mouse sends
+    the action Gillete read for that same layer under any trigger
+    (`hypershift.resolve_action`); a layer Gillete can't read sends nothing
+    (the engine refuses it); DPI limits come from `settings.DPI_MAX`.
+  - Data checked against `~/.config/gillete/profiles.json`: the only window
+    rules are World of Warcraft's two; Excel sequence and VS Code sequence
+    leave every button but Side 1 (and V2 DPI up) to the mouse.
