@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import struct
 
 from .model import MODELS
-from .protocol import ProtocolError
+from .protocol import ProtocolError, UnexpectedInput
 from .raw_keyboard import keyboard_usages
 
 
@@ -81,5 +81,9 @@ def decode(model: str, interface: str, raw: bytes) -> Frame | None:
         # Reports 5/8/9 carry device-state notifications, not physical presses.
         if raw[0] in (5, 8, 9) and len(raw) == 16:
             return None
-        raise ProtocolError('Unexpected composite HID report in driver mode')
+        # A zero Consumer Control report (ID 2) is the receiver releasing any
+        # consumer key as its radio link drops (captured 2026-11-28).
+        if raw[0] == 2 and len(raw) == 16 and not any(raw[1:]):
+            return None
+        raise UnexpectedInput('Unexpected composite HID report in driver mode')
     raise ProtocolError('Unknown input interface')

@@ -20,7 +20,7 @@ from .hardware import inspect, read_journal, transport
 from .hid import device_io
 from .hypershift import availability
 from .macros import KeyLedger
-from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
+from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
 from .reports import decode
 from .runtime import Router, UInputOutput
@@ -34,7 +34,7 @@ class SessionInterrupted(ProtocolError):
 def retryable_session_error(error):
     # Classify the outer failure only. A recovery/identity error must not become
     # retryable merely because a transport timeout appears in its cause chain.
-    return (isinstance(error, (DeviceUnavailable, SessionInterrupted))
+    return (isinstance(error, (DeviceUnavailable, SessionInterrupted, UnexpectedInput))
             or isinstance(error, DeviceStatusError) and error.status in (1, 4))
 
 

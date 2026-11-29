@@ -21,6 +21,14 @@ class DeviceUnavailable(ProtocolError):
     """
 
 
+class UnexpectedInput(ProtocolError):
+    """An input report the driver-mode decoder does not map.
+
+    The session ends and restores normal mode, but a later session may start
+    again: the report says nothing about the mouse's identity.
+    """
+
+
 class DeviceStatusError(ProtocolError):
     def __init__(self, status: int):
         self.status = status

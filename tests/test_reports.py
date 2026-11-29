@@ -39,3 +39,24 @@ def test_openrazer_translated_controls_and_unknown_inputs():
         decode(MODELS[1], '00', b'\x08' + bytes(7))
     with pytest.raises(ProtocolError):
         decode(MODELS[1], '02', bytes((0, 0, 1)) + bytes(5))
+
+
+def test_receiver_link_drop_reports_are_notifications_not_presses():
+    # Captured 2026-11-28 from the V3 receiver as its radio link dropped:
+    # a zero Consumer Control report (ID 2), then link-down, then link-up.
+    for raw in ('02000000000000000000000000000000', '05090201000000000000000000000000',
+                '05090301000000000000000000000000'):
+        assert decode(MODELS[1], '01', bytes.fromhex(raw)) is None
+
+
+def test_unexpected_composite_report_ends_the_session_but_allows_a_retry():
+    from gillete.device_session import retryable_session_error
+    # A consumer key in driver mode, or an unknown report ID, is not mapped;
+    # the session restarts after restoring normal mode instead of giving up.
+    for raw in (bytes((2, 0xE9, 0)) + bytes(13), bytes((7,)) + bytes(15)):
+        with pytest.raises(ProtocolError) as error:
+            decode(MODELS[1], '01', raw)
+        assert retryable_session_error(error.value)
+    with pytest.raises(ProtocolError) as error:
+        decode(MODELS[0], '01', bytes((4, 0x59)) + bytes(14))  # V3-only control on the V2
+    assert not retryable_session_error(error.value)
