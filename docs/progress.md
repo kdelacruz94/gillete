@@ -3237,5 +3237,5 @@ After the reboot:
   receiver's 0x95 ID would have diagnosed today's fault directly; a native
   `pair` command is three commands once that check exists. Gillete never sent
   0x00/0x24, so how the pairing was lost after Nov 11 is still unknown.
-- Host: the temporary USB ACLs were removed. The VM is kept (delete
-  `~/VMs/razer-pairing` to reclaim the space).
+- Host: the temporary USB ACLs were removed. The VM was deleted on the
+  owner's request; the captures are in the evidence folder.
