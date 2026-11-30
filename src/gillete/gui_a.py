@@ -1,0 +1,424 @@
+"""Layout A: mice as top-level tabs, a photo view to customize, and the other pages.
+
+Opt-in with ``gillete gui --layout a`` or ``GILLETE_LAYOUT=a``; the classic
+window stays the default. Edits on a mouse tab write that mouse's override
+layer through the same revision-checked save as the classic window. The device
+pages host the existing panels, so nothing is written to a mouse differently.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+
+from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
+                               QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
+
+from .device_images import DeviceImages
+from .gui import ActionDialog
+from .gui_a_mouse import MouseTab, OTHER, TRANSPORT
+from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
+from .gui_a_parts import Choice, Toast, push, text
+from .gui_a_style import SHEET, palette
+from .gui_diagnostics import DiagnosticsPanel
+from .gui_hardware import HardwareJob, HardwarePanel
+from .gui_profile_from_mouse import MouseProfileReview
+from .gui_service import ServicePanel
+from .gui_startup import StartupPanel
+from .gui_tray import TrayMenu
+from .focus import query_windows
+from .hypershift import resolve_action
+from .mapping_labels import action_text, copy_control as copy_layers, label, set_at, set_override
+from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
+from .model import MODEL_CONTROLS, MODELS
+from .photo_layout import NAMES, SHORT_MODEL
+from .profile_from_mouse import MouseProfileDraft
+from .profiles import ProfileStore
+from .stored_actions import from_snapshot
+
+TABS = ((MODELS[0], MODEL_NAMES[MODELS[0]]), (MODELS[1], MODEL_NAMES[MODELS[1]]),
+        ('profiles', 'Profiles'), ('macros', 'Macros'), ('settings', 'Settings'))
+
+
+class LayoutAWindow(TrayMenu, QMainWindow):
+    def __init__(self, store: ProfileStore, *, images: DeviceImages | None = None, download=True):
+        super().__init__()
+        self.store, self.config = store, store.read()
+        self.saved_config = deepcopy(self.config)
+        self.images = images if images is not None else DeviceImages()
+        self.application_job = None
+        self.image_job = None
+        self.undo_state = None
+        self.editor = None
+        self.setWindowTitle('Gillete')
+        self.resize(1280, 800)
+        self.setPalette(palette())
+        self.setStyleSheet(SHEET)
+        # Shared panels; each is moved into the page that shows it.
+        self.diagnostics = DiagnosticsPanel()
+        self.hardware = HardwarePanel(self.hardware_profile)
+        self.hardware.snapshot_changed.connect(lambda _snapshot: self.refresh_mice())
+        self.hardware.create_profile_requested.connect(self.create_profile_from_mouse)
+        self.service = ServicePanel(self.store)
+        self.service.updated.connect(self.service_status)
+        self.service.command_finished.connect(self.service_command_finished)
+        self.startup = StartupPanel(self.store)
+        self.startup.saved.connect(lambda: self.service_command_finished('pin', None))
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        bar = QFrame()
+        bar.setObjectName('topbar')
+        bar.setFixedHeight(44)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(12, 0, 12, 0)
+        brand = QLabel('Gillete')
+        brand.setStyleSheet('font-weight: 600; margin-right: 14px;')
+        row.addWidget(brand)
+        self.tabs = Choice(TABS)
+        self.tabs.changed.connect(self.show_tab)
+        row.addWidget(self.tabs)
+        row.addStretch(1)
+        self.service_label = text(muted=True, small=True)
+        row.addWidget(self.service_label)
+        row.addSpacing(10)
+        self.stop_button = push('Stop all', self.stop_all, small=True)
+        self.stop_button.setToolTip('Stops every running macro and repeat, and releases held keys')
+        row.addWidget(self.stop_button)
+        layout.addWidget(bar)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        self.mice = {model: MouseTab(self, model) for model in MODELS}
+        for model in MODELS:
+            self.pages.addWidget(self.mice[model])
+        self.profiles_page = ProfilesPage(self)
+        self.macros_page = MacrosPage(self)
+        self.settings_page = SettingsPage(self)
+        for page in (self.profiles_page, self.macros_page, self.settings_page):
+            self.pages.addWidget(page)
+        self.toast = Toast(root)
+        self.install_tray()
+        self.diagnostics.refresh_devices()
+        self.profiles_page.rules.load(self.config.rules)
+        for tab in self.mice.values():
+            tab.load_profiles()
+        self.refresh()
+        self.service_status(None)
+        self.show_tab(MODELS[0])
+        if download and self.images.missing():
+            QTimer.singleShot(0, self.download_images)
+
+    # ---- navigation and shared panels --------------------------------------------------------
+    def show_tab(self, key):
+        self.tabs.select(key)
+        keys = [k for k, _ in TABS]
+        self.pages.setCurrentIndex(keys.index(key))
+        if key in self.mice:
+            self.place_panels(self.mice[key])
+        elif key == 'profiles':
+            self.profiles_page.refresh()
+
+    def current_mouse(self):
+        widget = self.pages.currentWidget()
+        return widget if isinstance(widget, MouseTab) else None
+
+    def place_panels(self, tab):
+        """Move the hardware and diagnostics panels into the shown mouse tab."""
+        sub = tab.subtabs.current
+        target = {'perf': tab.perf_host, 'mem': tab.memory_host}.get(sub)
+        if target is not None and self.hardware.parentWidget() is not target:
+            target.layout().addWidget(self.hardware)
+        if sub in ('perf', 'mem') and not self.hardware.busy:
+            choose(self.hardware.devices, tab.model)
+        if sub == 'status':
+            if self.diagnostics.parentWidget() is not tab.checks_host:
+                tab.checks_host.layout().addWidget(self.diagnostics)
+            choose(self.diagnostics.selector, tab.model)
+
+    def hardware_profile(self):
+        """The profile a mouse-memory write uses: the one picked on that mouse's tab."""
+        device = self.hardware.devices.currentData()
+        tab = self.mice[device.model] if device is not None else self.current_mouse() or self.mice[MODELS[0]]
+        return tab.profile()
+
+    def connection(self, model):
+        devices = [d for d in self.diagnostics.devices if d.model == model]
+        if not devices:
+            return 'Not connected'
+        return TRANSPORT.get(devices[0].transport, devices[0].transport)
+
+    # ---- model views -------------------------------------------------------------------------
+    def stored(self, model):
+        snapshot = self.hardware.snapshot
+        if snapshot and snapshot.model == model and snapshot.bank == snapshot.active:
+            return from_snapshot(snapshot)[0]
+        return None
+
+    def labels(self, profile, model):
+        stored, snapshot = self.stored(model), self.hardware.snapshot
+        return {control: (label(profile, model, control, False, stored, snapshot, self.config.profiles),
+                          label(profile, model, control, True, stored, snapshot, self.config.profiles))
+                for control in MODEL_CONTROLS[model]}
+
+    def in_use(self):
+        status = self.service.last
+        if not status:
+            return {}
+        return {model: state['profile'] for model, state in status['devices'].items() if state.get('active')}
+
+    def refresh_mice(self):
+        for tab in self.mice.values():
+            tab.refresh()
+
+    def refresh(self):
+        for tab in self.mice.values():
+            tab.load_profiles()
+            tab.refresh()
+        self.profiles_page.refresh()
+        self.macros_page.refresh()
+
+    # ---- saving, undo ------------------------------------------------------------------------
+    def save_config(self):
+        try:
+            self.store.save(self.config, expected_revision=self.config.revision)
+            self.saved_config = deepcopy(self.config)
+            return True
+        except (ValueError, OSError) as error:
+            self.config = deepcopy(self.saved_config)
+            self.refresh()
+            QMessageBox.warning(self, 'Cannot save', str(error))
+            return False
+
+    def change_profile(self, identifier, change, message):
+        """Apply one edit to a profile, save it, and offer Undo."""
+        before = deepcopy(self.config.profiles[identifier])
+        try:
+            change(self.config.profiles[identifier])
+        except ValueError as error:
+            self.config.profiles[identifier] = before
+            self.toast.show_message(str(error))
+            return False
+        if self.config.profiles[identifier] == before:
+            return False
+        if not self.save_config():
+            return False
+        self.undo_state = identifier, before
+        self.refresh()
+        self.toast.show_message(message, undo=self.undo)
+        return True
+
+    def undo(self):
+        if self.undo_state is None:
+            return
+        identifier, before = self.undo_state
+        self.undo_state = None
+        if identifier not in self.config.profiles:
+            return
+        current = self.config.profiles[identifier]
+        self.config.profiles[identifier] = before
+        if self.save_config():
+            self.refresh()
+            self.toast.show_message('Undone')
+        else:
+            self.config.profiles[identifier] = current
+
+    # ---- editing -----------------------------------------------------------------------------
+    def edit_control(self, model, control, shifted, identifier, anchor=None):
+        profile = self.config.profiles[identifier]
+        snapshot, stored = self.hardware.snapshot, self.stored(model)
+        normal = resolve_action(profile, model, control, stored=stored)
+        if shifted and normal is not None and normal.kind == 'hypershift':
+            QMessageBox.information(self, 'HyperShift button',
+                                    'This button turns on HyperShift, so it does the same on both layers. '
+                                    'Change it in the Standard view.')
+            return
+        layer = 'HyperShift' if shifted else 'Standard'
+        dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
+                              model=model, snapshot=snapshot)
+        dialog.setWindowTitle(f'{NAMES[control]} · {layer} · {profile.name} · {SHORT_MODEL[model]}')
+        current = mapping_view(profile, model, control, shifted, stored)
+        note = QLabel(f'{MODEL_NAMES[model]} only. Now: {current.description}'
+                      + (f' ({current.source})' if current.source else '') + '.', dialog)
+        note.setTextFormat(Qt.TextFormat.PlainText)
+        note.setWordWrap(True)
+        dialog.layout().insertWidget(0, note)
+        other = OTHER[model]
+        copy = dialog.findChild(QDialogButtonBox).addButton(f'Copy to {MODEL_NAMES[other]}',
+                                                           QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setToolTip('Copies what this button does now, on both layers, to the other mouse')
+        copy.setEnabled(control in MODEL_CONTROLS[other])
+        copy.clicked.connect(lambda: self.copy_control(model, control, identifier))
+        place_beside(dialog, anchor, self)
+        self.editor = dialog
+        try:
+            if not dialog.exec():
+                return
+        finally:
+            self.editor = None
+        action = dialog.action
+        if action.kind == 'passthrough' and not shifted and control not in profile.common.normal:
+            action = None  # Leaving it to the mouse needs no override.
+        text_now = action_text(action, self.config.profiles) if action else 'left to the mouse'
+        self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
+                            f'{NAMES[control]} → {text_now}')
+
+    def copy_control(self, model, control, identifier):
+        other = OTHER[model]
+        self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
+                            f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
+
+    def edit_macro(self, use):
+        profile = self.config.profiles[use.profile]
+        model = use.model or MODELS[0]
+        dialog = ActionDialog(use.action, self.config.profiles, self, model=model)
+        where = 'both mice' if use.model is None else MODEL_NAMES[use.model]
+        dialog.setWindowTitle(f'{NAMES[use.control]} · {"HyperShift" if use.shifted else "Standard"} · '
+                              f'{profile.name} · {where}')
+        if dialog.exec():
+            self.change_profile(use.profile, lambda p: set_at(p, use, dialog.action),
+                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}')
+
+    def jump_to(self, model, control, shifted, identifier):
+        tab = self.mice[model]
+        self.show_tab(model)
+        tab.user_picked = True
+        tab.select_profile(identifier)
+        tab.show_control(control, shifted)
+        tab.edit(control, shifted, tab.customize.stage)
+
+    # ---- service -----------------------------------------------------------------------------
+    def stop_all(self):
+        self.service.send('stop-actions')
+        self.toast.show_message('Stopped every running action')
+
+    def service_status(self, state):
+        self.diagnostics.set_service_state(state, self.service.last_error)
+        self.service_label.setText('Service running' if state else 'Service not running')
+        self.stop_button.setEnabled(state is not None)
+        for tab in self.mice.values():
+            tab.refresh_status()
+        if self.pages.currentWidget() is self.profiles_page:
+            self.profiles_page.refresh()
+        if self.tray:
+            active = [f"{SHORT_MODEL[m]}: {self.config.profiles[d['profile']].name if d['profile'] in self.config.profiles else d['profile']}"
+                      for m, d in state['devices'].items() if d['active']] if state else []
+            self.tray.setToolTip('Gillete: ' + ('; '.join(active) if active else
+                                                 'software control inactive' if state else 'service not running'))
+
+    def service_command_finished(self, command, _data):
+        if command == 'pin':
+            try:
+                self.config = self.store.read()
+                self.saved_config = deepcopy(self.config)
+                self.refresh()
+            except (ValueError, OSError) as error:
+                QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+
+    # ---- pictures ----------------------------------------------------------------------------
+    def download_images(self):
+        if self.image_job is not None:
+            return
+        self.images.error = ''
+        self.image_job = HardwareJob(self.images.fetch_missing, self)
+        self.image_job.succeeded.connect(lambda _paths: self.images_ready(''))
+        self.image_job.failed.connect(self.images_ready)
+        self.image_job.finished.connect(self.image_job_finished)
+        self.image_job.start()
+        self.refresh_mice()
+
+    def images_ready(self, error):
+        self.images.error = error
+        self.images.loaded.clear()
+
+    def image_job_finished(self):
+        self.image_job.deleteLater()
+        self.image_job = None
+        self.refresh_mice()
+        self.profiles_page.refresh_map()
+
+    # ---- the classic window's helpers --------------------------------------------------------
+    def load_applications(self, succeeded, failed):
+        if self.application_job is not None:
+            return False
+        self.profiles_page.application_button.setEnabled(False)
+        self.application_job = HardwareJob(lambda: asyncio.run(query_windows()), self)
+        self.application_job.succeeded.connect(succeeded)
+        self.application_job.failed.connect(failed)
+        self.application_job.finished.connect(self.applications_finished)
+        self.application_job.start()
+        return True
+
+    def applications_finished(self):
+        self.application_job.deleteLater()
+        self.application_job = None
+        self.profiles_page.application_button.setEnabled(True)
+
+    def create_profile_from_mouse(self, snapshot):
+        if snapshot is None or self.hardware.busy:
+            return
+        try:
+            from .profile_transfer import available_name, fresh_id
+            before = deepcopy(self.config)
+            draft = MouseProfileDraft(snapshot)
+            identifier = fresh_id(set(before.profiles))
+            name = available_name(f'{MODEL_NAMES[draft.model]} slot {draft.bank}', ' copy',
+                                  {profile.name for profile in before.profiles.values()})
+            review = MouseProfileReview(draft, identifier, name, self)
+            if review.exec() != QDialog.DialogCode.Accepted:
+                return
+            before.profiles[identifier] = review.profile
+            self.config = before
+            if not self.save_config():
+                return
+            tab = self.mice[draft.model]
+            tab.user_picked = True
+            self.refresh()
+            tab.select_profile(identifier)
+            self.toast.show_message('Made a profile from the mouse. It isn’t used until you pick it.')
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, 'Cannot create profile from mouse', str(error))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.toast.isVisible():
+            self.toast.place()
+
+    def closeEvent(self, event):
+        if self.hardware.busy:
+            event.ignore()
+            QMessageBox.information(self, 'Mouse operation in progress',
+                                    'Wait for the current mouse operation to finish before closing.')
+        elif self.tray is not None and self.tray.isVisible():
+            self.hide()
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def choose(combo, model):
+    """Select the first entry of a device combo that belongs to this mouse."""
+    for index in range(combo.count()):
+        device = combo.itemData(index)
+        if device is not None and getattr(device, 'model', None) == model:
+            if index != combo.currentIndex():
+                combo.setCurrentIndex(index)
+            return
+
+
+def place_beside(dialog, anchor: QRect | None, window):
+    """Open the editor next to the clicked label where the platform allows it."""
+    if anchor is None:
+        return
+    dialog.resize(max(560, dialog.minimumSizeHint().width()), dialog.sizeHint().height())
+    size = dialog.size()
+    screen = (window.screen() or QApplication.primaryScreen()).availableGeometry().united(window.frameGeometry())
+    x = anchor.right() + 12
+    if x + size.width() > screen.right():
+        x = anchor.left() - size.width() - 12
+    y = anchor.center().y() - 60
+    x = max(screen.left(), min(x, screen.right() - size.width()))
+    y = max(screen.top(), min(y, screen.bottom() - size.height()))
+    dialog.move(x, y)

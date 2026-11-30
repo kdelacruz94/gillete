@@ -29,6 +29,19 @@ and the **Gillete** desktop launcher, using a Python 3.14 environment with the
 system PySide6/evdev packages. A scoped udev rule grants the active desktop user
 access to only the three supported Naga USB product IDs.
 
+A redesigned window ("layout A": the two mice as tabs, a photo view to customize
+buttons, and Profiles, Macros and Settings pages) is opt-in while it is reviewed:
+
+```bash
+PYTHONPATH=src python -m gillete.cli gui --layout a   # or GILLETE_LAYOUT=a
+```
+
+It shows Razer's product photos, which are not part of this repository. They are
+downloaded once from Razer's site and cropped into `$XDG_CACHE_HOME/gillete/devices`
+(or `~/.cache/gillete/devices`); `GILLETE_DEVICE_IMAGES=/some/dir` points at a
+folder of already processed pictures instead. Without them, the window shows a
+plain button list.
+
 The editor opens without grabbing a device or changing mouse settings. Local
 profiles save to `$XDG_CONFIG_HOME/gillete/profiles.json` or
 `~/.config/gillete/profiles.json`. Use `--config /path/to/profiles.json` before

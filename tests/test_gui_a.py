@@ -1,0 +1,408 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+import pytest
+import shiboken6
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox
+
+from gillete import gui_diagnostics, gui_hardware
+from gillete.device_images import DeviceImages
+from gillete.gui import ActionDialog, MainWindow, window_class
+from gillete.gui_a_style import ACCENT
+from gillete.mapping_labels import copy_control, label, macro_uses, set_override
+from gillete.model import Action, Layers, MODELS, Profile, sequence
+from gillete.photo_layout import HOT, Options, SCROLL_MODE, layout
+from gillete.profile_status import active_line
+from gillete.profiles import Configuration, ProfileStore, Rule
+from test_device_images import stand_in_images
+
+V2, V3 = MODELS
+KEY = lambda *keys: Action('keys', keys=tuple('KEY_' + k for k in keys))  # noqa: E731
+
+
+@pytest.fixture(scope='module')
+def app():
+    application = QApplication.instance() or QApplication([])
+    yield application
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    """No real mice, service socket, config or cache; pictures are stand-ins."""
+    for name in ('run', 'config', 'cache'):
+        (tmp_path / name).mkdir(mode=0o700)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'run'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setenv('GILLETE_DEVICE_IMAGES', str(stand_in_images(tmp_path / 'pictures')))
+    monkeypatch.setattr(gui_diagnostics, 'discover', lambda: [])
+    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
+    return tmp_path
+
+
+def everyday():
+    return Profile('default', 'Everyday', overrides={
+        V2: Layers(normal={'side_1': KEY('LEFTCTRL', 'W'), 'side_2': KEY('F9')},
+                   shifted={'wheel_tilt_left': KEY('HOME')}),
+        V3: Layers(normal={'dpi_up': Action('disabled')})})
+
+
+def config_with(*profiles, rules=()):
+    return Configuration(profiles={p.id: p for p in profiles}, rules=list(rules))
+
+
+def open_window(path, config, images=None):
+    from gillete.gui_a import LayoutAWindow
+    store = ProfileStore(path / 'profiles.json')
+    store.save(config, expected_revision=0)
+    window = LayoutAWindow(store, images=images, download=False)
+    window.service.timer.stop()
+    sent = []
+    window.service.send = lambda *args, **kwargs: sent.append((args, kwargs))
+    return window, store, sent
+
+
+def close(window):
+    window.service.shutdown_ui()
+    window.close()
+    shiboken6.delete(window)
+
+
+def status(profile='default', mode='automatic', focus=None):
+    device = {'requested': True, 'active': True, 'profile': profile, 'error': '', 'mode': mode,
+              'retry_in_ms': 0, 'action_error': ''}
+    return {'running': True, 'focus_available': True, 'focus_pending': False, 'focus_error': '',
+            'suspend_monitor': True, 'configuration_error': '', 'startup_pending': [],
+            'focus': focus or {'address': '0x1', 'app_class': 'firefox', 'title': 'Mozilla Firefox', 'executable': ''},
+            'devices': {V2: dict(device), V3: dict(device)}}
+
+
+# ---- label text -----------------------------------------------------------------------------
+
+def test_labels_show_the_other_layer_only_when_it_differs():
+    profile = Profile('p', 'P', overrides={V2: Layers(normal={'side_1': KEY('F5')},
+                                                      shifted={'side_2': KEY('LEFTSHIFT', '2')})})
+    inherited = label(profile, V2, 'side_1', False)
+    assert (inherited.value, inherited.alt, inherited.from_mouse) == ('F5', '', False)
+    assert label(profile, V2, 'side_1', True).same_as_standard
+    standard = label(profile, V2, 'side_2', False)
+    assert standard.from_mouse and standard.value == 'Mouse setting'
+    assert (standard.alt_tag, standard.alt) == ('HS', 'Shift+2')
+    shifted = label(profile, V2, 'side_2', True)
+    assert (shifted.value, shifted.alt_tag, shifted.alt, shifted.from_mouse) == ('Shift+2', 'Std', 'Mouse setting', False)
+
+
+def test_mouse_memory_actions_are_marked_without_from_mouse_wording_and_keep_full_tooltip():
+    profile = Profile('p', 'P')
+    stored = {('left_click', False): Action('keys', keys=('BTN_LEFT',)),
+              ('left_click', True): Action('keys', keys=('BTN_LEFT',))}
+    known = label(profile, V2, 'left_click', False, stored)
+    assert known.from_mouse and known.value == 'Left click' and known.alt == ''
+    assert 'From mouse' not in known.value and 'Mouse memory' in known.tooltip
+    unread = label(profile, V2, 'side_6', False)
+    assert unread.from_mouse and unread.value == 'Mouse setting'
+    assert 'not read' in unread.tooltip
+
+
+def test_profile_targets_show_names():
+    target = Profile('wow', 'World of Warcraft')
+    profile = Profile('p', 'P', overrides={V2: Layers(normal={'side_3': Action('profile', target='wow')})})
+    assert label(profile, V2, 'side_3', profiles={'wow': target}).value == 'Profile: World of Warcraft'
+
+
+# ---- layout ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('model', MODELS)
+@pytest.mark.parametrize('view, options', [
+    ('side', Options(iw=660, lw=215, g=30, lh=26, tw=215, hot=34)),
+    ('top', Options(ih=420, lw=330, g=40, lh=25, hot=15)),
+    ('side', Options(iw=320, lw=100, g=6, lh=18, tw=124, gv=16, hot=17)),
+    ('top', Options(ih=280, lw=165, g=12, lh=18, hot=11, all_right=True, pad_v=4))])
+def test_labels_stay_inside_the_stage_and_never_overlap(model, view, options):
+    stage = layout(model, view, options)
+    rects = [QRectF(*item.rect) for item in stage.items]
+    assert len(rects) == len(HOT[model][view])
+    bounds = QRectF(0, 0, stage.width, stage.height)
+    for index, rect in enumerate(rects):
+        assert bounds.contains(rect), (stage.items[index].control, rect)
+        for other in rects[index + 1:]:
+            assert not rect.adjusted(0.5, 0.5, -0.5, -0.5).intersects(other)
+
+
+# ---- window ---------------------------------------------------------------------------------
+
+def test_hover_lights_circle_line_and_label_together_and_fades_the_rest(app, isolated):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        window.show()
+        stage = window.mice[V2].customize.stage
+        assert stage.view == 'side'
+        item = stage.items['side_2']
+        centre = QRectF(*item.rect).center()
+        move = QMouseEvent(QEvent.Type.MouseMove, centre, stage.mapToGlobal(centre), Qt.MouseButton.NoButton,
+                           Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(stage, move)
+        assert stage.hover == 'side_2'
+        look = stage.look('side_2')
+        assert look.lit and look.line_color == ACCENT and look.line_alpha == 1 and look.label_background
+        faded = stage.look('side_3')
+        assert not faded.lit and faded.line_alpha == pytest.approx(0.22)
+        x1, y1, x2, y2 = item.line
+        assert stage.item_at(QPointF((x1 + x2) / 2, (y1 + y2) / 2)) == 'side_2'
+        assert stage.item_at(QRectF(*item.hot).center()) == 'side_2'
+        stage.set_hover(None)
+        assert stage.look('side_3').line_alpha == pytest.approx(0.6)
+        window.mice[V2].customize.set_view('top')
+        stage.set_hover(SCROLL_MODE)
+        assert stage.hover is None  # the scroll mode button is the mouse's own
+    finally:
+        close(window)
+
+
+def test_mouse_tab_edit_writes_this_mouse_override_and_can_be_undone(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    new = KEY('LEFTCTRL', 'LEFTSHIFT', 'T')
+    opened = []
+
+    def answer(dialog):
+        opened.append((dialog.action, dialog.windowTitle()))
+        dialog.action = new
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    try:
+        tab = window.mice[V2]
+        tab.customize.stage.picked.emit('side_1')
+        assert opened[0][0] == KEY('LEFTCTRL', 'W') and 'Side 1 · Standard · Everyday · Naga V2' == opened[0][1]
+        saved = store.read()
+        assert saved.revision == 2
+        assert saved.profiles['default'].overrides[V2].normal['side_1'] == new
+        assert saved.profiles['default'].common == Layers()
+        assert V3 not in saved.profiles['default'].overrides or 'side_1' not in saved.profiles['default'].overrides[V3].normal
+        assert window.toast.isVisibleTo(window) and window.toast.undo.isVisibleTo(window)
+        assert 'Side 1' in window.toast.message.text()
+        window.toast.undo.click()
+        assert store.read().profiles['default'].overrides[V2].normal['side_1'] == KEY('LEFTCTRL', 'W')
+        # HyperShift layer edits land in the shifted override only.
+        tab.customize.set_layer(True)
+        tab.customize.stage.picked.emit('side_6')
+        layers = store.read().profiles['default'].overrides[V2]
+        assert layers.shifted['side_6'] == new and 'side_6' not in layers.normal
+    finally:
+        close(window)
+
+
+def test_hypershift_trigger_cannot_be_edited_on_the_hypershift_layer(app, isolated, monkeypatch):
+    profile = Profile('default', 'Everyday', overrides={V2: Layers(normal={'dpi_up': Action('hypershift', playback='held')})})
+    window, store, _ = open_window(isolated, config_with(profile))
+    told = []
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args: told.append(args[2]))
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: pytest.fail('opened an editor for the trigger'))
+    try:
+        window.edit_control(V2, 'dpi_up', True, 'default')
+        assert told and 'both layers' in told[0]
+        assert store.read().revision == 1
+    finally:
+        close(window)
+
+
+def test_copy_to_other_mouse_copies_both_layers_into_its_override(app, isolated):
+    profile = Profile('default', 'Everyday', common=Layers(shifted={'side_6': KEY('C')}),
+                      overrides={V2: Layers(normal={'side_6': KEY('A')}, shifted={'side_6': KEY('B')}),
+                                 V3: Layers(normal={'ring_finger': Action('hypershift', playback='held')})})
+    window, store, _ = open_window(isolated, config_with(profile))
+    try:
+        window.copy_control(V2, 'side_6', 'default')
+        saved = store.read().profiles['default']
+        assert saved.overrides[V3].normal['side_6'] == KEY('A') and saved.overrides[V3].shifted['side_6'] == KEY('B')
+        assert saved.common.shifted['side_6'] == KEY('C')
+        for shifted in (False, True):
+            assert saved.resolve(V3, 'side_6', shifted) == saved.resolve(V2, 'side_6', shifted)
+        assert 'copied to Naga V3 Pro' in window.toast.message.text()
+        window.undo()
+        assert 'side_6' not in store.read().profiles['default'].overrides[V3].normal
+        revision = store.read().revision
+        window.copy_control(V3, 'ring_finger', 'default')
+        assert store.read().revision == revision
+        assert 'has no Ring finger' in window.toast.message.text()
+    finally:
+        close(window)
+
+
+def test_copy_keeps_both_layers_equal_with_shared_and_inherited_shifts():
+    shared = Profile('p', 'P', common=Layers(shifted={'side_1': KEY('C')}),
+                     overrides={V2: Layers(normal={'side_1': KEY('A')}), V3: Layers(shifted={'side_1': KEY('Z')})})
+    inherited = Profile('q', 'Q', overrides={V2: Layers(normal={'side_1': KEY('A')}),
+                                             V3: Layers(shifted={'side_1': KEY('Z')})})
+    for profile in (shared, inherited):
+        copy_control(profile, V2, V3, 'side_1')
+        for shifted in (False, True):
+            assert profile.resolve(V3, 'side_1', shifted) == profile.resolve(V2, 'side_1', shifted)
+    assert 'side_1' not in inherited.overrides[V3].shifted  # still inherits Standard, as on the V2
+    set_override(inherited, V3, 'side_1', False, None)
+    assert V3 not in inherited.overrides
+
+
+def test_editor_offers_copy_to_the_other_mouse(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+
+    def press_copy(dialog):
+        buttons = dialog.findChild(QDialogButtonBox)
+        copy = next(b for b in buttons.buttons() if b.text() == 'Copy to Naga V3 Pro')
+        copy.click()
+        return dialog.DialogCode.Rejected
+    monkeypatch.setattr(ActionDialog, 'exec', press_copy)
+    try:
+        window.mice[V2].edit('side_2', False)
+        assert store.read().profiles['default'].overrides[V3].normal['side_2'] == KEY('F9')
+    finally:
+        close(window)
+
+
+def test_pin_and_automatic_links_send_the_service_pin_command(app, isolated):
+    wow = Profile('wow', 'World of Warcraft')
+    window, _, sent = open_window(isolated, config_with(everyday(), wow))
+    try:
+        tab = window.mice[V2]
+        assert 'isn’t reachable' in tab.active.text()
+        window.service.last = status()
+        window.service_status(window.service.last)
+        assert tab.active.text() == 'Active now · no window rule matches firefox'
+        assert not tab.pin_link.isVisibleTo(tab)
+        tab.select_profile('wow')
+        assert tab.active.text() == 'Not active now · Everyday is (no rule matches firefox)'
+        assert tab.pin_link.text() == 'Use World of Warcraft on this mouse now'
+        tab.pin_link.click()
+        assert sent[-1] == (('pin', V2), {'profile': 'wow'})
+        window.service.last = status('wow', 'pinned')
+        window.service_status(window.service.last)
+        assert tab.active.text() == 'Active now · pinned to this mouse'
+        assert tab.pin_link.text() == 'Back to automatic'
+        tab.pin_link.click()
+        assert sent[-1] == (('pin', V2), {'profile': None})
+        window.stop_button.click()
+        assert sent[-1] == (('stop-actions',), {})
+    finally:
+        close(window)
+
+
+def test_active_line_explains_rules_defaults_and_no_focus():
+    config = config_with(everyday(), Profile('wow', 'World of Warcraft'),
+                         rules=[Rule('wow', title='World of Warcraft', priority=20)])
+    focus = {'address': '0x2', 'app_class': 'wow.exe', 'title': 'World of Warcraft', 'executable': ''}
+    assert active_line(config, V2, 'wow', status('wow', focus=focus)).text == 'Active now · window title matches World of Warcraft'
+    line = active_line(config, V2, 'default', status('wow', focus=focus))
+    assert line.text == 'Not active now · World of Warcraft is (window title matches World of Warcraft)' and line.link == 'pin'
+    empty = {'address': '', 'app_class': '', 'title': '', 'executable': ''}
+    assert active_line(config, V2, 'default', status(focus=empty)).text == 'Active now · no window is focused'
+    off = status()
+    off['devices'][V2].update(active=False, requested=False)
+    assert 'isn’t controlling' in active_line(config, V2, 'default', off).text
+
+
+def test_profiles_map_click_jumps_to_that_mouse_editor(app, isolated, monkeypatch):
+    wow = Profile('wow', 'World of Warcraft', overrides={V2: Layers(shifted={'side_2': KEY('LEFTSHIFT', '2')})})
+    window, _, _ = open_window(isolated, config_with(everyday(), wow))
+    opened = []
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: opened.append(dialog.windowTitle()) or 0)
+    try:
+        window.show_tab('profiles')
+        page = window.profiles_page
+        page.selected = 'wow'
+        page.refresh()
+        assert page.heading.text().startswith('World of Warcraft · ')
+        page.map_layer.select('hs', emit=True)
+        assert page.side.labels['side_2'].value == 'Shift+2'
+        page.side.picked.emit('side_2')
+        assert opened == ['Side 2 · HyperShift · World of Warcraft · Naga V2']
+        tab = window.mice[V2]
+        assert window.pages.currentWidget() is tab and tab.profile_id() == 'wow' and tab.customize.shifted
+    finally:
+        close(window)
+
+
+def test_macros_list_every_macro_assignment_and_edit_where_it_is_stored(app, isolated, monkeypatch):
+    macro = sequence(('KEY_LEFTALT', 'KEY_H'), ('KEY_O',))
+    excel = Profile('excel', 'Excel sequence', Layers(normal={'side_1': macro}),
+                    {V2: Layers(normal={'side_1': KEY('A')}), V3: Layers(shifted={'side_4': macro})})
+    uses = macro_uses(config_with(everyday(), excel))
+    assert [(u.profile, u.model, u.control, u.shifted, u.where) for u in uses] == [
+        ('excel', None, 'side_1', False, 'Naga V3 only'), ('excel', V3, 'side_4', True, 'Naga V3')]
+    window, store, _ = open_window(isolated, config_with(everyday(), excel))
+    replacement = sequence(('KEY_LEFTCTRL', 'KEY_C'),)
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: setattr(dialog, 'action', replacement) or 1)
+    try:
+        page = window.macros_page
+        window.show_tab('macros')
+        assert page.table.rowCount() == 2
+        assert page.table.item(0, 1).text() == 'Naga V3 only' and page.table.item(0, 4).text().startswith('9 steps')
+        page.table.cellWidget(0, 5).click()
+        assert store.read().profiles['excel'].common.normal['side_1'] == replacement
+    finally:
+        close(window)
+
+
+def test_tray_menu_still_works_with_the_new_window(app, isolated):
+    window, _, sent = open_window(isolated, config_with(everyday()))
+    try:
+        window.populate_tray_menu()
+        titles = [a.text() for a in window.tray_menu.actions()]
+        assert titles[0] == 'Open Gillete' and any(t.startswith('Naga V2 HyperSpeed') for t in titles)
+        submenu = next(a.menu() for a in window.tray_menu.actions() if a.menu() and a.text().startswith('Naga V3'))
+        next(a for a in submenu.actions() if a.data() == 'default').trigger()
+        assert sent[-1] == (('pin', V3), {'profile': 'default'})
+    finally:
+        close(window)
+
+
+# ---- pictures missing ---------------------------------------------------------------------
+
+def test_without_pictures_customize_shows_the_button_list_and_a_download_button(app, isolated, monkeypatch):
+    empty = isolated / 'empty'
+    empty.mkdir()
+    images = DeviceImages(fetch=lambda url: (_ for _ in ()).throw(OSError('offline')), override=empty, cache=empty)
+    window, _, _ = open_window(isolated, config_with(everyday()), images=images)
+    try:
+        window.show()
+        page = window.mice[V2].customize
+        assert not page.center.isVisible() and page.list.isVisible() and page.missing.isVisible()
+        assert page.download.text() == 'Download pictures'
+        assert not window.mice[V2].list_toggle.isVisible()
+        row = page.list.rows['side_1']
+        assert row.text(1) == 'Ctrl+W' and row.text(2) == 'Ctrl+W'
+        assert page.list.rows['side_6'].font(1).italic()
+        page.download.click()
+        for _ in range(200):
+            QTest.qWait(5)
+            if window.image_job is None:
+                break
+        assert window.image_job is None and 'offline' in page.missing_text.text()
+        assert page.download.isEnabled()
+    finally:
+        close(window)
+
+
+# ---- opt-in ---------------------------------------------------------------------------------
+
+def test_the_new_window_is_opt_in(monkeypatch):
+    from gillete.gui_a import LayoutAWindow
+    monkeypatch.delenv('GILLETE_LAYOUT', raising=False)
+    assert window_class() is MainWindow
+    assert window_class('classic') is MainWindow
+    assert window_class('a') is LayoutAWindow
+    monkeypatch.setenv('GILLETE_LAYOUT', 'a')
+    assert window_class() is LayoutAWindow
+    assert window_class('classic') is MainWindow
+    with pytest.raises(ValueError):
+        window_class('b')
+
+
+def test_cli_passes_the_layout_switch_to_the_gui(monkeypatch, tmp_path):
+    from gillete import cli, gui
+    calls = []
+    monkeypatch.setattr(gui, 'start', lambda store, **kwargs: calls.append(kwargs) or 0)
+    assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui', '--layout', 'a']) == 0
+    assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui']) == 0
+    assert calls[0]['layout'] == 'a' and calls[1]['layout'] is None

@@ -27,6 +27,8 @@ def main(argv=None):
     gui = sub.add_parser("gui", help="Open the native profile editor")
     gui.add_argument('--background', action='store_true', help='Start in the tray when available')
     gui.add_argument('--start-service', action='store_true', help='Also start the service, using saved startup mouse choices')
+    gui.add_argument('--layout', choices=('a', 'classic'), help='Window layout: a (the redesigned window) or classic; '
+                     'also set by GILLETE_LAYOUT. The classic window is the default')
     daemon = sub.add_parser('daemon', help='Run the user service; startup mouse choices are off by default')
     daemon.add_argument('--trace-controls', action='store_true', help='Expose bounded mouse-control edges in status for an isolated acceptance test')
     control = sub.add_parser('control', help='Control the user service')
@@ -75,7 +77,8 @@ def main(argv=None):
         else:
             from .gui import start
             return start(store, background=getattr(args, 'background', False),
-                         start_service=getattr(args, 'start_service', False))
+                         start_service=getattr(args, 'start_service', False),
+                         layout=getattr(args, 'layout', None))
     except (ValueError, OSError, RuntimeError) as error:
         print(f"gillete: {error}", file=sys.stderr)
         return 1

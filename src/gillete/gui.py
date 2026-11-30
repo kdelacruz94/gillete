@@ -959,8 +959,21 @@ class MainWindow(TrayMenu, QMainWindow):
         self.diagnostics.refresh_devices()
 
 
-def start(store=None, *, background=False, start_service=False):
+def window_class(layout=None):
+    """The default editor, or layout A when chosen with --layout a or GILLETE_LAYOUT=a."""
+    import os
+    choice = (layout or os.environ.get('GILLETE_LAYOUT', '')).strip().lower()
+    if choice in ('', 'classic'):
+        return MainWindow
+    if choice == 'a':
+        from .gui_a import LayoutAWindow
+        return LayoutAWindow
+    raise ValueError(f'Unknown window layout: {choice} (use a or classic)')
+
+
+def start(store=None, *, background=False, start_service=False, layout=None):
     from .gui_instance import EditorInstance
+    window_type = window_class(layout)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("Gillete")
     app.setDesktopFileName('org.gillete.Gillete')
@@ -970,7 +983,7 @@ def start(store=None, *, background=False, start_service=False):
     try:
         if not instance.claim(show=not background, start_service=start_service):
             return 0
-        window = MainWindow(store)
+        window = window_type(store)
         def requested(data):
             if data['show']:
                 window.open_from_tray()
@@ -993,6 +1006,8 @@ def start(store=None, *, background=False, start_service=False):
                 window.application_job.wait()
             if window.hardware.job is not None:
                 window.hardware.job.wait()
+            if getattr(window, 'image_job', None) is not None:
+                window.image_job.wait()
             shiboken6.delete(window)
         instance.close()
         shiboken6.delete(instance)
