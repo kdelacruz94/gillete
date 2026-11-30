@@ -1,0 +1,78 @@
+"""Tray icon and menu shared by the editor windows.
+
+A window using this mixin provides ``store``, ``config``, ``service`` (a
+ServicePanel) and ``hardware`` (a HardwarePanel).
+"""
+
+from PySide6.QtGui import QActionGroup, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+from .model import MODELS
+
+
+class TrayMenu:
+    def install_tray(self):
+        self.tray = None
+        self.tray_menu = QMenu(self)
+        self.tray_menu.aboutToShow.connect(self.populate_tray_menu)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(QIcon.fromTheme("input-mouse"), self)
+            self.tray.setToolTip("Gillete — profile editor (service not active)")
+            self.tray.setContextMenu(self.tray_menu)
+            self.tray.show()
+            QApplication.instance().setQuitOnLastWindowClosed(False)
+
+    def open_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def populate_tray_menu(self):
+        menu = self.tray_menu
+        menu.clear()
+        menu.addAction('Open Gillete', self.open_from_tray)
+        try:
+            config = self.store.read()
+        except (ValueError, OSError) as error:
+            menu.addAction('Cannot read profiles: ' + str(error)).setEnabled(False)
+            config = self.config
+        menu.addSeparator()
+        for model, name in zip(MODELS, ('Naga V2 HyperSpeed', 'Naga V3 Pro')):
+            pinned = config.pinned.get(model)
+            mode = 'Pinned: ' + config.profiles[pinned].name if pinned else 'Automatic'
+            submenu = menu.addMenu(f'{name} — {mode}')
+            group = QActionGroup(submenu)
+            group.setExclusive(True)
+            for label, identifier in [('Automatic', None), *[(p.name, p.id) for p in config.profiles.values()]]:
+                action = submenu.addAction(label)
+                action.setData(identifier or 'automatic')
+                action.setCheckable(True)
+                action.setChecked(identifier == pinned)
+                group.addAction(action)
+                action.triggered.connect(lambda _checked=False, m=model, p=identifier: self.select_pin(m, p))
+            submenu.addSeparator()
+            state = self.service.last['devices'][model] if self.service.last else None
+            active_name = config.profiles.get(state['profile']).name if state and state['profile'] in config.profiles else ''
+            submenu.addAction('Active: ' + active_name if state and state['active'] else 'Software control inactive').setEnabled(False)
+            enabled = state and (state['requested'] or state['active'])
+            command = 'disable' if enabled else 'enable'
+            control = submenu.addAction('Disable software control' if enabled else 'Enable software control')
+            control.setEnabled(state is not None)
+            control.triggered.connect(lambda _checked=False, m=model, c=command: self.service.send(c, m))
+        menu.addSeparator()
+        if self.service.last is None:
+            menu.addAction('Start background service', self.service.start_service)
+        stop = menu.addAction('Stop all software actions', lambda: self.service.send('stop-actions'))
+        stop.setEnabled(self.service.last is not None)
+        menu.addAction('Quit editor', self.request_quit)
+
+    def select_pin(self, model, identifier):
+        # A missing cached status is not proof the daemon is absent. The worker
+        # requests live validation or interlocks a genuinely offline save.
+        self.service.send('pin', model, profile=identifier)
+
+    def request_quit(self):
+        if self.hardware.busy:
+            QMessageBox.information(self, "Mouse operation in progress", "Wait for the current mouse operation to finish before quitting.")
+        else:
+            QApplication.instance().quit()
