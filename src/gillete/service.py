@@ -24,6 +24,9 @@ from .hardware import journal_directory
 from .model import MODELS
 
 
+SEAT_GRACE_SECONDS = 15
+
+
 def socket_path():
     return Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'gillete/control.sock'
 
@@ -44,6 +47,14 @@ class Daemon:
         self.retry_at = {}
         self.suspended = False
         self.sleep_monitor_ready = False
+        # The desktop session can go inactive without a suspend (a console
+        # switch, another login on the seat). The compositor then drops every
+        # input device, including the virtual keyboard, and the user loses
+        # access to the mouse nodes until the session is active again.
+        self.seat_active = True
+        self.seat_monitor_ready = False
+        self.seat_changed_at = None
+        self.seat_query = None
         self.shutdown = asyncio.Event()
         self.config_error = ''
         self.command_lock = asyncio.Lock()
@@ -74,6 +85,7 @@ class Daemon:
                 'focus_pending': self.coordinator.focus_pending,
                 'focus': asdict(self.coordinator.window), 'focus_error': self.focus.last_error,
                 'suspended': self.suspended, 'suspend_monitor': self.sleep_monitor_ready,
+                'session_active': self.seat_active, 'session_monitor': self.seat_monitor_ready,
                 'emergency_shortcut': self.emergency.label if self.emergency.installed else None,
                 'emergency_shortcut_configured': self.emergency.label,
                 'emergency_shortcut_saved': self.coordinator.config.emergency_shortcut,
@@ -177,7 +189,7 @@ class Daemon:
                 pass
 
     async def start_preferences(self):
-        if (not self.startup_pending or self.shutdown.is_set() or self.suspended
+        if (not self.startup_pending or self.shutdown.is_set() or self.suspended or not self.seat_active
                 or not self.sleep_monitor_ready or not self.coordinator.available
                 or self.coordinator.focus_pending or self.config_error):
             return
@@ -213,7 +225,10 @@ class Daemon:
                     session.error, session.retryable = str(error) or type(error).__name__, False
                 if session.error:
                     self.errors[model] = session.error
-                    if not session.retryable:
+                    if (not session.retryable and getattr(session, 'seat_sensitive', False)
+                            and await self.seat_interrupted()):
+                        self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
+                    elif not session.retryable:
                         self.requested.discard(model)
                 self.retry_at[model] = time.monotonic() + 5
         devices = discover()
@@ -221,7 +236,9 @@ class Daemon:
             for session in self.sessions.values():
                 session.stop_requested.set()
         for model in list(self.requested):
-            if (model in self.sessions or self.suspended or not self.sleep_monitor_ready
+            if model not in self.sessions and not self.seat_active:
+                self.errors.setdefault(model, 'Waiting for the desktop session to become active')
+            if (model in self.sessions or self.suspended or not self.seat_active or not self.sleep_monitor_ready
                     or not self.coordinator.available or self.coordinator.focus_pending):
                 continue
             if time.monotonic() < self.retry_at.get(model, 0):
@@ -284,6 +301,93 @@ class Daemon:
                 process.terminate()
                 await process.wait()
 
+    async def busctl(self, *args):
+        process = await asyncio.create_subprocess_exec(
+            'busctl', '--system', '--json=short', *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(process.communicate(), 3)
+        except BaseException:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            raise
+        if process.returncode or len(out) > 65536:
+            raise RuntimeError('Desktop session query failed')
+        return json.loads(out)['data']
+
+    async def desktop_session(self):
+        """Object path of the logind session this service's desktop runs in."""
+        session = os.environ.get('XDG_SESSION_ID', '')
+        if not session:
+            # "auto" is the caller's session, or else the user's display session.
+            session = await self.busctl('get-property', 'org.freedesktop.login1', '/org/freedesktop/login1/session/auto',
+                                        'org.freedesktop.login1.Session', 'Id')
+        path, = await self.busctl('call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+                                  'org.freedesktop.login1.Manager', 'GetSession', 's', str(session))
+        if not isinstance(path, str) or not path.startswith('/org/freedesktop/login1/session/'):
+            raise RuntimeError('Unexpected desktop session path')
+        return path
+
+    async def refresh_seat(self):
+        if self.seat_query is None:
+            return
+        active = await self.busctl('get-property', 'org.freedesktop.login1', self.seat_query,
+                                   'org.freedesktop.login1.Session', 'Active')
+        if not isinstance(active, bool):
+            raise RuntimeError('Unexpected desktop session state')
+        if active != self.seat_active:
+            self.seat_active = active
+            self.seat_changed_at = time.monotonic()
+            if not active:
+                # Same as a suspend: release held output now, then end the
+                # sessions without forgetting which mice were requested.
+                async with self.coordinator.lock:
+                    for engine in self.coordinator.engines.values():
+                        await engine.cancel(preserve_pointer=False)
+                for session in self.sessions.values():
+                    session.stop_requested.set()
+
+    async def seat_interrupted(self):
+        """True when a failure may have come from the session going inactive."""
+        if not self.seat_monitor_ready:
+            return False
+        try:
+            await self.refresh_seat()
+        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError):
+            return False
+        return (not self.seat_active or self.seat_changed_at is not None
+                and time.monotonic() - self.seat_changed_at < SEAT_GRACE_SECONDS)
+
+    async def watch_seat(self):
+        # Never ends the service: without a session monitor, mice behave as
+        # before this watcher existed (a seat loss needs a manual Enable).
+        while not self.shutdown.is_set():
+            process = None
+            try:
+                self.seat_query = await self.desktop_session()
+                process = await asyncio.create_subprocess_exec(
+                    'dbus-monitor', '--system',
+                    f"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{self.seat_query}'",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16384)
+                while line := await process.stdout.readline():
+                    if b'member=NameAcquired' in line:
+                        await self.refresh_seat()
+                        self.seat_monitor_ready = True
+                    elif b'member=PropertiesChanged' in line and self.seat_monitor_ready:
+                        await self.refresh_seat()
+            except (OSError, ValueError, RuntimeError, asyncio.TimeoutError):
+                pass
+            finally:
+                self.seat_monitor_ready = False
+                self.seat_query = None
+                if not self.seat_active:
+                    self.seat_active, self.seat_changed_at = True, time.monotonic()
+                if process is not None and process.returncode is None:
+                    process.terminate()
+                    await process.wait()
+            await asyncio.sleep(5)
+
     async def run(self, path=None):
         if os.geteuid() == 0:
             raise RuntimeError('Run the service as your desktop user, not root')
@@ -300,6 +404,7 @@ class Daemon:
             server = await asyncio.start_unix_server(self.client, str(path), limit=16385)
             os.chmod(path, 0o600)
             jobs = [asyncio.create_task(self.focus.run()), asyncio.create_task(self.watch_sleep()),
+                    asyncio.create_task(self.watch_seat()),
                     asyncio.create_task(self.watch_config()), asyncio.create_task(self.supervise()),
                     asyncio.create_task(self.shutdown.wait())]
             for sig in (signal.SIGINT, signal.SIGTERM):

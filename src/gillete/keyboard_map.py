@@ -17,6 +17,10 @@ from tempfile import TemporaryDirectory
 from .function_keymap import MAX_TEXT, compile_keymap
 
 
+class KeyboardLost(RuntimeError):
+    """Hyprland no longer lists the virtual keyboard or its map, as after a seat change."""
+
+
 class KeyboardMap:
     def __init__(self, name, signature=None):
         if not re.fullmatch(r'gillete-virtual-input(?:-[a-z0-9]+)*-[0-9a-f]{32}', name):
@@ -88,7 +92,7 @@ class KeyboardMap:
             if keyboard is not None: break
             await asyncio.sleep(.1)
         else:
-            raise RuntimeError('Hyprland did not discover the Gillete virtual keyboard')
+            raise KeyboardLost('Hyprland did not discover the Gillete virtual keyboard')
         self.address, self.rules = keyboard['address'], self.current_rules(keyboard)
         self.source_value = await self.global_source()
         source = None
@@ -127,7 +131,7 @@ class KeyboardMap:
                 or keyboard['address'] != self.address or self.current_rules(keyboard) != self.rules
                 or keyboard.get('active_keymap') not in self.compiled.layout_names
                 or await self.global_source() != self.source_value):
-            raise RuntimeError('Gillete function-key map was not retained by Hyprland')
+            raise KeyboardLost('Gillete function-key map was not retained by Hyprland')
         if self.read_source(self.path)[1] != self.file_hash:
             raise RuntimeError('Gillete virtual keymap file changed')
         if self.source_path and self.read_source(self.source_path)[1] != self.source_hash:
