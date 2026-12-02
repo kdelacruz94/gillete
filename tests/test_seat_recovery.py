@@ -242,3 +242,30 @@ def test_watcher_follows_property_signals_and_never_ends_the_service(tmp_path, m
             with pytest.raises(asyncio.CancelledError):
                 await task
     asyncio.run(check())
+
+
+def test_a_button_held_during_a_restart_waits_and_retries(tmp_path):
+    # A wake or reconnect often lands mid-click. Grabbing then would strand the
+    # press, so the session refuses, but the mouse must stay requested.
+    from gillete.device_session import ButtonsHeld, retryable_session_error
+
+    class Source:
+        info = SimpleNamespace(vendor=0x1532, product=0xB4)
+        def active_keys(self): return [272]
+        def grab(self): raise AssertionError('A held button must not be grabbed')
+        def close(self): pass
+
+    async def check():
+        device = Device(MODEL, 'Test', '2.4 GHz', 0xB4, '/test', 'test')
+        device.interfaces = [{'kind': 'input', 'path': '/dev/input/test'}]
+        session = DeviceSession(device, ProfileCoordinator(Configuration()), tmp_path, None)
+        import gillete.device_session as sessions
+        original = sessions.InputDevice
+        sessions.InputDevice = lambda _path: Source()
+        try:
+            with pytest.raises(ButtonsHeld) as caught:
+                session.open_inputs()
+        finally:
+            sessions.InputDevice = original
+        assert retryable_session_error(caught.value)
+    asyncio.run(check())

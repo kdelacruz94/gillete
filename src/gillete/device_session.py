@@ -32,6 +32,10 @@ class SessionInterrupted(ProtocolError):
     """A known normal-mode restart or lost desktop monitor needs a new session."""
 
 
+class ButtonsHeld(SessionInterrupted):
+    """A button was down when the session started; grabbing it would strand the press."""
+
+
 def retryable_session_error(error):
     # Classify the outer failure only. A recovery/identity error must not become
     # retryable merely because a transport timeout appears in its cause chain.
@@ -221,7 +225,7 @@ class DeviceSession:
                 with device_io():
                     held = source.active_keys()
                 if held:
-                    raise ProtocolError('Release all mouse buttons before enabling software remapping')
+                    raise ButtonsHeld('Release all mouse buttons before enabling software remapping')
                 try:
                     with device_io():
                         source.grab()
