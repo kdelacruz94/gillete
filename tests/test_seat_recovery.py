@@ -268,4 +268,5 @@ def test_a_button_held_during_a_restart_waits_and_retries(tmp_path):
         finally:
             sessions.InputDevice = original
         assert retryable_session_error(caught.value)
+        assert "held: BTN_LEFT" in str(caught.value) and "replug" in str(caught.value)
     asyncio.run(check())

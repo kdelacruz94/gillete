@@ -9,7 +9,7 @@ import struct
 import time
 from uuid import uuid4
 
-from evdev import InputDevice
+from evdev import InputDevice, ecodes
 
 from .applications import launch_command
 from .device_controls import Controls
@@ -30,6 +30,11 @@ from .stored_actions import from_snapshot, unresolved
 
 class SessionInterrupted(ProtocolError):
     """A known normal-mode restart or lost desktop monitor needs a new session."""
+
+
+def key_name(code):
+    name = ecodes.KEY.get(code) or ecodes.BTN.get(code) or str(code)
+    return name[0] if isinstance(name, (list, tuple)) else name
 
 
 class ButtonsHeld(SessionInterrupted):
@@ -225,7 +230,11 @@ class DeviceSession:
                 with device_io():
                     held = source.active_keys()
                 if held:
-                    raise ButtonsHeld('Release all mouse buttons before enabling software remapping')
+                    # Lost input events can leave a key down in the kernel with
+                    # nothing pressed; only a fresh device node clears that.
+                    names = ', '.join(key_name(code) for code in sorted(held))
+                    raise ButtonsHeld('Release all mouse buttons before enabling software remapping (held: ' + names
+                                      + '). If nothing is pressed, unplug and replug the mouse or its receiver.')
                 try:
                     with device_io():
                         source.grab()
