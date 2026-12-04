@@ -2,7 +2,7 @@
 # directory, pins its SHA256, and runs makepkg. No service is enabled on install.
 pkgname=gillete
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')
