@@ -27,6 +27,10 @@ from .model import MODELS
 SEAT_GRACE_SECONDS = 15
 
 
+class DesktopNotReady(ValueError):
+    """Enable refused because focus, suspend or session monitoring is not settled."""
+
+
 def socket_path():
     return Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'gillete/control.sock'
 
@@ -127,7 +131,7 @@ class Daemon:
             self.startup_pending.discard(model)
             if (not self.sleep_monitor_ready or not self.coordinator.available
                     or self.coordinator.focus_pending or self.suspended):
-                raise ValueError('Focus and suspend monitoring must be available with current focus details before enabling a mouse')
+                raise DesktopNotReady('Focus and suspend monitoring must be available with current focus details before enabling a mouse')
             # A shutdown during the compositor request must finish ownership
             # verification so cleanup can remove any shortcut that was created.
             installation = asyncio.create_task(self.emergency.install())
@@ -138,7 +142,7 @@ class Daemon:
                 raise
             if (self.shutdown.is_set() or self.suspended or not self.sleep_monitor_ready
                     or not self.coordinator.available or self.coordinator.focus_pending):
-                raise ValueError('Desktop monitoring changed while enabling the mouse; try again when ready')
+                raise DesktopNotReady('Desktop monitoring changed while enabling the mouse; try again when ready')
             self.requested.add(model)
             self.errors.pop(model, None)
             self.retry_at[model] = 0
@@ -200,6 +204,13 @@ class Daemon:
                     continue
                 try:
                     await self._command({'command': 'enable', 'model': model})
+                except DesktopNotReady:
+                    # Focus or suspend state moved while the shortcut was being
+                    # installed (common in the first seconds after login). That
+                    # is the same wait as before the attempt, not a failure:
+                    # keep the choice and try again once the monitors settle.
+                    self.startup_pending.add(model)
+                    return
                 except (OSError, ValueError, RuntimeError) as error:
                     self.errors[model] = 'Startup: ' + str(error)
 
