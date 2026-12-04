@@ -197,13 +197,25 @@ class HyprlandWatcher:
         refresh = asyncio.Event()
         refresh.set()  # Subscribe before the initial query.
 
+        # Hyprland repeats both active-window events whenever the focused
+        # window's title changes (a browser tab counting up resends them about
+        # 30 times a second). Only a new address or class is a focus move;
+        # treating every repeat as one cancelled turbo and HyperShift before
+        # they could run.
+        focused = {b'activewindowv2>>': None, b'activewindow>>': None}
+
         async def events():
             while True:
                 line = await reader.readline()
                 if not line:
                     raise ConnectionError('Hyprland event stream disconnected')
-                moved = line.startswith((b'activewindowv2>>', b'activewindow>>'))
-                if moved or line.startswith((b'windowtitle>>', b'windowtitlev2>>')):
+                kind = next((k for k in focused if line.startswith(k)), None)
+                moved = False
+                if kind is not None:
+                    value = line[len(kind):].rstrip(b'\n')
+                    identity = value if kind == b'activewindowv2>>' else value.split(b',', 1)[0]
+                    moved, focused[kind] = identity != focused[kind], identity
+                if kind is not None or line.startswith((b'windowtitle>>', b'windowtitlev2>>')):
                     await self.coordinator.focus_event(moved=moved)
                     refresh.set()
 
