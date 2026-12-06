@@ -1,3 +1,8 @@
+# The one way to run the daemon on the default profile file: the Gillete window
+# (Start background service, or the autostart entry's --start-service) runs
+# `systemctl --user start gillete.service` when this unit is installed.
+# Command-line launches from a mouse button run in their own transient scope,
+# outside this unit's control group.
 [Unit]
 Description=Gillete mouse profile service
 After=graphical-session.target

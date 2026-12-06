@@ -9,8 +9,12 @@ from .keyboard_map import KeyboardMap
 
 
 class UInputOutput:
-    """Only constructed when software remapping is explicitly enabled."""
-    def __init__(self, suffix=''):
+    """Only constructed when software remapping is explicitly enabled.
+
+    signature names the Hyprland instance the daemon's focus watcher selected; the
+    keymap targets it even when the daemon's environment lacks or misnames it.
+    """
+    def __init__(self, suffix='', signature=None):
         name = 'Gillete virtual input' + (' ' + suffix if suffix else '') + ' ' + uuid4().hex
         keys = sorted({value for name, value in ecodes.ecodes.items()
                        if name.startswith(('KEY_', 'BTN_')) and isinstance(value, int)
@@ -19,7 +23,7 @@ class UInputOutput:
                               ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_WHEEL, ecodes.REL_HWHEEL]},
                              name=name, phys='gillete/uinput', bustype=ecodes.BUS_VIRTUAL)
         self.closed = False
-        self.keymap = KeyboardMap(name.lower().replace(' ', '-'))
+        self.keymap = KeyboardMap(name.lower().replace(' ', '-'), signature)
 
     async def prepare_keyboard(self):
         await self.keymap.install()

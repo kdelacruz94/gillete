@@ -276,7 +276,7 @@ def session_setup(tmp_path, monkeypatch):
         io.device_serial()
         return snapshot
     class Output:
-        def __init__(self, *_args): self.keymap = SimpleNamespace(watch=self.watch)
+        def __init__(self, *_args, **_kwargs): self.keymap = SimpleNamespace(watch=self.watch)
         async def watch(self): await asyncio.Future()
         async def prepare_keyboard(self): pass
         async def restore_keyboard(self): pass

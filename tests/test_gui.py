@@ -821,6 +821,82 @@ def test_service_panel_distinguishes_backoff_waiting_and_actionable_failure(app,
         shiboken6.delete(panel)
 
 
+def fake_systemctl(tmp_path, monkeypatch, start_status=0):
+    """A systemctl on PATH that knows gillete.service and records each call."""
+    import json
+    import sys
+    tools = tmp_path / 'bin'
+    tools.mkdir(parents=True)
+    script = tools / 'systemctl'
+    script.write_text(f'#!{sys.executable}\n'
+                      'import json, sys\n'
+                      f'with open({str(tmp_path / "systemctl.log")!r}, "a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                      f'if sys.argv[2] == "start" and {start_status}:\n'
+                      '    sys.stderr.write("Job for gillete.service failed.\\n")\n'
+                      f'    raise SystemExit({start_status})\n')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}{os.pathsep}{os.environ["PATH"]}')
+    return lambda: [json.loads(line) for line in (tmp_path / 'systemctl.log').read_text().splitlines()] \
+        if (tmp_path / 'systemctl.log').exists() else []
+
+
+def detached_spawns(monkeypatch):
+    import gillete.gui_service as module
+    spawned = []
+    monkeypatch.setattr(module, 'QProcess', SimpleNamespace(
+        startDetached=lambda program, arguments: spawned.append((program, arguments)) or (True, 1)))
+    return spawned
+
+
+def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file(app, tmp_path, monkeypatch):
+    from gillete.gui_service import ServicePanel
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    spawned = detached_spawns(monkeypatch)
+    for start_status in (0, 1):
+        calls = fake_systemctl(tmp_path / str(start_status), monkeypatch, start_status)
+        panel = ServicePanel(ProfileStore())
+        panel.timer.stop()
+        try:
+            panel.spawn_service()
+            assert calls() == [['--user', 'cat', 'gillete.service'], ['--user', 'start', 'gillete.service']]
+            text = panel.info.toPlainText()
+            if start_status:
+                assert 'Could not start gillete.service' in text and 'exit status 1' in text and 'failed' in text
+            else:
+                assert text.startswith('Starting service')
+        finally:
+            shiboken6.delete(panel)
+    assert spawned == []
+
+
+def test_service_start_keeps_the_detached_spawn_for_an_alternate_profile_file_or_no_unit(app, tmp_path, monkeypatch):
+    import sys
+    from gillete.gui_service import ServicePanel
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    calls = fake_systemctl(tmp_path, monkeypatch)
+    spawned = detached_spawns(monkeypatch)
+    alternate = tmp_path / 'other/profiles.json'
+    panel = ServicePanel(ProfileStore(alternate))
+    panel.timer.stop()
+    try:
+        panel.spawn_service()
+        assert calls() == []
+        assert spawned == [(sys.executable, ['-m', 'gillete.cli', '--config', str(alternate), 'daemon'])]
+        assert panel.info.toPlainText().startswith('Starting service')
+    finally:
+        shiboken6.delete(panel)
+    # The default profile file without an installed unit also keeps the detached spawn.
+    (tmp_path / 'bin/systemctl').write_text(f'#!{sys.executable}\nraise SystemExit(1)\n')
+    default = ProfileStore()
+    panel = ServicePanel(default)
+    panel.timer.stop()
+    try:
+        panel.spawn_service()
+        assert spawned[-1] == (sys.executable, ['-m', 'gillete.cli', '--config', str(default.path), 'daemon'])
+    finally:
+        shiboken6.delete(panel)
+
+
 def test_diagnostics_refresh_service_updates_and_disconnection_never_open_hardware(app, tmp_path, monkeypatch):
     from gillete import gui_diagnostics, hid
     from gillete.devices import Device

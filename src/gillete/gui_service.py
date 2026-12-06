@@ -1,6 +1,7 @@
 """Native service controls; opening this panel never enables a mouse."""
 
 import asyncio
+import subprocess
 import sys
 
 from PySide6.QtCore import QProcess, QTimer, Signal
@@ -8,8 +9,22 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBox
 
 from .gui_hardware import HardwareJob
 from .model import MODELS
+from .profiles import default_path
 from .service import request
 from .profile_selection import Selection, select as select_profile
+
+
+SERVICE_UNIT = 'gillete.service'
+
+
+def user_systemctl(*arguments):
+    """Run `systemctl --user`; returns (exit status, message), with status None if it could not run."""
+    try:
+        result = subprocess.run(['systemctl', '--user', *arguments], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, str(error)
+    return result.returncode, result.stderr.strip() or result.stdout.strip()
 
 
 class ServicePanel(QWidget):
@@ -67,6 +82,18 @@ class ServicePanel(QWidget):
         self.send('ensure-service')
 
     def spawn_service(self):
+        # On the default profile file the installed user unit runs the daemon, so
+        # systemd restarts it after a crash and stops it in order at logout. An
+        # alternate --config, or no installed unit, keeps the detached spawn.
+        if self.store.path.resolve() == default_path().resolve() and user_systemctl('cat', SERVICE_UNIT)[0] == 0:
+            status, message = user_systemctl('start', SERVICE_UNIT)
+            if status == 0:
+                self.info.setPlainText('Starting service… Saved startup mouse choices will apply.')
+            else:
+                self.info.setPlainText(f'Could not start {SERVICE_UNIT}'
+                                       + (f' (systemctl exit status {status})' if status is not None else '')
+                                       + (f': {message}' if message else '.'))
+            return
         ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(self.store.path), 'daemon'])
         self.info.setPlainText('Starting service… Saved startup mouse choices will apply.' if ok else 'Could not start the service.')
 

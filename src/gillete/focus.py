@@ -18,6 +18,8 @@ class ProfileCoordinator:
         self.available = False
         self.focus_pending = False
         self.focus_revision = 0
+        # The Hyprland instance the focus watcher connected to; sessions configure it.
+        self.signature = ""
         self.lock = asyncio.Lock()
 
     async def attach(self, identity: str, engine: Engine):
@@ -159,12 +161,19 @@ class HyprlandWatcher:
         if self.signature and "/" not in self.signature and self.signature not in {".", ".."}:
             path = self.runtime / "hypr" / self.signature / ".socket2.sock"
             if path.exists():
-                return path
+                return self.selected(path)
         candidates = list((self.runtime / "hypr").glob("*/.socket2.sock"))
         if len(candidates) != 1:
             raise RuntimeError("No unambiguous Hyprland event socket")
         self.signature = candidates[0].parent.name
-        return candidates[0]
+        return self.selected(candidates[0])
+
+    def selected(self, path):
+        # Publish the choice so virtual keyboards follow the instance focus comes
+        # from, even when the daemon's environment lacks or misnames it.
+        if self.coordinator is not None:
+            self.coordinator.signature = self.signature
+        return path
 
     async def run(self):
         try:

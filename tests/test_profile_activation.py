@@ -141,7 +141,7 @@ def test_startup_allows_unused_draft_before_output_setup_without_mouse_ownership
         session = DeviceSession(SimpleNamespace(model=model, product_id=product), coordinator, tmp_path, None)
         observed = []
         class Output:
-            def __init__(self, suffix): observed.append('created')
+            def __init__(self, suffix, signature=None): observed.append('created')
             async def prepare_keyboard(self):
                 observed.append('prepared')
                 session.stop_requested.set()

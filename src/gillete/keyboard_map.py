@@ -22,6 +22,9 @@ class KeyboardLost(RuntimeError):
 
 
 class KeyboardMap:
+    """signature is the Hyprland instance to configure. The daemon passes the one its
+    focus watcher selected; $HYPRLAND_INSTANCE_SIGNATURE is only the fallback for
+    callers without a watcher."""
     def __init__(self, name, signature=None):
         if not re.fullmatch(r'gillete-virtual-input(?:-[a-z0-9]+)*-[0-9a-f]{32}', name):
             raise ValueError('Keyboard correction requires a unique owned Gillete output name')

@@ -68,7 +68,7 @@ def test_session_restores_mode_and_releases_inputs_even_if_output_close_fails(tm
         def _exchange(self, command): self.mode = command.payload
     io = IO()
     class Output:
-        def __init__(self, suffix): pass
+        def __init__(self, suffix, signature=None): pass
         async def prepare_keyboard(self):
             if fail_keyboard_setup:
                 raise RuntimeError('Keymap setup failure')
@@ -152,7 +152,7 @@ def test_stop_during_keyboard_setup_never_takes_mouse_ownership(tmp_path, monkey
         started, finish = asyncio.Event(), asyncio.Event()
         released = []
         class Output:
-            def __init__(self, suffix): pass
+            def __init__(self, suffix, signature=None): pass
             async def prepare_keyboard(self):
                 started.set()
                 await finish.wait()

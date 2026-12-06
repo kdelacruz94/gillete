@@ -1,7 +1,9 @@
 """Installed desktop applications, resolved by ID using the system registry."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import shutil
 
 from .model import Action, ConfigurationError
 
@@ -45,11 +47,24 @@ def desktop_application(identifier):
     return app
 
 
+def scope_runner():
+    """systemd-run when it can reach this user's service manager, otherwise None."""
+    runner = shutil.which('systemd-run')
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if runner and (os.environ.get('DBUS_SESSION_BUS_ADDRESS') or runtime and Path(runtime, 'bus').exists()):
+        return runner
+    return None
+
+
 def launch_command(action):
     if action.kind != 'launch':
         raise ConfigurationError('Expected a program-launch action')
     if not action.desktop_id:
-        return action.argv
+        # A transient scope of its own takes the program out of the daemon's
+        # cgroup, so the unit's process cleanup on stop or restart does not reach
+        # it. Without systemd-run the program is spawned directly, as before.
+        runner = scope_runner()
+        return (runner, '--user', '--scope', '--collect', '--', *action.argv) if runner else action.argv
     app = desktop_application(action.desktop_id)
     filename = app.get_filename()
     if not filename or not Path(filename).is_absolute():
