@@ -399,3 +399,47 @@ def test_diagnostics_page_lists_interrupted_journals_without_the_service_owned_l
         assert listed() == set(expected)
     finally:
         shiboken6.delete(panel)
+
+
+def drop(layer):
+    def tamper(document):
+        document['entries'] = [e for e in document['entries'] if e['layer'] != layer]
+    return tamper
+
+
+def reply_flag_without_its_shifted_companion(document):
+    drop(1)(document)
+    document['entries'][0]['reply_flag_before'] = 1
+
+
+JOURNAL_GUARDS = {
+    'another product': (lambda d: d.update(product=0xE8), 'another device or format'),
+    'another serial': (lambda d: d.update(serial='another-test-mouse'), 'another device or format'),
+    'another format': (lambda d: d.update(version=2), 'another device or format'),
+    'oversized': (None, 'Oversized recovery journal'),
+    'duplicate location': (lambda d: d['entries'].append(dict(d['entries'][0])), 'Duplicate recovery location'),
+    'missing normal companion': (drop(0), 'missing a normal-layer companion'),
+    'missing reply companion': (reply_flag_without_its_shifted_companion, 'missing a reply-metadata companion'),
+}
+
+
+@pytest.mark.parametrize('case', JOURNAL_GUARDS)
+def test_restore_refuses_a_tampered_journal_before_any_write(tmp_path, case):
+    mouse, p = make(tmp_path)
+    p.apply({Location(1, 0x40, 1): bytes.fromhex("02020004000000")})
+    changed = dict(mouse.values)
+    mouse.writes.clear()
+    tamper, message = JOURNAL_GUARDS[case]
+    document = json.loads(p.path.read_text())
+    assert {e['layer'] for e in document['entries']} == {0, 1}
+    if tamper is None:
+        # Whitespace keeps it valid JSON, so only the size check can refuse it.
+        p.path.write_text(json.dumps(document) + ' ' * (1024 * 1024))
+    else:
+        tamper(document)
+        p.path.write_text(json.dumps(document))
+    written = p.path.read_bytes()
+    with pytest.raises(ProtocolError, match=message):
+        p.restore()
+    assert mouse.writes == [] and mouse.values == changed
+    assert p.path.read_bytes() == written  # Not even marked restore-required.

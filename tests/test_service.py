@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import json
 import signal
+import struct
 import time
 from types import SimpleNamespace
 
@@ -610,3 +612,100 @@ def test_failed_recovery_is_recorded_for_the_device_and_retried_only_after_30_se
     assert lease_status(path) == 'normal-mode-restored' and mouse.writes == [b'\0\0']
     device = daemon.status()['devices'][MODELS[1]]
     assert device['mode_recovery_error'] == device['error'] == ''
+
+
+def isolated(store, monkeypatch):
+    """A real Daemon with focus, suspend, seat and shortcut monitoring replaced
+    and no mice discovered: it never reaches the compositor or a device."""
+    import gillete.service as services
+    daemon = Daemon(store)
+
+    async def idle():
+        await asyncio.Future()
+
+    async def nothing():
+        pass
+    daemon.focus.run = daemon.watch_sleep = daemon.watch_seat = idle
+    daemon.emergency.install = daemon.emergency.remove = nothing
+    monkeypatch.setattr(services, 'discover', lambda: [])
+    return daemon
+
+
+@contextlib.asynccontextmanager
+async def serving(store, path, monkeypatch):
+    """The isolated daemon serving its control socket at `path`."""
+    daemon = isolated(store, monkeypatch)
+    task = asyncio.create_task(daemon.run(path))
+    try:
+        for _ in range(300):
+            if path.exists() or task.done():
+                break
+            await asyncio.sleep(.01)
+        assert path.exists(), task.done() and task.exception()
+        yield daemon
+    finally:
+        daemon.shutdown.set()
+        await task
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().remove_signal_handler(sig)
+
+
+async def send_raw(path, payload):
+    reader, writer = await asyncio.open_unix_connection(str(path), limit=1024 * 1024)
+    try:
+        writer.write(payload)
+        await writer.drain()
+        return json.loads(await asyncio.wait_for(reader.readline(), 5))
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def another_user(monkeypatch):
+    import os
+    import gillete.service as services
+    # SO_PEERCRED reports the connecting process's pid, uid and gid.
+    monkeypatch.setattr(services, 'struct', SimpleNamespace(unpack=lambda _format, raw: (1, os.getuid() + 1, 1)))
+    return b'{"command": "status"}\n'
+
+
+SOCKET_GUARDS = {
+    'another user': (another_user, 'accepts only its owning user'),
+    # One byte over the limit, yet short enough for the stream reader's own cap.
+    'over 16 KiB': (lambda _: b'{"command": "status"}'.ljust(16385) + b'\n', 'too large'),
+    'malformed JSON': (lambda _: b'{"command": "status"\n', 'Expecting'),
+}
+
+
+@pytest.mark.parametrize('case', SOCKET_GUARDS)
+def test_control_socket_refuses_a_request_before_running_it(tmp_path, monkeypatch, case):
+    request_for, message = SOCKET_GUARDS[case]
+
+    async def check():
+        path = tmp_path / 'run/control.sock'
+        async with serving(ProfileStore(tmp_path / 'profiles.json'), path, monkeypatch) as daemon:
+            ran = []
+            command = daemon.command
+            async def spy(data):
+                ran.append(data)
+                return await command(data)
+            daemon.command = spy
+            assert (await send_raw(path, b'{"command": "status"}\n'))['ok'] is True
+            ran.clear()
+            reply = await send_raw(path, request_for(monkeypatch))
+            assert reply['ok'] is False and message in reply['error'] and ran == []
+            monkeypatch.setattr('gillete.service.struct', struct)  # The owner again.
+            assert (await send_raw(path, b'{"command": "status"}\n'))['ok'] is True
+    asyncio.run(check())
+
+
+def test_service_refuses_a_socket_directory_other_users_can_read(tmp_path, monkeypatch):
+    directory = tmp_path / 'run'
+    directory.mkdir()
+    directory.chmod(0o755)
+    async def check():
+        daemon = isolated(ProfileStore(tmp_path / 'profiles.json'), monkeypatch)
+        with pytest.raises(PermissionError, match='mode 0700'):
+            await asyncio.wait_for(daemon.run(directory / 'control.sock'), 3)
+    asyncio.run(check())
+    assert sorted(directory.iterdir()) == []  # No socket and no lock file.
