@@ -3,12 +3,14 @@
 Every test runs hermetically. HOME and the XDG directories point at a fresh
 temporary directory, so no test reads or writes the real profile file, the
 state journals, the picture cache or the running service's control socket.
+Python subprocesses import the source tree under test.
 The session bus and the compositor are out of reach, Qt draws offscreen, and
 picture downloads are off: a test that still tries one fails.
 """
 
 from copy import deepcopy
 import os
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +27,8 @@ from test_wired_probe import Mouse, fake_sysfs
 
 # Never a window on the desktop that runs the tests.
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+SOURCE = Path(__file__).resolve().parents[1] / 'src'
 
 # The real session's buses, compositor and display, and the owner's own picture
 # folder and layout choice.
@@ -44,6 +48,9 @@ def hermetic(tmp_path_factory, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(home / '.local/share'))
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
     monkeypatch.setenv('GILLETE_DOWNLOAD_IMAGES', '0')
+    # Python subprocesses import the tree under test, not whatever copy an
+    # editable install in the interpreter's environment points at.
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(filter(None, (str(SOURCE), os.environ.get('PYTHONPATH')))))
     for name in UNSET:
         monkeypatch.delenv(name, raising=False)
     attempts = []
