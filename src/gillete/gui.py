@@ -1009,6 +1009,8 @@ def start(store=None, *, background=False, start_service=False, layout=None):
                 window.hardware.job.wait()
             if getattr(window, 'image_job', None) is not None:
                 window.image_job.wait()
+            if getattr(window, 'discovery_job', None) is not None:
+                window.discovery_job.wait()
             shiboken6.delete(window)
         instance.close()
         shiboken6.delete(instance)

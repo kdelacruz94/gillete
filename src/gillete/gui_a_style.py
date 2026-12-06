@@ -4,7 +4,7 @@ from PySide6.QtGui import QColor, QPalette
 
 BG, SURFACE, SURFACE2, BORDER = '#1d1e21', '#26282c', '#2d3034', '#3a3d42'
 TEXT, MUTED, ACCENT, HYPERSHIFT = '#e8e8e8', '#a0a4aa', '#7fb3ff', '#e0a84a'
-FROM_MOUSE, ALT = '#8a8e94', '#7d8187'
+FROM_MOUSE, ALT, ERROR = '#8a8e94', '#7d8187', '#ff6b6b'
 
 
 def color(value, alpha=None):
@@ -51,6 +51,7 @@ QFrame#subtabs {{ border-bottom: 1px solid {BORDER}; }}
 QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px; }}
 QFrame#banner {{ background: rgba(224,168,74,0.08); border-left: 3px solid {HYPERSHIFT}; }}
 QFrame#banner[info="true"] {{ background: rgba(127,179,255,0.08); border-left: 3px solid {ACCENT}; }}
+QFrame#banner[error="true"] {{ background: rgba(255,107,107,0.10); border-left: 3px solid {ERROR}; }}
 QFrame#toast {{ background: #33363b; border: 1px solid #4a4e55; border-radius: 6px; }}
 QFrame#pic {{ border: 2px solid transparent; border-radius: 8px; }}
 QFrame#pic[hs="true"] {{ border-color: {HYPERSHIFT}; }}

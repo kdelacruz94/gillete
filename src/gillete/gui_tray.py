@@ -1,13 +1,15 @@
 """Tray icon and menu shared by the editor windows.
 
 A window using this mixin provides ``store``, ``config``, ``service`` (a
-ServicePanel) and ``hardware`` (a HardwarePanel).
+ServicePanel), ``hardware`` (a HardwarePanel) and ``diagnostics`` (a
+DiagnosticsPanel), and optionally ``discovered``, its latest device list.
 """
 
 from PySide6.QtGui import QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from .model import MODELS
+from .profile_status import mouse_state
 
 
 class TrayMenu:
@@ -27,6 +29,10 @@ class TrayMenu:
         self.raise_()
         self.activateWindow()
 
+    def tray_state(self, model):
+        discovered = getattr(self, 'discovered', None)
+        return mouse_state(self.service.last, model, self.diagnostics.devices if discovered is None else discovered)
+
     def populate_tray_menu(self):
         menu = self.tray_menu
         menu.clear()
@@ -40,7 +46,11 @@ class TrayMenu:
         for model, name in zip(MODELS, ('Naga V2 HyperSpeed', 'Naga V3 Pro')):
             pinned = config.pinned.get(model)
             mode = 'Pinned: ' + config.profiles[pinned].name if pinned else 'Automatic'
-            submenu = menu.addMenu(f'{name} — {mode}')
+            summary = self.tray_state(model)
+            # The pin is only a preference: say when the mouse is not being remapped.
+            suffix = '' if summary.level == 'active' else ' (error)' if summary.level == 'error' else ' (inactive)'
+            submenu = menu.addMenu(f'{name} — {mode}{suffix}')
+            submenu.setToolTip(summary.headline)
             group = QActionGroup(submenu)
             group.setExclusive(True)
             for label, identifier in [('Automatic', None), *[(p.name, p.id) for p in config.profiles.values()]]:
@@ -53,7 +63,7 @@ class TrayMenu:
             submenu.addSeparator()
             state = self.service.last['devices'][model] if self.service.last else None
             active_name = config.profiles.get(state['profile']).name if state and state['profile'] in config.profiles else ''
-            submenu.addAction('Active: ' + active_name if state and state['active'] else 'Software control inactive').setEnabled(False)
+            submenu.addAction('Active: ' + active_name if state and state['active'] else summary.headline).setEnabled(False)
             enabled = state and (state['requested'] or state['active'])
             command = 'disable' if enabled else 'enable'
             control = submenu.addAction('Disable software control' if enabled else 'Enable software control')

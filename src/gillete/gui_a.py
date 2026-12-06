@@ -15,9 +15,10 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
+from . import gui_diagnostics
 from .device_images import DeviceImages
 from .gui import ActionDialog
-from .gui_a_mouse import MouseTab, OTHER, TRANSPORT
+from .gui_a_mouse import MouseTab, OTHER
 from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
 from .gui_a_parts import Choice, Toast, push, text
 from .gui_a_style import SHEET, palette
@@ -34,11 +35,14 @@ from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
 from .photo_layout import NAMES, SHORT_MODEL
 from .profile_from_mouse import MouseProfileDraft
+from .profile_status import connection as connection_line, mouse_state, route
 from .profiles import ProfileStore
 from .stored_actions import from_snapshot
 
 TABS = ((MODELS[0], MODEL_NAMES[MODELS[0]]), (MODELS[1], MODEL_NAMES[MODELS[1]]),
         ('profiles', 'Profiles'), ('macros', 'Macros'), ('settings', 'Settings'))
+DISCOVERY_MS = 10_000
+LEVEL_WORDS = {'active': 'on', 'paused': 'waiting', 'off': 'off', 'error': 'error'}
 
 
 class LayoutAWindow(TrayMenu, QMainWindow):
@@ -49,6 +53,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.images = images if images is not None else DeviceImages()
         self.application_job = None
         self.image_job = None
+        self.discovery_job = None
         self.undo_state = None
         self.editor = None
         self.setWindowTitle('Gillete')
@@ -102,6 +107,14 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.toast = Toast(root)
         self.install_tray()
         self.diagnostics.refresh_devices()
+        self.discovered = list(self.diagnostics.devices)
+        self.diagnostics.refresh_button.clicked.connect(lambda: self.devices_found(self.diagnostics.devices))
+        # Mice without a session are found again every 10 s, so plugging,
+        # unplugging and cable/receiver changes show up without a click.
+        self.discovery_timer = QTimer(self)
+        self.discovery_timer.setInterval(DISCOVERY_MS)
+        self.discovery_timer.timeout.connect(self.rediscover)
+        self.discovery_timer.start()
         self.profiles_page.rules.load(self.config.rules)
         for tab in self.mice.values():
             tab.load_profiles()
@@ -145,10 +158,30 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         return tab.profile()
 
     def connection(self, model):
-        devices = [d for d in self.diagnostics.devices if d.model == model]
-        if not devices:
-            return 'Not connected'
-        return TRANSPORT.get(devices[0].transport, devices[0].transport)
+        return connection_line(self.service.last, model, self.discovered)
+
+    def mouse_state(self, model):
+        return mouse_state(self.service.last, model, self.discovered)
+
+    def rediscover(self):
+        """Run discover() off the GUI thread while any mouse has no session route; one at a time."""
+        if self.discovery_job is not None or all(route(self.service.last, model) for model in MODELS):
+            return
+        self.discovery_job = HardwareJob(lambda: gui_diagnostics.discover(), self)
+        self.discovery_job.succeeded.connect(self.devices_found)
+        self.discovery_job.failed.connect(lambda _error: self.devices_found([]))
+        self.discovery_job.finished.connect(self.discovery_finished)
+        self.discovery_job.start()
+
+    def discovery_finished(self):
+        self.discovery_job.deleteLater()
+        self.discovery_job = None
+
+    def devices_found(self, devices):
+        self.discovered = list(devices)
+        for tab in self.mice.values():
+            tab.refresh_status()
+        self.show_states(self.service.last)
 
     # ---- model views -------------------------------------------------------------------------
     def stored(self, model):
@@ -296,17 +329,30 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     def service_status(self, state):
         self.diagnostics.set_service_state(state, self.service.last_error)
-        self.service_label.setText('Service running' if state else 'Service not running')
         self.stop_button.setEnabled(state is not None)
         for tab in self.mice.values():
             tab.refresh_status()
         if self.pages.currentWidget() is self.profiles_page:
             self.profiles_page.refresh()
+        self.show_states(state)
+
+    def show_states(self, state):
+        """The top bar and the tray tooltip, from each mouse's state."""
+        states = {model: self.mouse_state(model) for model in MODELS}
+        if state is None:
+            self.service_label.setText('Service not running')
+        else:
+            self.service_label.setText('Service running · ' + ' · '.join(
+                f'{SHORT_MODEL[m]} {LEVEL_WORDS[states[m].level]}' for m in MODELS))
+        self.service_label.setToolTip('\n'.join(f'{MODEL_NAMES[m]}: {states[m].headline}' for m in MODELS))
         if self.tray:
-            active = [f"{SHORT_MODEL[m]}: {self.config.profiles[d['profile']].name if d['profile'] in self.config.profiles else d['profile']}"
-                      for m, d in state['devices'].items() if d['active']] if state else []
-            self.tray.setToolTip('Gillete: ' + ('; '.join(active) if active else
-                                                 'software control inactive' if state else 'service not running'))
+            lines = []
+            for model in MODELS:
+                profile = state['devices'][model].get('profile') if state else None
+                name = self.config.profiles[profile].name if profile in self.config.profiles else profile
+                lines.append(f'{SHORT_MODEL[model]}: ' + (name if states[model].level == 'active' and name else
+                                                          states[model].headline))
+            self.tray.setToolTip('Gillete: ' + ('; '.join(lines) if state else 'service not running'))
 
     def service_command_finished(self, command, _data):
         if command == 'pin':

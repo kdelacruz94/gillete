@@ -456,3 +456,110 @@ def test_customize_follows_the_profile_the_service_switches_to(app, isolated):
         assert tab.customize.list.rows['side_1'].text(1) == 'F12'
     finally:
         close(window)
+
+
+def idle(state=None, **changes):
+    """A status where neither mouse has a session."""
+    state = state or status()
+    for device in state['devices'].values():
+        device.update(active=False, requested=False, profile=None, **changes)
+    return state
+
+
+def test_configuration_and_device_errors_show_on_the_mouse_tabs(app, isolated):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        state = idle()
+        state['configuration_error'] = 'Invalid configuration fields'
+        window.service.last = state
+        window.service_status(state)
+        for model in MODELS:
+            tab = window.mice[model]
+            assert tab.banner_wrap.isVisibleTo(tab) and 'Invalid configuration fields' in tab.banner_text.text()
+            assert tab.banner.property('error') is True and tab.owner.text() != 'Gillete'
+        assert 'error' in window.service_label.text()
+        state = status()
+        state['devices'][V2].update(active=False, requested=True, profile=None, retry_in_ms=3000,
+                                    error='Another application owns a mouse interface; suspend its remapping first')
+        window.service.last = state
+        window.service_status(state)
+        tab = window.mice[V2]
+        assert 'Not working: Another application owns a mouse interface' in tab.banner_text.text()
+        assert 'retrying in 3 s' in tab.banner_text.text() and tab.banner.property('error') is True
+        assert tab.owner.text().startswith('Not Gillete') and 'Not working' in tab.active.text()
+        assert window.mice[V3].owner.text() == 'Gillete'
+        assert window.service_label.text() == 'Service running · Naga V2 error · Naga V3 on'
+    finally:
+        close(window)
+
+
+def tray_title(window, model):
+    window.populate_tray_menu()
+    prefix = {V2: 'Naga V2', V3: 'Naga V3'}[model]
+    return next(a.text() for a in window.tray_menu.actions() if a.menu() and a.text().startswith(prefix))
+
+
+def test_tray_title_says_when_a_pinned_mouse_is_not_being_remapped(app, isolated):
+    config = config_with(everyday())
+    config.pinned[V2] = 'default'
+    window, _, _ = open_window(isolated, config)
+    try:
+        window.service.last = idle()
+        assert 'Pinned: Everyday' in tray_title(window, V2) and '(inactive)' in tray_title(window, V2)
+        failing = status()
+        failing['devices'][V2].update(active=False, requested=True, error='Device timeout')
+        window.service.last = failing
+        assert tray_title(window, V2).endswith('(error)')
+        window.service.last = status()
+        assert tray_title(window, V2) == 'Naga V2 HyperSpeed — Pinned: Everyday'
+    finally:
+        close(window)
+
+
+def test_connection_line_follows_discovery_while_a_mouse_has_no_session(app, isolated, monkeypatch):
+    import time
+    from gillete.devices import Device
+    found, calls = [], []
+
+    def discover():
+        calls.append(1)
+        return list(found)
+    monkeypatch.setattr(gui_diagnostics, 'discover', discover)
+    window, _, _ = open_window(isolated, config_with(everyday()))
+
+    def refresh(devices):
+        found[:] = devices
+        before = len(calls)
+        window.discovery_timer.timeout.emit()
+        window.discovery_timer.timeout.emit()  # Coalesced into the running refresh.
+        deadline = time.monotonic() + 3
+        while window.discovery_job is not None and time.monotonic() < deadline:
+            QTest.qWait(5)
+        return len(calls) - before
+
+    cable = Device(V2, 'Test mouse', 'USB wired', 0xB5, '/test/usb1/1-2', '')
+    receiver = Device(V2, 'Test mouse', '2.4 GHz', 0xB4, '/test/usb1/1-3', '')
+    try:
+        assert window.discovery_timer.interval() == 10_000 and window.discovery_timer.isActive()
+        tab = window.mice[V2]
+        window.service.last = idle()
+        window.service_status(window.service.last)
+        assert refresh([cable]) == 1 and tab.connection.text() == 'USB-C cable'
+        assert refresh([]) == 1 and tab.connection.text() == 'Not connected'
+        assert refresh([cable]) == 1 and tab.connection.text() == 'USB-C cable'
+        assert refresh([receiver]) == 1 and tab.connection.text() == '2.4 GHz receiver'
+        # A session's route wins over discovery for that mouse only.
+        state = idle()
+        state['devices'][V3].update(active=True, requested=True, profile='default',
+                                    transport={'product': 0xE8, 'usb_path': '/test/usb1/1-4', 'transport': '2.4 GHz'})
+        window.service.last = state
+        window.service_status(state)
+        assert refresh([Device(V3, 'Test mouse', 'USB wired', 0xE7, '/test/usb1/1-5', '')]) == 1
+        assert window.mice[V3].connection.text() == '2.4 GHz receiver' and tab.connection.text() == 'Not connected'
+        # With a route for every mouse, discovery is not run at all.
+        state['devices'][V2].update(active=True, requested=True, profile='default',
+                                    transport={'product': 0xB5, 'usb_path': '/test/usb1/1-2', 'transport': 'USB wired'})
+        window.service_status(state)
+        assert refresh([]) == 0 and tab.connection.text() == 'USB-C cable'
+    finally:
+        close(window)

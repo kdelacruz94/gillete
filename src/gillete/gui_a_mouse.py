@@ -21,7 +21,6 @@ QWIDGETSIZE_MAX = (1 << 24) - 1
 OTHER = {MODELS[0]: MODELS[1], MODELS[1]: MODELS[0]}
 CARE = {MODELS[0]: 'One AA battery. Replace it when the light behind the wheel blinks red twice.',
         MODELS[1]: 'Rechargeable. Charge it with the USB-C cable; it works wired while charging.'}
-TRANSPORT = {'2.4 GHz': '2.4 GHz receiver', 'USB wired': 'USB-C cable'}
 
 
 def legend_html(shifted):
@@ -443,19 +442,33 @@ class MouseTab(QWidget):
         link = window.connection(self.model)
         self.connection.setText(link)
         self.link_line.setText(link)
-        banner = ('On the USB-C cable. Remapping works; writing to the mouse’s memory needs the receiver.'
-                  if link == 'USB-C cable' else
-                  'Not connected. Check that the receiver is plugged in and the switch underneath is on 2.4 GHz.'
-                  if link == 'Not connected' else '')
+        summary = window.mouse_state(self.model)
+        banner, level = self.banner_message(summary, link)
         self.banner_wrap.setVisible(bool(banner))
         self.banner_text.setText(banner)
-        restyle(self.banner, info=link == 'USB-C cable')
+        restyle(self.banner, info=level == 'info', error=level == 'error')
         state = status['devices'][self.model] if status else None
         controlled = bool(state and (state.get('requested') or state.get('active')))
         self.owner.setText('Background service isn’t reachable. Start it in Settings.' if state is None else
-                           'Gillete' if controlled else 'Not Gillete (input-remapper or nothing)')
+                           'Gillete' if summary.level == 'active' else
+                           'Not Gillete right now · ' + summary.headline)
+        self.owner.setToolTip(summary.detail)
         self.hand_back.setVisible(state is not None and controlled)
         self.take_over.setVisible(state is not None and not controlled)
+
+    @staticmethod
+    def banner_message(summary, link):
+        """The banner text and its colour (error, info or the default warning)."""
+        level, headline, detail = summary
+        if level in ('error', 'paused'):
+            return (f'{headline}. {detail}' if detail else headline), level
+        if level == 'active' and detail:
+            return detail, 'warning'
+        if link == 'USB-C cable':
+            return 'On the USB-C cable. Remapping works; writing to the mouse’s memory needs the receiver.', 'info'
+        if link == 'Not connected':
+            return 'Not connected. Check that the receiver is plugged in and the switch underneath is on 2.4 GHz.', 'warning'
+        return '', ''
 
     # ---- editing -----------------------------------------------------------------------------
     def edit(self, control, shifted, anchor=None):
