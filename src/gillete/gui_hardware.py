@@ -447,8 +447,8 @@ class HardwarePanel(QWidget):
             elif document.get('kind') in ('device-setting', 'device-settings'):
                 summary = 'Restore the original device settings from this journal?'
             elif document.get('kind') == 'native-macro-profile-transaction':
-                from .native_profile_transaction import validate, recovery
-                preview = validate(document)
+                from .native_profile_transaction import validate_recovery, recovery
+                preview = validate_recovery(document, path)
                 summary = (f'Restore {len(recovery(document, preview)["entries"])} original button layers '
                            'and remove only verified, unreferenced macros created by this save?\n'
                            'Later unrelated settings/mappings are preserved. Shared or modified macros are retained.')

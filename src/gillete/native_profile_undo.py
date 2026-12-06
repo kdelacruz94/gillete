@@ -8,7 +8,7 @@ from .protocol import ProtocolError
 
 
 def restore_affected(io, document, path):
-    preview = tx.validate(document)
+    preview = tx.validate_recovery(document, path)
     document.pop('whole_snapshot_verification_note', None)
     document.update(original_state_restored=False, affected_assignments_restored=False,
                     unrelated_state_preserved=False, restoration_scope='affected-bindings', retained_macros=[])

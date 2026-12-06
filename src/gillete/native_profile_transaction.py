@@ -5,15 +5,18 @@ writes. Restore never deletes existing catalog entries or unverified objects.
 """
 
 from copy import deepcopy
+from hashlib import sha256
 import json
+from pathlib import Path
+from uuid import UUID
 
 from . import dpi_probe as state
 from . import macro_memory as memory
 from . import native_macro_probe as probe
 from .hardware import read_journal
-from .macro_reads import catalog
+from .macro_reads import MAX_ID, MAX_IDS, MAX_MACRO_BYTES, catalog
 from .model import Profile
-from .native_macro_plan import preview_profile
+from .native_macro_plan import MacroAsset, MacroProfilePreview, _ids as macro_ids, preview_profile
 from . import native_macro_library as library
 from .onboard import Location, Programmer, durable_json as _durable_json, macro_references
 from .protocol import ProtocolError
@@ -93,24 +96,131 @@ def prepare(io, profile):
     return document
 
 
-def validate(document):
+def _kind(document):
+    if type(document['version']) is not int or document['version'] not in (1, 2) or document['kind'] != KIND:
+        raise ValueError('Unknown profile transaction')
+    if document['version'] == 2 and 'library_before' not in document:
+        raise ValueError('Missing version-2 native library snapshot')
+    if document['version'] == 1 and any(a.get('reused') for a in document['artifacts']['assets']):
+        raise ValueError('Legacy native journal cannot claim reused assets')
+    probe.validate_snapshot(document['before'])
+
+
+def _complete_dependencies(document, preview):
+    if 'library_before' in document:
+        required = (dependencies(document['before'], preview) & set(document['catalog_before']['ids']))
+        required |= {a.identifier for a in preview.assets if a.reused}
+        if {e['id'] for e in document['library_before']} != required:
+            raise ValueError('Incomplete existing macro dependencies')
+
+
+def validate_strict(document):
+    """Recompile the profile and require byte-equal artifacts.
+
+    For save preview and apply, which need today's issues, warnings and
+    required bytes. Recovery never depends on this; see validate_recovery.
+    """
     try:
-        if type(document['version']) is not int or document['version'] not in (1, 2) or document['kind'] != KIND:
-            raise ValueError('Unknown profile transaction')
-        if document['version'] == 2 and 'library_before' not in document:
-            raise ValueError('Missing version-2 native library snapshot')
-        if document['version'] == 1 and any(a.get('reused') for a in document['artifacts']['assets']):
-            raise ValueError('Legacy native journal cannot claim reused assets')
-        probe.validate_snapshot(document['before'])
+        _kind(document)
         preview = plan(Profile.parse(document['profile']), document['before'], document['catalog_before'],
                        document.get('library_before'))
-        if 'library_before' in document:
-            required = (dependencies(document['before'], preview) & set(document['catalog_before']['ids']))
-            required |= {a.identifier for a in preview.assets if a.reused}
-            if {e['id'] for e in document['library_before']} != required:
-                raise ValueError('Incomplete existing macro dependencies')
+        _complete_dependencies(document, preview)
         if preview.issues or artifacts(preview) != document['artifacts']:
             raise ValueError('Profile artifacts differ from their compiled source')
+        return preview
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise ProtocolError('Invalid native profile transaction: ' + str(error)) from error
+
+
+validate = validate_strict  # Save preview and experiments; recovery uses validate_recovery.
+
+
+def allocation_bytes(size):
+    # Matches native_macro.CompiledMacro.allocation_bytes: data plus a 256-byte header, in 256-byte pages.
+    return ((size + 256 + 255) // 256) * 256
+
+
+def _decoded_bindings(document):
+    controls, bindings = set(document['before']['controls']), {}
+    for entry in document['artifacts']['bindings']:
+        if (set(entry) != {'bank', 'control', 'layer', 'function'}
+                or any(type(entry[key]) is not int for key in ('bank', 'control', 'layer'))):
+            raise ValueError('Malformed stored binding')
+        where = Location(entry['bank'], entry['control'], entry['layer'])
+        if where.bank != 1 or where.layer not in (0, 1) or where.control not in controls:
+            raise ValueError('Stored binding is outside bank 1 or the control inventory')
+        if where in bindings:
+            raise ValueError('Duplicate stored binding location')
+        function = bytes.fromhex(entry['function'])
+        if len(function) != 7:
+            raise ValueError('Malformed stored binding function')
+        bindings[where] = function
+    # recovery() indexes both layers of every changed control.
+    if not bindings or any(Location(1, w.control, 1 - w.layer) not in bindings for w in bindings):
+        raise ValueError('Stored bindings must come in complete companion pairs')
+    return bindings
+
+
+def _decoded_assets(document, catalog_ids, reserved):
+    library_before = {entry['id']: entry for entry in document.get('library_before', [])}
+    assets, seen = [], set()
+    for entry in document['artifacts']['assets']:
+        if set(entry) - {'reused'} != {'identifier', 'data', 'metadata'} or entry.get('reused', True) is not True:
+            raise ValueError('Malformed stored macro asset')
+        identifier, reused = entry['identifier'], 'reused' in entry
+        if type(identifier) is not int or not 1 <= identifier <= MAX_ID or identifier in seen:
+            raise ValueError('Invalid or duplicate stored macro ID')
+        seen.add(identifier)
+        data, raw = bytes.fromhex(entry['data']), bytes.fromhex(entry['metadata'])
+        if not 1 <= len(data) <= MAX_MACRO_BYTES or len(raw) != memory.METADATA_SIZE:
+            raise ValueError('Stored macro size is outside the storage limit')
+        if reused:
+            fingerprint = {'id': identifier, 'metadata': raw.hex(), 'size': len(data), 'sha256': sha256(data).hexdigest()}
+            if identifier not in catalog_ids or library_before.get(identifier) != fingerprint:
+                raise ValueError('A reused macro differs from its recorded library fingerprint')
+        elif identifier in catalog_ids:
+            raise ValueError('An uploaded macro ID was already in the catalog')
+        elif identifier in reserved:
+            raise ValueError('An uploaded macro ID was reserved by an existing reference')
+        # Display fields come from the stored metadata (UUID, item count, name) and size.
+        name = raw[20:120].split(b'\0', 1)[0].decode('utf-8', errors='replace') or f'Macro {identifier}'
+        assets.append(MacroAsset(identifier, str(UUID(bytes_le=raw[:16])), name, data, raw,
+                                 int.from_bytes(raw[16:20], 'little'), allocation_bytes(len(data)), reused))
+    return tuple(assets)
+
+
+def validate_recovery(document, path=None):
+    """Decode a stored receipt for undo, restore, history and cleanup.
+
+    Never recompiles the profile, so a receipt written by an earlier release
+    stays recoverable after the compiler changes. The live identity,
+    dependency and byte checks (verify_asset, library.verify) still apply.
+    With `path`, an existing binding-recovery child must match the parent.
+    """
+    try:
+        _kind(document)
+        before, inventory = document['before'], document['catalog_before']
+        if not isinstance(document['profile'], dict) or not isinstance(document['profile']['name'], str):
+            raise ValueError('Missing profile name')
+        catalog_ids = macro_ids(inventory['ids'])
+        reserved = macro_ids(referenced_ids(before), references=True)
+        available, slots = inventory['available_bytes'], inventory['slots']
+        if (type(available) is not int or not 0 <= available <= 64 * 1024 * 1024
+                or type(slots) is not int or not 1 <= slots <= 65535 or len(catalog_ids) > slots):
+            raise ValueError('Invalid native macro storage inventory')
+        if 'library_before' in document:
+            library.validate(document['library_before'], inventory['ids'])
+        preview = MacroProfilePreview(_decoded_bindings(document), _decoded_assets(document, catalog_ids, reserved),
+                                      [], [], [])
+        if len(catalog_ids) + len(preview.uploads) > min(slots, MAX_IDS) or preview.required_bytes > available:
+            raise ValueError('Stored macros exceed the recorded native storage')
+        _complete_dependencies(document, preview)
+        if path is not None:
+            child = Path(path).with_name('profile-binding-recovery.json')
+            if child.exists():  # The parent is written first when a save is armed.
+                stored = read_journal(child)
+                if any(stored.get(k) != v for k, v in recovery(document, preview).items()):
+                    raise ValueError('Binding recovery differs from parent profile originals')
         return preview
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise ProtocolError('Invalid native profile transaction: ' + str(error)) from error
@@ -164,7 +274,7 @@ def verify_asset(io, asset):
 
 
 def restore(io, document, path):
-    preview = validate(document)
+    preview = validate_recovery(document, path)
     document['original_state_restored'] = False
     state.guard(io, document['before'])
     inventory = catalog(io)
@@ -223,7 +333,7 @@ def apply(io, prepared, path, *, stopped=lambda: False):
     This entry point does not clear physical validation gates. The desktop
     applies native_profile_support; the acceptance runner is explicitly opt-in.
     """
-    preview = validate(prepared)
+    preview = validate_strict(prepared)
     require_recovery_space(prepared)
     require_reversible(prepared, preview)
     if prepared.get('status') != 'prepared-read-only' or path.exists() or path.with_name('profile-bindings.json').exists():
@@ -298,7 +408,7 @@ def apply(io, prepared, path, *, stopped=lambda: False):
 def undo(io, path, *, preserve_unrelated=False):
     """Recover/undo a saved or interrupted profile from its durable originals."""
     document = read_journal(path)
-    validate(document)
+    validate_recovery(document, path)
     if type(preserve_unrelated) is not bool:
         raise ProtocolError('Undo scope must be an explicit boolean')
     try:
