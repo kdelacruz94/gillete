@@ -158,3 +158,12 @@ def test_package_check_requires_both_python_bounds_for_the_installed_site_packag
     for depends in ((), ('python',), ('python>=3.14',), ('python<3.15',), ('python>=3.13', 'python<3.14')):
         with pytest.raises(SystemExit, match='bounded python dependency'):
             check_package.check_python_bound(pkginfo(*depends), site)
+
+
+def test_the_build_stamp_is_written_to_the_staged_copy_and_names_pkgrel_and_commit(tmp_path):
+    (tmp_path / 'src/gillete').mkdir(parents=True)
+    build_arch.write_build_stamp(tmp_path, '4', 'c' * 40)
+    spec = importlib.util.spec_from_file_location('staged_build_stamp', tmp_path / 'src/gillete/_build.py')
+    stamp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stamp)
+    assert (stamp.PKGREL, stamp.COMMIT) == ('4', 'c' * 40)

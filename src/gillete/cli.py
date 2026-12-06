@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 
+from . import build_identity
 from .devices import discover
 from .examples import example_profiles
 from .macros import KeyLedger, MacroRunner, RecordingOutput
@@ -14,6 +15,7 @@ from .profiles import ProfileStore
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="gillete")
     parser.add_argument("--config", help="Alternate profiles.json path")
+    parser.add_argument("--version", action="version", version=build_identity(), help="Show which build this is and exit")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("devices", help="Read-only connected-device discovery")
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")

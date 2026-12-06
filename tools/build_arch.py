@@ -5,7 +5,9 @@ uncommitted or untracked files and builds from an export of HEAD, so every
 artifact comes from one commit and nothing is written into the checkout except
 dist/. The build tools are pinned with hashes in requirements-build.txt: uv
 builds the sdist and wheel under those constraints, and makepkg runs with a venv
-of the same pins first on PATH. SOURCE_DATE_EPOCH is the commit time.
+of the same pins first on PATH. SOURCE_DATE_EPOCH is the commit time. The
+staged copy, never the checkout, gets src/gillete/_build.py naming the pkgrel
+and commit, which `gillete --version` and the service status report.
 
 dist/build-manifest.json records the commit, the build date and this host's
 installed version of every runtime dependency the recipe names, so the runtime
@@ -127,6 +129,13 @@ def stage_recipe(recipe, digest, python_version, version):
     return fill(recipe, '@PYTHON_NEXT@', f'{major}.{minor + 1}')
 
 
+def write_build_stamp(checkout, pkgrel, commit):
+    """Stamp the staged copy only: gillete.build_identity() reports it, and it is never committed."""
+    (checkout / 'src/gillete/_build.py').write_text(
+        '"""Written by tools/build_arch.py into the staged copy it builds from."""\n\n'
+        f'PKGREL = {pkgrel!r}\nCOMMIT = {commit!r}\n')
+
+
 def export_head(root, target):
     """Write the committed tree, and nothing else from the checkout, to target."""
     archive = subprocess.run(['git', '-C', str(root), 'archive', '--format=tar', 'HEAD'],
@@ -159,6 +168,7 @@ def main():
         stage = Path(temporary)
         checkout = stage / 'checkout'
         export_head(root, checkout)
+        write_build_stamp(checkout, pkgrel, commit)
         requirements = checkout / BUILD_REQUIREMENTS
         subprocess.run(['uv', 'build', '--sdist', '--wheel', '--python', BUILD_PYTHON,
                         '--build-constraints', str(requirements), '--require-hashes',
