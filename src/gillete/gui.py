@@ -960,12 +960,12 @@ class MainWindow(TrayMenu, QMainWindow):
 
 
 def window_class(layout=None):
-    """The default editor, or layout A when chosen with --layout a or GILLETE_LAYOUT=a."""
+    """Layout A by default, or the classic editor with --layout classic or GILLETE_LAYOUT=classic."""
     import os
     choice = (layout or os.environ.get('GILLETE_LAYOUT', '')).strip().lower()
-    if choice in ('', 'classic'):
+    if choice == 'classic':
         return MainWindow
-    if choice == 'a':
+    if choice in ('', 'a'):
         from .gui_a import LayoutAWindow
         return LayoutAWindow
     raise ValueError(f'Unknown window layout: {choice} (use a or classic)')

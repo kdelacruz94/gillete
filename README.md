@@ -29,11 +29,12 @@ and the **Gillete** desktop launcher, using a Python 3.14 environment with the
 system PySide6/evdev packages. A scoped udev rule grants the active desktop user
 access to only the three supported Naga USB product IDs.
 
-A redesigned window ("layout A": the two mice as tabs, a photo view to customize
-buttons, and Profiles, Macros and Settings pages) is opt-in while it is reviewed:
+The editor window is "layout A": the two mice as tabs, a photo view to customize
+buttons, and Profiles, Macros and Settings pages. The older classic editor is
+still available:
 
 ```bash
-PYTHONPATH=src python -m gillete.cli gui --layout a   # or GILLETE_LAYOUT=a
+gillete gui --layout classic   # or GILLETE_LAYOUT=classic
 ```
 
 It shows Razer's product photos, which are not part of this repository. They are

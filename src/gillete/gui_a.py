@@ -1,7 +1,7 @@
 """Layout A: mice as top-level tabs, a photo view to customize, and the other pages.
 
-Opt-in with ``gillete gui --layout a`` or ``GILLETE_LAYOUT=a``; the classic
-window stays the default. Edits on a mouse tab write that mouse's override
+The default window since release 4; ``gillete gui --layout classic`` or
+``GILLETE_LAYOUT=classic`` opens the classic editor instead. Edits on a mouse tab write that mouse's override
 layer through the same revision-checked save as the classic window. The device
 pages host the existing panels, so nothing is written to a mouse differently.
 """

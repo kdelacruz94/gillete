@@ -384,17 +384,17 @@ def test_without_pictures_customize_shows_the_button_list_and_a_download_button(
         close(window)
 
 
-# ---- opt-in ---------------------------------------------------------------------------------
+# ---- default ------------------------------------------------------------------------------
 
-def test_the_new_window_is_opt_in(monkeypatch):
+def test_layout_a_is_the_default_and_classic_stays_available(monkeypatch):
     from gillete.gui_a import LayoutAWindow
     monkeypatch.delenv('GILLETE_LAYOUT', raising=False)
-    assert window_class() is MainWindow
-    assert window_class('classic') is MainWindow
-    assert window_class('a') is LayoutAWindow
-    monkeypatch.setenv('GILLETE_LAYOUT', 'a')
     assert window_class() is LayoutAWindow
+    assert window_class('a') is LayoutAWindow
     assert window_class('classic') is MainWindow
+    monkeypatch.setenv('GILLETE_LAYOUT', 'classic')
+    assert window_class() is MainWindow
+    assert window_class('a') is LayoutAWindow
     with pytest.raises(ValueError):
         window_class('b')
 

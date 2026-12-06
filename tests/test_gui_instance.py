@@ -23,13 +23,13 @@ import sys
 from pathlib import Path
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QTimer
-from gillete.gui import MainWindow, start
+from gillete.gui import start, window_class
 from gillete.profiles import ProfileStore
 root = Path(sys.argv[1])
 app = QApplication([])
 timer = QTimer()
 def check():
-    window = next((w for w in app.topLevelWidgets() if isinstance(w, MainWindow)), None)
+    window = next((w for w in app.topLevelWidgets() if isinstance(w, window_class())), None)
     if window is None:
         return
     window.service.timer.stop()
