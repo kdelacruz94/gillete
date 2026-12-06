@@ -46,6 +46,22 @@ def test_scroll_and_dpi_editors_preserve_assignments(app):
         shiboken6.delete(dialog)
 
 
+def test_action_dialog_opens_for_imported_keys_action_that_carried_argv(app):
+    from gillete.profile_transfer import parse_bundle
+    profile = {'id': 'imported', 'name': 'Imported',
+               'common': {'normal': {'side_1': {'kind': 'keys', 'keys': ['KEY_A'], 'argv': [7]}}}}
+    bundle = parse_bundle({'version': 2, 'root': 'imported', 'profiles': [profile]})
+    action = bundle.profiles['imported'].common.normal['side_1']
+    dialog = ActionDialog(action, {})
+    try:
+        assert dialog.argv.text() == ''
+        dialog.save()
+        assert dialog.result() == dialog.DialogCode.Accepted and dialog.action == Action('keys', keys=('KEY_A',))
+    finally:
+        dialog.close()
+        shiboken6.delete(dialog)
+
+
 def test_wired_mouse_read_exposes_copy_and_backup_but_keeps_onboard_writes_disabled(app,monkeypatch):
     from gillete import gui_hardware
     from gillete.devices import Device
@@ -1636,6 +1652,38 @@ def test_gui_import_reviews_before_save_and_retains_unsaved_rule_rows(transfer_e
     assert not warnings
 
 
+@pytest.mark.parametrize('allow', [False, True])
+def test_gui_import_saves_imported_input_actions_disabled_unless_enabled(transfer_editor, tmp_path, monkeypatch, allow):
+    from PySide6.QtWidgets import QFileDialog
+    from gillete.gui_profile_transfer import ALLOW_ACTIONS, ImportPreview
+    from gillete.profile_transfer import write_export
+    from test_profile_transfer import NINE, risky_document
+    window, store, warnings = transfer_editor
+    path = tmp_path / 'risky.json'
+    document = risky_document()
+    write_export(path, document)
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
+    def review(dialog):
+        assert dialog.allow_actions.text() == ALLOW_ACTIONS and not dialog.allow_actions.isChecked()
+        assert dialog.actions.rowCount() == 9 and 'Check first' in dialog.actions.item(0, 3).text()
+        assert '9 imported button actions will be saved disabled' in dialog.actions_caption.text()
+        dialog.allow_actions.setChecked(allow)
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ImportPreview, 'exec', review)
+    window.import_profile()
+    saved = store.read()
+    imported = next(p for p in saved.profiles.values() if p.name == 'Risky')
+    original = Profile.parse(document['profiles'][0])
+    actions = {c: imported.common.normal[c] for c in NINE[:8]} | {'side_8': imported.overrides[MODELS[1]].normal['side_8']}
+    expected = {c: original.common.normal[c] for c in NINE[:8]} | {'side_8': original.overrides[MODELS[1]].normal['side_8']}
+    if allow:
+        assert actions == expected
+    else:
+        assert all(action == Action('disabled') for action in actions.values())
+    assert saved.profiles['default'].common.normal['side_1'] == Action('profile', target='default')
+    assert not warnings
+
+
 @pytest.mark.parametrize('operation', ['duplicate', 'import'])
 def test_failed_transfer_rolls_back_profiles_rules_and_selection(transfer_editor, tmp_path, monkeypatch, operation):
     from PySide6.QtWidgets import QFileDialog
@@ -1679,8 +1727,34 @@ def test_cancelled_import_and_stale_preview_leave_disk_unchanged(transfer_editor
     window.import_profile()
     saved = store.read()
     assert len(saved.profiles) == 1 and saved.profiles['default'].name == 'Renamed elsewhere'
-    assert window.config.json() == before and window.rules.rowCount() == 1
-    assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+    # The window shows the profiles saved elsewhere, not the stale ones it had before the import.
+    assert window.config.json() == saved.json() and window.rules.rowCount() == 1
+    assert window.current().name == 'Renamed elsewhere'
+    assert len(warnings) == 1 and 'changed elsewhere and were reloaded' in warnings[0]
+
+
+def test_classic_save_after_an_outside_save_reloads_once_and_the_next_save_succeeds(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    window, store = profile_editor(tmp_path, Profile('default', 'Default'))
+    window.service.timer.stop()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('Mine', True))
+    try:
+        changed = store.read()
+        changed.profiles['other'] = Profile('other', 'Other')
+        store.save(changed, expected_revision=changed.revision)
+        window.rename()
+        assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+        assert window.config == store.read() and window.current().name == 'Default'
+        assert window.profile.findData('other') >= 0
+        window.rename()
+        saved = store.read()
+        assert len(warnings) == 1 and saved.profiles['default'].name == 'Mine' and 'other' in saved.profiles
+        assert window.config == saved
+    finally:
+        window.service.shutdown_ui()
+        shiboken6.delete(window)
 
 
 def wait_for_gui(app, predicate):

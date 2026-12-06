@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPixmap
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QMenu,
                                QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -21,7 +21,6 @@ QWIDGETSIZE_MAX = (1 << 24) - 1
 OTHER = {MODELS[0]: MODELS[1], MODELS[1]: MODELS[0]}
 CARE = {MODELS[0]: 'One AA battery. Replace it when the light behind the wheel blinks red twice.',
         MODELS[1]: 'Rechargeable. Charge it with the USB-C cable; it works wired while charging.'}
-TRANSPORT = {'2.4 GHz': '2.4 GHz receiver', 'USB wired': 'USB-C cable'}
 
 
 def legend_html(shifted):
@@ -31,10 +30,16 @@ def legend_html(shifted):
 
 
 class ButtonList(QTreeWidget):
-    """Every control with its action on both layers; the picture-free view."""
+    """Every control with its action on both layers; the picture-free view.
+
+    It is also the keyboard path: Enter or Return edits the current button,
+    and the Menu key or Shift+F10 opens its menu.
+    """
+    menu_requested = Signal(str, QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setAccessibleName('Button list')
         self.setColumnCount(3)
         self.setHeaderLabels(['Button', 'Standard', 'HyperShift'])
         self.setRootIsDecorated(False)
@@ -45,7 +50,12 @@ class ButtonList(QTreeWidget):
         self.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.rows = {}
 
+    def current_control(self):
+        item = self.currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+
     def fill(self, model, labels):
+        current = self.current_control()
         self.clear()
         self.rows = {}
         for group, controls in groups(model):
@@ -68,6 +78,30 @@ class ButtonList(QTreeWidget):
                         item.setForeground(column, QBrush(QColor(FROM_MOUSE)))
                 self.rows[control] = item
             header.setExpanded(True)
+        if current in self.rows:  # Keep the keyboard position across rebuilds.
+            self.setCurrentItem(self.rows[current])
+
+    def keyPressEvent(self, event):
+        menu = event.key() == Qt.Key.Key_Menu or (event.key() == Qt.Key.Key_F10
+                                                  and event.modifiers() == Qt.KeyboardModifier.ShiftModifier)
+        control = self.current_control()
+        if menu and control:
+            rect = self.visualItemRect(self.currentItem())
+            self.menu_requested.emit(control, self.viewport().mapToGlobal(rect.center()))
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        # The Menu key arrives as a key press too, and is handled there.
+        item = self.itemAt(event.pos()) if event.reason() != event.Reason.Keyboard else None
+        control = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if control:
+            self.setCurrentItem(item)
+            self.menu_requested.emit(control, event.globalPos())
+            event.accept()
+        else:
+            event.ignore()
 
 
 class CustomizePage(QWidget):
@@ -93,6 +127,8 @@ class CustomizePage(QWidget):
         list_layout.addWidget(self.missing)
         self.list = ButtonList()
         self.list.itemClicked.connect(self.list_clicked)
+        self.list.itemActivated.connect(self.list_clicked)  # Enter and Return.
+        self.list.menu_requested.connect(self.context_menu)
         list_layout.addWidget(self.list, 1)
         layout.addWidget(self.list_panel)
         self.center = QWidget()
@@ -297,6 +333,7 @@ class MouseTab(QWidget):
         strip_layout.addWidget(self.subtabs, 0, Qt.AlignmentFlag.AlignBottom)
         strip_layout.addStretch(1)
         self.list_toggle = push('Button list ▸', lambda: self.customize.toggle_list(), small=True)
+        self.list_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         strip_layout.addWidget(self.list_toggle)
         layout.addWidget(strip)
         self.pages = QStackedWidget()
@@ -307,6 +344,10 @@ class MouseTab(QWidget):
         self.pages.addWidget(self.page(self.performance_cards()))
         self.pages.addWidget(self.page(self.memory_cards()))
         self.pages.addWidget(self.page(self.status_cards()))
+        # Alt+L acts only while focus is in this tab, so each tab opens its own list.
+        self.list_shortcut = QShortcut(QKeySequence('Alt+L'), self)
+        self.list_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.list_shortcut.activated.connect(self.show_button_list)
 
     # ---- pages -------------------------------------------------------------------------------
     @staticmethod
@@ -377,6 +418,17 @@ class MouseTab(QWidget):
         if answer == QMessageBox.StandardButton.Yes:
             self.window.service.send('disable', self.model)
 
+    def show_button_list(self):
+        """Show this tab's button list, even while pictures are shown, and focus it."""
+        if self.subtabs.current != 'cust':
+            self.show_sub('cust')
+        page = self.customize
+        if self.window.images.available(self.model) and not page.show_list:
+            page.toggle_list()
+        if page.list.currentItem() is None and page.list.rows:
+            page.list.setCurrentItem(next(iter(page.list.rows.values())))
+        page.list.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
     def show_sub(self, key):
         self.subtabs.select(key)
         self.pages.setCurrentIndex([k for k, _ in self.SUBTABS].index(key))
@@ -426,9 +478,12 @@ class MouseTab(QWidget):
         if status is not None and not self.user_picked:
             state = status['devices'][self.model]
             if state.get('active') and state.get('profile') in window.config.profiles:
+                before = self.profile_id()
                 self.picker.blockSignals(True)
                 self.select_profile(state['profile'])
                 self.picker.blockSignals(False)
+                if self.profile_id() != before:
+                    self.customize.refresh()
         line = active_line(window.config, self.model, self.profile_id(), status)
         self.active.setText(line.text)
         self.active.setToolTip(line.text)
@@ -440,19 +495,33 @@ class MouseTab(QWidget):
         link = window.connection(self.model)
         self.connection.setText(link)
         self.link_line.setText(link)
-        banner = ('On the USB-C cable. Remapping works; writing to the mouse’s memory needs the receiver.'
-                  if link == 'USB-C cable' else
-                  'Not connected. Check that the receiver is plugged in and the switch underneath is on 2.4 GHz.'
-                  if link == 'Not connected' else '')
+        summary = window.mouse_state(self.model)
+        banner, level = self.banner_message(summary, link)
         self.banner_wrap.setVisible(bool(banner))
         self.banner_text.setText(banner)
-        restyle(self.banner, info=link == 'USB-C cable')
+        restyle(self.banner, info=level == 'info', error=level == 'error')
         state = status['devices'][self.model] if status else None
         controlled = bool(state and (state.get('requested') or state.get('active')))
         self.owner.setText('Background service isn’t reachable. Start it in Settings.' if state is None else
-                           'Gillete' if controlled else 'Not Gillete (input-remapper or nothing)')
+                           'Gillete' if summary.level == 'active' else
+                           'Not Gillete right now · ' + summary.headline)
+        self.owner.setToolTip(summary.detail)
         self.hand_back.setVisible(state is not None and controlled)
         self.take_over.setVisible(state is not None and not controlled)
+
+    @staticmethod
+    def banner_message(summary, link):
+        """The banner text and its colour (error, info or the default warning)."""
+        level, headline, detail = summary
+        if level in ('error', 'paused'):
+            return (f'{headline}. {detail}' if detail else headline), level
+        if level == 'active' and detail:
+            return detail, 'warning'
+        if link == 'USB-C cable':
+            return 'On the USB-C cable. Remapping works; writing to the mouse’s memory needs the receiver.', 'info'
+        if link == 'Not connected':
+            return 'Not connected. Check that the receiver is plugged in and the switch underneath is on 2.4 GHz.', 'warning'
+        return '', ''
 
     # ---- editing -----------------------------------------------------------------------------
     def edit(self, control, shifted, anchor=None):

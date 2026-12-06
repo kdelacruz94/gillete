@@ -234,3 +234,77 @@ def test_launch_uses_argument_vector_not_shell_or_window_strings():
         await engine.press("side_1")
         assert seen == [action.argv]
     run(check())
+
+
+NESTED = {"nested": [[[{"deeper": [1, 2, 3]}]]]}
+STRAY = {"target": NESTED, "value": 1e308, "axis": [1, 2], "argv": [1, {}],
+         "steps": [{"kind": "wait", "milliseconds": 1}] * 20_000, "desktop_id": ["not", "text"]}
+
+
+@pytest.mark.parametrize("name", sorted(STRAY))
+def test_unused_action_fields_are_reset_before_parsing(name):
+    action = Action.parse({"kind": "keys", "keys": ["KEY_A"], name: STRAY[name]})
+    assert action == Action("keys", keys=("KEY_A",))
+
+
+def test_all_stray_action_fields_at_once_parse_to_a_clean_keys_action():
+    action = Action.parse({"kind": "keys", "keys": ["KEY_A"], **STRAY})
+    assert action == Action("keys", keys=("KEY_A",))
+    assert action.json() == Action("keys", keys=("KEY_A",)).json()
+
+
+def test_used_action_fields_are_still_validated():
+    with pytest.raises(ConfigurationError):
+        Action.parse({"kind": "launch", "argv": [1, {}]})
+    with pytest.raises(ConfigurationError):
+        Action.parse({"kind": "dpi", "target": NESTED})
+    with pytest.raises(ConfigurationError):
+        Action.parse({"kind": "scroll", "value": 1e308})
+    with pytest.raises(ConfigurationError):
+        Action.parse({"kind": ["keys"], "keys": ["KEY_A"]})
+
+
+def test_macro_step_stray_fields_parse_to_a_clean_step():
+    steps = [{"kind": "down", "key": "KEY_B", "milliseconds": [1], "axis": NESTED, "value": 1e308},
+             {"kind": "wait", "milliseconds": 5, "key": {"x": 1}, "axis": "REL_X", "value": 3},
+             {"kind": "relative", "axis": "REL_X", "value": 2, "key": "KEY_C", "milliseconds": 9},
+             {"kind": "up", "key": "KEY_B", "milliseconds": 4, "value": 7}]
+    action = Action.parse({"kind": "macro", "steps": steps})
+    assert action.steps == (Step("down", key="KEY_B"), Step("wait", milliseconds=5),
+                            Step("relative", axis="REL_X", value=2), Step("up", key="KEY_B"))
+
+
+def test_legacy_file_with_stray_fields_loads_and_round_trips_without_them(tmp_path):
+    from pathlib import Path
+    import json
+    import shutil
+    from gillete.model import ACTION_FIELD_KINDS, STEP_FIELD_KINDS
+    store = ProfileStore(tmp_path / "profiles.json")
+    shutil.copy(Path(__file__).parent / "fixtures/legacy_stray_fields.json", store.path)
+    config = store.read()
+    profile = config.profiles["default"]
+    assert profile.common.normal["side_1"] == Action("keys", keys=("KEY_A",))
+    assert profile.common.normal["side_2"] == Action("launch", argv=("/usr/bin/true",))
+    assert profile.common.normal["side_3"] == Action("scroll", axis="REL_WHEEL", value=-1)
+    assert profile.common.normal["side_5"] == Action("dpi", target="up")
+    assert profile.common.normal["side_7"] == Action("disabled")
+    assert profile.common.shifted["side_1"].target == "" and profile.common.shifted["side_1"].value == 1
+    assert profile.overrides[MODELS[1]].normal["ring_finger"] == Action("device", target="wheel_mode_cycle")
+    store.save(config, expected_revision=4)
+    saved = json.loads(store.path.read_text())
+    defaults, step_defaults = Action().json(), Step("wait").__dict__
+    def actions(layers):
+        for layer in layers:
+            yield from layer.values()
+    profile_data = saved["profiles"][0]
+    layers = [profile_data["common"]["normal"], profile_data["common"]["shifted"],
+              *(v[name] for v in profile_data["overrides"].values() for name in ("normal", "shifted"))]
+    for action in actions(layers):
+        for name, users in ACTION_FIELD_KINDS.items():
+            if action["kind"] not in users:
+                assert action[name] == defaults[name], (action["kind"], name)
+        for step in action["steps"]:
+            for name, users in STEP_FIELD_KINDS.items():
+                if step["kind"] not in users:
+                    assert step[name] == step_defaults[name], (step["kind"], name)
+    assert store.read().json() == config.json()

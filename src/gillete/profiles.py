@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from .model import ConfigurationError, MODELS, Profile, integer, object_fields
+from .model import ConfigurationError, MODELS, Profile, SCHEMA_VERSION, integer, object_fields
 from .stop_shortcut import DEFAULT as DEFAULT_STOP, StopShortcut
 
 
@@ -70,6 +70,8 @@ class ProfileDecision:
 
 @dataclass
 class Configuration:
+    FIELDS = frozenset({"version", "revision", "profiles", "defaults", "pinned", "rules",
+                        "startup_models", "emergency_shortcut"})
     profiles: dict[str, Profile] = field(default_factory=lambda: {"default": Profile("default", "Default")})
     defaults: dict[str, str] = field(default_factory=lambda: {m: "default" for m in MODELS})
     pinned: dict[str, str] = field(default_factory=dict)
@@ -119,7 +121,7 @@ class Configuration:
     def json(self) -> dict:
         from dataclasses import asdict
         self.validate()
-        return {"version": 1, "revision": self.revision,
+        return {"version": SCHEMA_VERSION, "revision": self.revision,
                 "profiles": [p.json() for p in self.profiles.values()],
                 "defaults": self.defaults, "pinned": self.pinned,
                 "rules": [asdict(r) for r in self.rules], "startup_models": self.startup_models,
@@ -127,8 +129,13 @@ class Configuration:
 
     @classmethod
     def parse(cls, data: Any) -> Configuration:
-        fields = object_fields(data, {"version", "revision", "profiles", "defaults", "pinned", "rules", "startup_models", "emergency_shortcut"}, "configuration")
-        if type(fields.get("version")) is not int or fields["version"] != 1:
+        # The version decides which fields are allowed, so check it first: a
+        # newer file must say so instead of failing on its new fields.
+        if isinstance(data, dict) and type(data.get("version")) is int and data["version"] > SCHEMA_VERSION:
+            raise ConfigurationError(f"This profile file was written by a newer Gillete (version {data['version']}); "
+                                     f"this build reads version {SCHEMA_VERSION}")
+        fields = object_fields(data, cls.FIELDS, "configuration")
+        if type(fields.get("version")) is not int or not 1 <= fields["version"] <= SCHEMA_VERSION:
             raise ConfigurationError("Unsupported configuration version")
         profiles, rules = fields.get("profiles"), fields.get("rules", [])
         if not isinstance(profiles, list) or not isinstance(rules, list):

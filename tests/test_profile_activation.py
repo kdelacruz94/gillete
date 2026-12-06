@@ -191,7 +191,7 @@ def test_importing_inactive_draft_keeps_current_profile_and_running_action(tmp_p
             source.profiles['draft'] = unfinished()
             source.rules = [Rule('draft', app_class='code')]
             bundle = parse_bundle(export_document(source, 'draft'))
-            imported = plan_import(store.read(), bundle).configuration()
+            imported = plan_import(store.read(), bundle).configuration(allow_actions=True)
             store.save(imported, expected_revision=imported.revision)
             await daemon.reload_config()
             assert not daemon.config_error and not session.stop_requested.is_set()

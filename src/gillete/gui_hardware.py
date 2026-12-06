@@ -17,6 +17,7 @@ from .compile_onboard import CONTROL_IDS, describe_function
 from .device_action_support import decode_wheel_mode
 from .devices import discover
 from .gui_settings import SettingsDialog
+from .mapping_view import MODEL_NAMES
 from .model import MODEL_CONTROLS, Layers
 from .onboard import Location
 from .settings import SPECS, describe
@@ -102,6 +103,7 @@ class HardwarePanel(QWidget):
         self.current_profile = current_profile
         self.snapshot = None
         self.job = None
+        self.bound_model = None  # The mouse a hosting page shows; None acts on any device.
         self.verification = None
         self.native_save_pending = False
         layout = QVBoxLayout(self)
@@ -186,6 +188,50 @@ class HardwarePanel(QWidget):
         self.slots.addItem("Active onboard slot", None)
         for device in discover():
             self.devices.addItem(f"{device.name} — {device.transport}", device)
+        if not self.busy:
+            self.reconcile()
+
+    def bind(self, model):
+        """Act only on this mouse model; applied now, or when the running job finishes."""
+        self.bound_model = model
+        if self.busy:
+            return
+        if any(getattr(self.devices.itemData(i), 'model', None) == model for i in range(self.devices.count())):
+            self.reconcile()
+        else:
+            self.refresh_devices()  # It may have been connected since the last listing.
+
+    def reconcile(self):
+        """Keep the panel on the bound mouse: its device, and no other mouse's read."""
+        model = self.bound_model
+        if model is None:
+            self.setEnabled(True)
+            return
+        name = MODEL_NAMES[model]
+        if self.snapshot is not None and self.snapshot.model != model:
+            self.invalidate()
+            self.status.setText(f'Read the {name} first.')
+        current = self.devices.currentData()
+        if current is None or current.model != model:
+            index = next((i for i in range(self.devices.count())
+                          if getattr(self.devices.itemData(i), 'model', None) == model), -1)
+            if index < 0:
+                self.invalidate()
+                self.setEnabled(False)
+                self.status.setText(f'Connect the {name} to read or change its settings.')
+                return
+            self.devices.setCurrentIndex(index)
+            self.status.setText(f'Read the {name} first.')
+        self.setEnabled(True)
+
+    def admits(self, device, snapshot=None):
+        """A read or write may start only on the bound mouse, with that mouse's read."""
+        model = self.bound_model
+        if model is None or (device is not None and device.model == model
+                             and (snapshot is None or snapshot.model == model)):
+            return True
+        self.status.setText(f'This page is for the {MODEL_NAMES[model]}. Choose it and read it before changing anything.')
+        return False
 
     def run_job(self, message, operation, success, *, progress=False):
         if self.busy:
@@ -203,6 +249,7 @@ class HardwarePanel(QWidget):
         self.job.deleteLater()
         self.job = None
         self.setEnabled(True)
+        self.reconcile()
 
     def failed(self, error):
         self.invalidate()
@@ -213,7 +260,7 @@ class HardwarePanel(QWidget):
 
     def read_mouse(self):
         device, bank = self.devices.currentData(), self.slots.currentData()
-        if device is not None:
+        if device is not None and self.admits(device):
             self.invalidate()
             self.run_job("Reading mouse… Keep it awake. No assignments are being changed.",
                          lambda: hardware.inspect(device, bank), self.loaded)
@@ -296,6 +343,8 @@ class HardwarePanel(QWidget):
         if self.snapshot is None:
             return
         device, snapshot, profile = self.devices.currentData(), self.snapshot, deepcopy(self.current_profile())
+        if not self.admits(device, snapshot):
+            return
         if SavePreview(snapshot, profile, self).exec() != QDialog.DialogCode.Accepted:
             return
         path = hardware.journal_directory() / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex + ".json")
@@ -308,6 +357,8 @@ class HardwarePanel(QWidget):
             return
         from .native_profile_review import prepare_review
         device, snapshot, profile = self.devices.currentData(), self.snapshot, deepcopy(self.current_profile())
+        if not self.admits(device, snapshot):
+            return
         self.run_job('Reading native macro catalog and profile dependencies… No settings are being changed.',
                      lambda: prepare_review(device, snapshot, profile),
                      lambda prepared: self.native_reviewed(device, prepared))
@@ -345,6 +396,8 @@ class HardwarePanel(QWidget):
         if self.snapshot is None or self.busy: return
         from .native_profile_review import prepare_library
         device, snapshot = self.devices.currentData(), self.snapshot
+        if not self.admits(device, snapshot):
+            return
         self.run_job('Reading native macro ownership, references and recovery history… No settings are being changed.',
             lambda: prepare_library(device, snapshot), lambda prepared: self.library_reviewed(device, prepared))
 
@@ -393,7 +446,7 @@ class HardwarePanel(QWidget):
 
     def verify_persistence(self):
         device = self.devices.currentData()
-        if device is None or self.busy:
+        if device is None or self.busy or not self.admits(device):
             return
         filename, _ = QFileDialog.getOpenFileName(self, 'Choose a completed binding save journal',
                                                   str(hardware.journal_directory()), 'JSON (*.json)')
@@ -417,6 +470,8 @@ class HardwarePanel(QWidget):
         if self.snapshot is None:
             return
         device, snapshot = self.devices.currentData(), self.snapshot
+        if not self.admits(device, snapshot):
+            return
         dialog = SettingsDialog(snapshot, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -433,7 +488,7 @@ class HardwarePanel(QWidget):
 
     def restore_mouse(self):
         device = self.devices.currentData()
-        if device is None:
+        if device is None or not self.admits(device):
             return
         filename, _ = QFileDialog.getOpenFileName(self, "Choose mouse recovery journal",
                                                   str(hardware.journal_directory()), "JSON (*.json)")

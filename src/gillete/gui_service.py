@@ -30,11 +30,13 @@ def user_systemctl(*arguments):
 class ServicePanel(QWidget):
     updated = Signal(object)
     command_finished = Signal(str, object)
+    command_failed = Signal(str, str)  # A request that raised or that the service refused.
 
     def __init__(self, store, parent=None):
         super().__init__(parent)
         self.store = store
         self.job = None
+        self.stop_jobs = []
         self.last = None
         self.last_error = ''
         self.pending = []
@@ -49,7 +51,7 @@ class ServicePanel(QWidget):
         self.start_button.clicked.connect(self.start_service)
         tools.addWidget(self.start_button)
         stop = QPushButton('Stop all software actions')
-        stop.clicked.connect(lambda: self.send('stop-actions'))
+        stop.clicked.connect(self.stop_actions)
         tools.addWidget(stop)
         quit_button = QPushButton('Stop background service')
         quit_button.clicked.connect(lambda: self.send('shutdown'))
@@ -117,7 +119,7 @@ class ServicePanel(QWidget):
                 raise
         self.job = HardwareJob(lambda: asyncio.run(run()), self)
         self.job.succeeded.connect(lambda data: self.succeeded(command, data))
-        self.job.failed.connect(lambda error: self.failed(error, quiet))
+        self.job.failed.connect(lambda error: self.failed(error, quiet, command))
         self.job.finished.connect(self.finished)
         self.job.start()
 
@@ -150,7 +152,25 @@ class ServicePanel(QWidget):
         self.status(data)
         self.command_finished.emit(command, data)
 
-    def failed(self, error, quiet):
+    def stop_actions(self):
+        """Send stop-actions at once on its own request, never queued behind another one."""
+        job = HardwareJob(lambda: asyncio.run(request('stop-actions', config_path=self.store.path)), self)
+        job.succeeded.connect(self.stop_succeeded)
+        job.failed.connect(lambda error: self.failed(error, False, 'stop-actions'))
+        job.finished.connect(lambda: self.stop_finished(job))
+        self.stop_jobs.append(job)
+        job.start()
+
+    def stop_succeeded(self, data):
+        self.status(data)
+        self.command_finished.emit('stop-actions', data)
+
+    def stop_finished(self, job):
+        if job in self.stop_jobs:
+            self.stop_jobs.remove(job)
+        job.deleteLater()
+
+    def failed(self, error, quiet, command=''):
         self.last_error = error
         if quiet:
             self.last = None
@@ -162,6 +182,7 @@ class ServicePanel(QWidget):
             self.updated.emit(None)
         else:
             self.info.setPlainText(error)
+            self.command_failed.emit(command, error)
 
     def status(self, data):
         self.last = data
@@ -203,3 +224,5 @@ class ServicePanel(QWidget):
         self.pending.clear()
         if self.job is not None:
             self.job.wait()
+        for job in list(self.stop_jobs):
+            job.wait()

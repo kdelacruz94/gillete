@@ -40,7 +40,7 @@ from .hypershift import availability, resolve_action
 from .model import Action, ConfigurationError, Layers, MODEL_CONTROLS, MODELS, Profile, STANDALONE_KINDS, Step, sequence
 from .mapping_view import (MODEL_NAMES, editing_action, explicit_action, rows as mapping_rows,
                            scoped_profile, view as mapping_view)
-from .profiles import ProfileStore, Rule
+from .profiles import ConflictError, ProfileStore, Rule
 from .recorder import replace_delays
 from .shortcuts import describe, friendly_key, parse_chord, parse_key, parse_sequence
 from .stored_actions import from_snapshot
@@ -370,11 +370,51 @@ class ActionDialog(QDialog):
             self.error.setText(str(error))
 
 
+RELOADED = 'Profiles changed elsewhere and were reloaded; make the change again if you still want it.'
+RULES_CHANGED = 'The saved rules changed. Replace them with your draft, or use the saved rules?'
+
+
+def settle_rules(parent, store, fresh, draft, loaded, saving=False):
+    """Settle a window's rule draft once its profiles were reloaded from disk.
+
+    draft is the rule table (None while a row is not valid) and loaded the rules it was loaded with.
+    Returns (config, keep, saved): the configuration the window now uses, whether the table keeps
+    the draft rather than showing config.rules, and whether the draft was saved over the saved rules.
+    A draft that equals loaded is not an edit; one started from the rules still saved needs no
+    choice. saving says the draft itself was being saved, so it is saved over the reloaded profiles.
+    """
+    if draft == loaded:
+        return fresh, False, False
+    if fresh.rules == loaded and not saving:
+        return fresh, True, False
+    if fresh.rules != loaded:
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle('Window rules changed')
+        box.setText(RULES_CHANGED)
+        replace = box.addButton('Replace', QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton('Use saved', QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() is not replace:
+            return fresh, False, False
+    if draft is None:
+        return fresh, True, False  # Replace with a row still to fix: it stays for the next save.
+    candidate = deepcopy(fresh)
+    candidate.rules = draft
+    try:
+        store.save(candidate, expected_revision=fresh.revision)
+    except (ValueError, OSError) as error:
+        QMessageBox.warning(parent, 'Cannot save rules', str(error))
+        return fresh, True, False
+    return candidate, True, True
+
+
 class MainWindow(TrayMenu, QMainWindow):
     def __init__(self, store: ProfileStore):
         super().__init__()
         self.store, self.config = store, store.read()
         self.saved_config = deepcopy(self.config)
+        self.loaded_rules = list(self.config.rules)  # The rules the table was last loaded with or saved.
         self.application_job = None
         self.setWindowTitle("Gillete — Naga profiles")
         self.resize(1050, 750)
@@ -494,12 +534,7 @@ class MainWindow(TrayMenu, QMainWindow):
 
     def service_command_finished(self, command, _data):
         if command == 'pin':
-            try:
-                self.config = self.store.read()
-                self.saved_config = deepcopy(self.config)
-                self.load_profiles()
-            except (ValueError, OSError) as error:
-                QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            self.reload_from_disk()
 
     def service_status(self, state):
         self.diagnostics.set_service_state(state, self.service.last_error)
@@ -535,17 +570,41 @@ class MainWindow(TrayMenu, QMainWindow):
         else:
             super().closeEvent(event)
 
-    def save_config(self):
+    def save_config(self, *, rules=False):
+        """Save the profiles; False when nothing was saved. rules marks a save of the rule table."""
         try:
             self.store.save(self.config, expected_revision=self.config.revision)
-            self.saved_config = deepcopy(self.config)
-            self.status.setText("Saved locally • Mouse memory unchanged")
-            return True
+        except ConflictError:
+            return self.reload_from_disk(warn=not rules, saving_rules=rules) and rules
         except (ValueError, OSError) as error:
             self.config = deepcopy(self.saved_config)
             self.load_profiles()
             QMessageBox.warning(self, "Cannot save", str(error))
             return False
+        self.saved_config = deepcopy(self.config)
+        self.loaded_rules = list(self.config.rules)
+        self.status.setText("Saved locally • Mouse memory unchanged")
+        return True
+
+    def reload_from_disk(self, *, warn=False, saving_rules=False):
+        """Use the profiles as saved elsewhere and settle the rule draft; True when the draft was saved."""
+        try:
+            fresh = self.store.read()
+        except (ValueError, OSError) as error:
+            self.config = deepcopy(self.saved_config)
+            self.load_profiles()
+            QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            return False
+        self.config, keep, saved = settle_rules(self, self.store, fresh, self.rule_draft(), self.loaded_rules,
+                                                saving_rules)
+        self.saved_config = deepcopy(self.config)
+        self.loaded_rules = list(self.config.rules)
+        if not keep:
+            self.load_rules()
+        self.load_profiles()
+        if warn:
+            QMessageBox.warning(self, 'Profiles changed elsewhere', RELOADED)
+        return saved
 
     def load_profiles(self, selected=None):
         selected = selected or self.profile.currentData()
@@ -806,8 +865,7 @@ class MainWindow(TrayMenu, QMainWindow):
             self.config.profiles[identifier] = p
             QMessageBox.information(self, "Profile is in use", str(error))
             return
-        if not self.save_config():
-            self.config.profiles[identifier] = p
+        self.save_config()  # A failed save already put back the saved or reloaded profiles.
         self.load_profiles()
 
     def pin(self):
@@ -846,7 +904,8 @@ class MainWindow(TrayMenu, QMainWindow):
             preview = ImportPreview(plan, self)
             if preview.exec() != QDialog.DialogCode.Accepted:
                 return
-            config = plan.configuration(activate_rules=preview.activate.isChecked())
+            config = plan.configuration(activate_rules=preview.activate.isChecked(),
+                                        allow_actions=preview.allow_actions.isChecked())
             imported_rules = config.rules[len(self.config.rules):]
             self.config = config
             if not self.save_config():
@@ -945,15 +1004,21 @@ class MainWindow(TrayMenu, QMainWindow):
                 raise ConfigurationError(f'Rule {r + 1}: {error}') from error
         return rules
 
-    def save_rules(self):
-        old = self.config.rules
+    def rule_draft(self):
+        """The rule table as rules, or None while a row is not valid."""
         try:
-            self.config.rules = self.edited_rules()
-            if not self.save_config():
-                self.config.rules = old
+            return self.edited_rules()
+        except ValueError:
+            return None
+
+    def save_rules(self):
+        try:
+            draft = self.edited_rules()
         except ValueError as error:
-            self.config.rules = old
             QMessageBox.warning(self, "Invalid rule", str(error))
+            return
+        self.config.rules = draft
+        self.save_config(rules=True)  # A failed save puts back the saved or reloaded rules.
 
     def refresh_devices(self):
         self.diagnostics.refresh_devices()
@@ -1008,6 +1073,8 @@ def start(store=None, *, background=False, start_service=False, layout=None):
                 window.hardware.job.wait()
             if getattr(window, 'image_job', None) is not None:
                 window.image_job.wait()
+            if getattr(window, 'discovery_job', None) is not None:
+                window.discovery_job.wait()
             shiboken6.delete(window)
         instance.close()
         shiboken6.delete(instance)
