@@ -1,6 +1,7 @@
 """Native service controls; opening this panel never enables a mouse."""
 
 import asyncio
+from dataclasses import dataclass
 import subprocess
 import sys
 
@@ -25,6 +26,33 @@ def user_systemctl(*arguments):
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, str(error)
     return result.returncode, result.stderr.strip() or result.stdout.strip()
+
+
+@dataclass(frozen=True)
+class ServiceStart:
+    ok: bool
+    message: str
+
+
+STARTING = 'Starting service… Saved startup mouse choices will apply.'
+
+
+def start_service_process(path):
+    """Start the daemon for this profile file. Runs systemctl, so call it off the GUI thread.
+
+    On the default profile file the installed user unit runs the daemon, so
+    systemd restarts it after a crash and stops it in order at logout. An
+    alternate --config, or no installed unit, keeps the detached spawn.
+    """
+    if path.resolve() == default_path().resolve() and user_systemctl('cat', SERVICE_UNIT)[0] == 0:
+        status, message = user_systemctl('start', SERVICE_UNIT)
+        if status == 0:
+            return ServiceStart(True, STARTING)
+        return ServiceStart(False, f'Could not start {SERVICE_UNIT}'
+                            + (f' (systemctl exit status {status})' if status is not None else '')
+                            + (f': {message}' if message else '.'))
+    ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(path), 'daemon'])
+    return ServiceStart(True, STARTING) if ok else ServiceStart(False, 'Could not start the service.')
 
 
 class ServicePanel(QWidget):
@@ -84,20 +112,13 @@ class ServicePanel(QWidget):
         self.send('ensure-service')
 
     def spawn_service(self):
-        # On the default profile file the installed user unit runs the daemon, so
-        # systemd restarts it after a crash and stops it in order at logout. An
-        # alternate --config, or no installed unit, keeps the detached spawn.
-        if self.store.path.resolve() == default_path().resolve() and user_systemctl('cat', SERVICE_UNIT)[0] == 0:
-            status, message = user_systemctl('start', SERVICE_UNIT)
-            if status == 0:
-                self.info.setPlainText('Starting service… Saved startup mouse choices will apply.')
-            else:
-                self.info.setPlainText(f'Could not start {SERVICE_UNIT}'
-                                       + (f' (systemctl exit status {status})' if status is not None else '')
-                                       + (f': {message}' if message else '.'))
-            return
-        ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(self.store.path), 'daemon'])
-        self.info.setPlainText('Starting service… Saved startup mouse choices will apply.' if ok else 'Could not start the service.')
+        """Synchronous start, for callers already off the GUI thread; the panel's own path is ensure-service."""
+        self.service_started(start_service_process(self.store.path))
+
+    def service_started(self, result):
+        self.info.setPlainText(result.message)
+        if not result.ok:
+            self.command_failed.emit('ensure-service', result.message)
 
     def poll(self):
         self.send('status', quiet=True)
@@ -115,7 +136,8 @@ class ServicePanel(QWidget):
                                      model=model, profile=profile, config_path=self.store.path)
             except (FileNotFoundError, ConnectionRefusedError):
                 if command == 'ensure-service':
-                    return None
+                    # No daemon: start one here, on the job's thread, so systemctl never blocks the window.
+                    return start_service_process(self.store.path)
                 raise
         self.job = HardwareJob(lambda: asyncio.run(run()), self)
         self.job.succeeded.connect(lambda data: self.succeeded(command, data))
@@ -131,8 +153,8 @@ class ServicePanel(QWidget):
             self.send(command, model, quiet, profile)
 
     def succeeded(self, command, data):
-        if command == 'ensure-service' and data is None:
-            self.spawn_service()
+        if command == 'ensure-service' and isinstance(data, ServiceStart):
+            self.service_started(data)
             return
         if command == 'pin' and isinstance(data, Selection):
             if data.status is not None:

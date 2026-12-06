@@ -722,6 +722,31 @@ def test_a_refused_enable_request_shows_its_error_in_the_window(app, isolated, m
         close(window)
 
 
+def test_starting_the_service_runs_systemctl_off_the_window_thread_and_reports_failure(app, isolated, monkeypatch):
+    import threading
+    from gillete import gui_service
+    from gillete.gui_service import ServiceStart
+    threads = []
+
+    async def request(command, **kwargs):
+        raise FileNotFoundError('no control socket')
+
+    def start(path):
+        threads.append(threading.current_thread())
+        return ServiceStart(False, 'Could not start gillete.service (systemctl exit status 1).')
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        real_service(window, monkeypatch, request)
+        monkeypatch.setattr(gui_service, 'start_service_process', start)
+        window.service.start_service()
+        assert wait_for(lambda: window.service.job is None)
+        assert threads and threads[0] is not threading.main_thread()
+        assert window.toast.message.text() == ('Starting the service failed: '
+                                               'Could not start gillete.service (systemctl exit status 1).')
+    finally:
+        close(window)
+
+
 def test_stop_all_is_sent_at_once_while_another_request_waits(app, isolated, monkeypatch):
     import threading
     release, calls = threading.Event(), []
