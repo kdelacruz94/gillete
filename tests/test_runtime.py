@@ -95,3 +95,23 @@ def test_default_mouse_drag_survives_focus_change_but_not_emergency_stop():
         assert output.events[-1] == ('key', ecodes.BTN_LEFT, 0)
         assert not engine.ledger.holders
     asyncio.run(check())
+
+
+def test_wheel_burst_mapped_to_dpi_skips_excess_commands_and_keeps_the_session(tmp_path):
+    from types import SimpleNamespace
+    from gillete.device_session import DeviceSession
+    from gillete.focus import ProfileCoordinator
+    from gillete.profiles import Configuration
+    async def check():
+        profile = Profile('default', 'Default', Layers(normal={'wheel_up': Action('dpi', target='up')}))
+        coordinator = ProfileCoordinator(Configuration(profiles={'default': profile}))
+        session = DeviceSession(SimpleNamespace(model=MODELS[0]), coordinator, tmp_path, None)
+        session.failure = asyncio.get_running_loop().create_future()
+        engine = Engine(MODELS[0], profile, KeyLedger(RecordingOutput()),
+                        dpi=lambda target: session.enqueue('dpi', target))
+        session.engine = engine
+        await Router(engine).feed(Frame('00:pointer', pulses=(('wheel_up', 40),)))
+        assert not session.stop_requested.is_set() and not session.failure.done()
+        assert session.action_error == 'Too many mouse commands at once; some were skipped'
+        assert session.control_queue.qsize() == session.control_queue.maxsize
+    asyncio.run(check())

@@ -162,9 +162,9 @@ class DeviceSession:
         try:
             self.control_queue.put_nowait((self.engine.generation, kind, target))
         except asyncio.QueueFull:
-            error = ProtocolError('Mouse command queue overflowed; remapping stopped')
-            self.fail(error)
-            raise error
+            # A fast wheel mapped to DPI or a profile outpaces the USB settings
+            # transactions. Skip the excess commands; the session stays up.
+            self.action_error = 'Too many mouse commands at once; some were skipped'
 
     async def launch(self, action):
         label = action.desktop_id or action.argv[0]

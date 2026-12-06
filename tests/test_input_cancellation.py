@@ -304,21 +304,22 @@ def test_admitted_hardware_operation_finishes_before_cancellation_releases_its_l
     asyncio.run(check())
 
 
-def test_command_queue_overflow_stops_before_any_queued_command_can_execute(tmp_path):
+def test_command_queue_overflow_skips_the_excess_command_and_keeps_the_session(tmp_path):
     async def check():
         session, _, pins = await setup_session(tmp_path)
         writes = []
         controls = SimpleNamespace(dpi=lambda target: writes.append(target))
         for _ in range(session.control_queue.maxsize):
             await session.enqueue('dpi', 'up')
-        with pytest.raises(ProtocolError, match='command queue overflowed'):
-            await session.enqueue('dpi', 'up')
-        assert session.stop_requested.is_set() and session.failure.done()
+        await session.enqueue('dpi', 'skipped')
+        assert not session.stop_requested.is_set() and not session.failure.done()
+        assert session.action_error == 'Too many mouse commands at once; some were skipped'
         task = asyncio.create_task(session.process_controls(controls))
-        await asyncio.sleep(0)
+        while not session.control_queue.empty():
+            await asyncio.sleep(0)
         session.control_queue.put_nowait(None)
         await task
-        assert not writes and not pins
+        assert writes == ['up'] * session.control_queue.maxsize and not pins
     asyncio.run(check())
 
 
