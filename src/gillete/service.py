@@ -52,13 +52,22 @@ class Daemon:
         self.store = store
         self.session_factory = session_factory
         self.trace_controls = trace_controls
-        data, digest = self.read_profile_file()
-        self.coordinator = ProfileCoordinator(parse_prepared(data, store.path) if data is not None
-                                              else prepare(Configuration()))
+        # An unreadable or invalid file does not stop the service: it starts
+        # inert (status and focus work; enable and pin are refused) until the
+        # first valid publication applies the saved chord and startup choices.
+        prepared, digest, failure = None, None, None
+        try:
+            data, digest = self.read_profile_file()
+            prepared = parse_prepared(data, store.path) if data is not None else prepare(Configuration())
+        except Exception as error:
+            failure = error
+        self.coordinator = ProfileCoordinator(prepared)
         self.focus = HyprlandWatcher(self.coordinator)
-        self.emergency = EmergencyShortcut(self.focus, shortcut=self.coordinator.config.emergency_shortcut)
+        self.emergency = None
         self.requested = set()
-        self.startup_pending = set(self.coordinator.config.startup_models)
+        self.startup_pending = set()
+        if prepared is not None:
+            self.apply_startup(prepared)
         self.sessions = {}
         self.tasks = {}
         self.errors = {}
@@ -74,7 +83,8 @@ class Daemon:
         self.seat_changed_at = None
         self.seat_query = None
         self.shutdown = asyncio.Event()
-        self.config_error = ''
+        self.config_error = ('' if failure is None else
+                             'Profile file could not be loaded: ' + (str(failure) or type(failure).__name__))
         self.command_lock = asyncio.Lock()
         # Serializes every read-through-publication of the configuration
         # (file reloads and profile pins), so the later one is in effect.
@@ -85,6 +95,16 @@ class Daemon:
         self.config_digest = digest
         self.config_checked_at = 0.0
         self.clock = time.monotonic
+
+    def apply_startup(self, prepared):
+        """The saved emergency chord and startup choices, as at a normal start."""
+        config = prepared.config
+        self.emergency = EmergencyShortcut(self.focus, shortcut=config.emergency_shortcut)
+        self.startup_pending = set(config.startup_models)
+
+    def refuse_without_configuration(self):
+        if self.coordinator.prepared is None:
+            raise ValueError(self.config_error or 'No profile configuration is loaded')
 
     def validate_config(self, config):
         for session in self.sessions.values():
@@ -150,6 +170,7 @@ class Daemon:
         return prepare(config)
 
     async def pin(self, model, identifier):
+        self.refuse_without_configuration()
         # The publication lock is held until the save and the publication
         # have settled, whether they succeeded or failed.
         async with self.publication_lock:
@@ -178,6 +199,7 @@ class Daemon:
 
     def status(self):
         now = time.monotonic()
+        config, emergency = self.coordinator.config, self.emergency is not None
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
         return {'running': True, 'config_path': str(self.store.path.resolve()),
@@ -187,10 +209,13 @@ class Daemon:
                 'focus': asdict(self.coordinator.window), 'focus_error': self.focus.last_error,
                 'suspended': self.suspended, 'suspend_monitor': self.sleep_monitor_ready,
                 'session_active': self.seat_active, 'session_monitor': self.seat_monitor_ready,
-                'emergency_shortcut': self.emergency.label if self.emergency.installed else None,
-                'emergency_shortcut_configured': self.emergency.label,
-                'emergency_shortcut_saved': self.coordinator.config.emergency_shortcut,
-                'emergency_shortcut_restart_required': self.emergency.label != self.coordinator.config.emergency_shortcut,
+                # Without a loaded configuration the chord is unknown: the
+                # configured and saved entries are left out.
+                'emergency_shortcut': self.emergency.label if emergency and self.emergency.installed else None,
+                **({'emergency_shortcut_configured': self.emergency.label} if emergency else {}),
+                **({'emergency_shortcut_saved': config.emergency_shortcut} if config else {}),
+                'emergency_shortcut_restart_required': bool(emergency and config
+                                                            and self.emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
                 'devices': {model: {'requested': model in self.requested,
                                     'active': bool(self.sessions.get(model) and self.sessions[model].ready),
@@ -201,7 +226,8 @@ class Daemon:
                                                     if model in self.requested and model not in self.sessions else 0),
                                     'action_error': getattr(self.sessions.get(model), 'action_error', ''),
                                     'active_macros': sum(not job.done() for job in self.sessions[model].engine.macros.jobs.values()) if self.sessions.get(model) and self.sessions[model].engine else 0,
-                                    'mode': 'pinned' if model in self.coordinator.config.pinned else 'automatic',
+                                    'mode': (None if config is None else
+                                             'pinned' if model in config.pinned else 'automatic'),
                                     **({'input_trace': self.sessions[model].input_trace.document(self.sessions[model].engine)}
                                        if self.trace_controls and model in self.sessions
                                        and self.sessions[model].engine is not None
@@ -267,6 +293,8 @@ class Daemon:
             raise ValueError('The service is shutting down')
         if command in {'enable', 'disable', 'pin', 'select-profile'} and model not in MODELS:
             raise ValueError('Unknown mouse model')
+        if command in {'enable', 'pin', 'select-profile'}:
+            self.refuse_without_configuration()
         if command == 'enable':
             self.startup_pending.discard(model)
             if (not self.sleep_monitor_ready or not self.coordinator.available
@@ -388,6 +416,8 @@ class Daemon:
         if not self.coordinator.available:
             for session in self.sessions.values():
                 session.stop_requested.set()
+        if self.coordinator.prepared is None:
+            return  # No configuration loaded: no session can start.
         for model in list(self.requested):
             if model not in self.sessions and not self.seat_active:
                 self.errors.setdefault(model, 'Waiting for the desktop session to become active')
@@ -454,7 +484,10 @@ class Daemon:
                 # file: check the same file again at the next forced recheck.
                 self.config_digest = None
                 raise
+            inert = self.coordinator.prepared is None
             await self.publish(prepared)
+            if inert:
+                self.apply_startup(prepared)
             self.config_error = ''
         except Exception as error:
             # A rejected change stops nothing: the mice keep the last good
@@ -637,7 +670,8 @@ class Daemon:
             # Admitted profile switches settle (bounded by the file-lock wait).
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)
             try:
-                await self.emergency.remove()
+                if self.emergency is not None:
+                    await self.emergency.remove()
             except (OSError, ValueError, RuntimeError):
                 pass
             if server:

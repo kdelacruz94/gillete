@@ -10,8 +10,11 @@ from .profiles import Configuration, PreparedConfig, Window, prepare
 
 
 class ProfileCoordinator:
-    def __init__(self, config: Configuration | PreparedConfig):
-        self.prepared = config if isinstance(config, PreparedConfig) else prepare(config)
+    def __init__(self, config: Configuration | PreparedConfig | None):
+        # None: the daemon started without a usable configuration. Focus is
+        # still tracked; nothing attaches until a configuration is published.
+        self.prepared = (config if config is None or isinstance(config, PreparedConfig)
+                         else prepare(config))
         self.window = Window()
         self.engines: dict[str, Engine] = {}
         # (profile id, profile token) each engine runs. An unchanged pair
@@ -32,8 +35,8 @@ class ProfileCoordinator:
         self.publication = asyncio.Lock()
 
     @property
-    def config(self) -> Configuration:
-        return self.prepared.config
+    def config(self) -> Configuration | None:
+        return None if self.prepared is None else self.prepared.config
 
     def selection(self, model: str, window: Window) -> tuple[str, str | None]:
         identifier = self.config.decision(model, window).profile_id

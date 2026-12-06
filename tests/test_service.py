@@ -18,6 +18,7 @@ from gillete.onboard import Location
 from gillete.profiles import Configuration, ProfileStore, Window
 from gillete.protocol import ProtocolError
 from gillete.service import Daemon, request
+from gillete.stop_shortcut import StopShortcut
 
 
 def test_session_rejects_unreachable_shift_before_output_or_input_ownership(tmp_path, monkeypatch):
@@ -1166,4 +1167,50 @@ def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(t
         daemon.sessions.clear()
         for session in sessions.values():
             await daemon.coordinator.detach(session.device.identity)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('problem', ['invalid', 'corrupt'])
+def test_daemon_started_with_a_bad_profile_file_is_inert_until_the_file_is_fixed(tmp_path, monkeypatch, problem):
+    installed = []
+    async def install(shortcut):
+        installed.append(shortcut.label)
+        shortcut.installed = True
+    monkeypatch.setattr(EmergencyShortcut, 'install', install)
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        if problem == 'corrupt':
+            store.path.write_text('{"version": 1, "profiles": [')
+        else:
+            store.path.write_text(json.dumps({'version': 1, 'profiles': [{'id': 'default', 'name': 'Default'}],
+                                              'pinned': {MODELS[0]: 'missing'}}))
+        daemon = Daemon(store)
+        daemon.sleep_monitor_ready = daemon.coordinator.available = True
+        state = daemon.status()
+        assert state['configuration_error'].startswith('Profile file could not be loaded: ')
+        assert state['emergency_shortcut'] is None and 'emergency_shortcut_saved' not in state
+        assert 'emergency_shortcut_configured' not in state and not state['emergency_shortcut_restart_required']
+        assert all(device['mode'] is None for device in state['devices'].values())
+        for command in ({'command': 'enable', 'model': MODELS[0]},
+                        {'command': 'pin', 'model': MODELS[0], 'profile': 'default'}):
+            with pytest.raises(ValueError, match='Profile file could not be loaded'):
+                await daemon.command(command)
+        await daemon.coordinator.focus_changed(Window('0x1', 'app'))
+        await daemon.reload_config()
+        await daemon.supervise_once()
+        assert daemon.config_error and not daemon.requested and not daemon.sessions and not installed
+        # The file is fixed: the saved chord and startup choices apply as at a normal start.
+        config = Configuration()
+        config.startup_models = [MODELS[1]]
+        config.emergency_shortcut = chord = StopShortcut.parse('Super+Alt+Pause').label
+        store.path.unlink()
+        store.save(config, expected_revision=0)
+        await daemon.reload_config()
+        assert not daemon.config_error and daemon.startup_pending == {MODELS[1]}
+        await daemon.start_preferences()
+        assert daemon.requested == {MODELS[1]} and installed == [chord]
+        state = daemon.status()
+        assert state['emergency_shortcut'] == chord
+        assert state['devices'][MODELS[1]]['mode'] == 'automatic'
     asyncio.run(check())
