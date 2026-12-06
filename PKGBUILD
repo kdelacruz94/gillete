@@ -1,12 +1,15 @@
 # tools/build_arch.py stages this recipe and a source archive in a temporary
 # directory, pins its SHA256, and runs makepkg. No service is enabled on install.
+# It also bounds python to the minor version it builds with: the package installs
+# into that version's site-packages, so pacman must refuse a Python minor upgrade
+# until Gillete is rebuilt.
 pkgname=gillete
 pkgver=0.1.0
 pkgrel=4
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')
-depends=('python' 'python-evdev' 'pyside6' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
+depends=('python>=@PYTHON@' 'python<@PYTHON_NEXT@' 'python-evdev' 'pyside6' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP') # Replaced with the generated archive's SHA256 by the builder.

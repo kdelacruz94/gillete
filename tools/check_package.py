@@ -13,6 +13,16 @@ def run(command, **kwargs):
     return subprocess.run(command, check=True, text=True, **kwargs)
 
 
+def check_python_bound(pkginfo, site):
+    """Require depends that confine python to the minor version whose site-packages holds Gillete."""
+    major, minor = site.parent.name.removeprefix('python').split('.')
+    expected = {f'python>={major}.{minor}', f'python<{major}.{int(minor) + 1}'}
+    depends = {line.partition(' = ')[2] for line in pkginfo.splitlines() if line.startswith('depend = ')}
+    missing = sorted(expected - depends)
+    if missing:
+        raise SystemExit(f'.PKGINFO lacks the bounded python dependency: {", ".join(missing)}')
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     package = root / 'dist/gillete-0.1.0-1-any.pkg.tar.zst'
@@ -61,6 +71,7 @@ def main():
             assert (stage / filename).is_file()
         sites = list(stage.glob('usr/lib/python*/site-packages'))
         assert len(sites) == 1
+        check_python_bound((stage / '.PKGINFO').read_text(), sites[0])
         runtime = stage / 'runtime'
         runtime.mkdir(mode=0o700)
         environment = {**os.environ, 'PYTHONPATH': str(sites[0]), 'QT_QPA_PLATFORM': 'offscreen',
