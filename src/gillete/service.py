@@ -9,6 +9,7 @@ from dataclasses import asdict
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -50,6 +51,10 @@ STARTUP_RETRY_SECONDS = 2
 # retried; this many such retries within the window drop the mouse.
 KEYMAP_RETRY_LIMIT = 4
 KEYMAP_RETRY_SECONDS = 120
+
+
+# Never log window titles, classes or launch argv.
+logger = logging.getLogger(__name__)
 
 
 class DesktopNotReady(ValueError):
@@ -508,11 +513,13 @@ class Daemon:
                         # The compositor may still be starting just after login.
                         self.startup_attempts[model] = attempts
                         self.startup_retry_at[model] = self.clock() + STARTUP_RETRY_SECONDS * 2 ** (attempts - 1)
+                        logger.warning('%s: startup enable failed, retrying', model, exc_info=True)
                         self.startup_pending.add(model)
                         self.errors[model] = f'Startup: {str(error) or type(error).__name__}; retrying'
                         continue
                     self.startup_attempts.pop(model, None)
                     self.errors[model] = 'Startup: ' + (str(error) or type(error).__name__)
+                    logger.exception('%s: startup enable failed', model)
 
     async def supervise(self):
         while not self.shutdown.is_set():
@@ -534,6 +541,7 @@ class Daemon:
                 except Exception as error:
                     # An exception escaping run() has no verified cleanup outcome.
                     session.error, session.retryable = str(error) or type(error).__name__, False
+                    logger.error('%s: session escaped its cleanup', model, exc_info=error)
                 if session.error:
                     self.errors[model] = session.error
                     if session.retryable and getattr(session, 'retry_reason', '') == 'keymap':
@@ -552,6 +560,14 @@ class Daemon:
                         self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
                     elif not session.retryable:
                         self.requested.discard(model)
+                    if model not in self.requested:
+                        logger.info('%s: session dropped: %s', model, self.errors[model])
+                    elif session.retryable:
+                        logger.info('%s: session will retry in 5 s: %s', model, self.errors[model])
+                    else:
+                        logger.info('%s: session paused: %s', model, self.errors[model])
+                else:
+                    logger.info('%s: session stopped', model)
                 self.retry_at[model] = time.monotonic() + 5
         devices = discover()
         if not self.coordinator.available:
@@ -576,6 +592,7 @@ class Daemon:
                                                               seat_active=lambda: self.seat_active)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
+            logger.info('%s: session starting', model)
 
     def keymap_retry_exhausted(self, model):
         """Record a keymap retry; True on the limit-th within the window."""
@@ -652,6 +669,7 @@ class Daemon:
             # configuration until a valid file is published. Any failure is
             # reported this way, so the watch task never dies.
             self.config_error = 'Latest profile change was not applied: ' + (str(error) or type(error).__name__)
+            logger.exception('Latest profile change was not applied')
 
     async def watch_config(self):
         while not self.shutdown.is_set():
@@ -809,6 +827,9 @@ class Daemon:
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for job in done:
                 job.result()
+        except Exception:
+            logger.exception('Service stopped by an error')
+            raise
         finally:
             self.shutdown.set()
             if server:
@@ -833,7 +854,7 @@ class Daemon:
                     async with self.emergency_lock:
                         await self.emergency.remove()
             except (OSError, ValueError, RuntimeError):
-                pass
+                logger.warning('Emergency shortcut could not be removed at shutdown', exc_info=True)
             if server:
                 path.unlink(missing_ok=True)
             os.close(lock_fd)

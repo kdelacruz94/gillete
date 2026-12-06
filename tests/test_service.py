@@ -1575,3 +1575,62 @@ def test_a_bind_collision_at_session_admission_is_not_retried(tmp_path, monkeypa
             writer.close()
         assert 'already bound' in session.error and not session.retryable and not session.ready
     asyncio.run(check())
+
+
+def test_a_failed_shortcut_removal_at_shutdown_is_logged(tmp_path, caplog):
+    import logging
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        async def idle():
+            await asyncio.Future()
+        daemon.focus.run = daemon.watch_sleep = daemon.watch_seat = idle
+        daemon.watch_config = daemon.supervise = daemon.watch_emergency = idle
+        async def remove():
+            raise RuntimeError('Emergency shortcut: compositor went away')
+        daemon.emergency.remove = remove
+        daemon.shutdown.set()
+        try:
+            with caplog.at_level(logging.WARNING, logger='gillete.service'):
+                await daemon.run(tmp_path / 'runtime/control.sock')
+        finally:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                asyncio.get_running_loop().remove_signal_handler(sig)
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(warnings) == 1 and 'could not be removed' in warnings[0].getMessage()
+        assert 'compositor went away' in caplog.text
+    asyncio.run(check())
+
+
+def test_a_failing_macro_is_shown_as_the_action_error_and_logged(tmp_path, monkeypatch, caplog):
+    import errno
+    import logging
+    from gillete.model import Action, Layers, Profile, Step
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = store.read()
+        config.profiles['default'] = Profile('default', 'Default', Layers(normal={
+            'side_1': Action('macro', steps=(Step('down', key='KEY_F23'), Step('up', key='KEY_F23')))}))
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        daemon.coordinator.available = True
+        mouse = fake_mouse(monkeypatch, daemon, tmp_path)
+        def closed(self, code, value):
+            raise OSError(errno.ENODEV, 'virtual keyboard closed')
+        monkeypatch.setattr(mouse.Output, 'key', closed)
+        session, writer = mouse.make()
+        daemon.sessions[MODELS[0]] = session
+        daemon.tasks[MODELS[0]] = asyncio.create_task(session.run())
+        try:
+            with caplog.at_level(logging.ERROR, logger='gillete'):
+                await until_ready(daemon, session)
+                writer.send(PRESS)
+                writer.send(RELEASE)
+                await until(lambda: daemon.status()['devices'][MODELS[0]]['action_error'])
+            assert 'virtual keyboard closed' in daemon.status()['devices'][MODELS[0]]['action_error']
+            assert any(record.exc_info and MODELS[0] in record.getMessage() and 'side_1' in record.getMessage()
+                       for record in caplog.records)
+        finally:
+            writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[MODELS[0]], return_exceptions=True)
+    asyncio.run(check())

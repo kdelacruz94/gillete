@@ -90,6 +90,8 @@ class MacroRunner:
         self.ledger = ledger
         self.jobs: dict[str, asyncio.Task] = {}
         self.errors: list[str] = []
+        # Called with (owner, error) when a job raises; must not raise.
+        self.on_error = None
         # Owners whose job ended while their final key-up failed. Their keys
         # stay in the ledger until a later cancel releases them.
         self.orphans: set[str] = set()
@@ -113,6 +115,8 @@ class MacroRunner:
         if not task.cancelled() and (error := task.exception()) is not None:
             self.errors.append(f"{owner}: {error}")
             self.errors[:] = self.errors[-100:]
+            if self.on_error is not None:
+                self.on_error(owner, error)
 
     async def cancel(self, owner: str):
         task = self.jobs.pop(owner, None)

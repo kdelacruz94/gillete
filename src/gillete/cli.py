@@ -42,7 +42,11 @@ def main(argv=None):
         if args.command == "devices":
             print(json.dumps([d.json() for d in discover()], indent=2))
         elif args.command == 'daemon':
+            import logging
             from .service import Daemon
+            # journald (or the terminal) captures stderr under every launch path.
+            logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                                format='%(levelname)s %(name)s: %(message)s')
             asyncio.run(Daemon(store, trace_controls=args.trace_controls).run())
         elif args.command == 'control':
             from .service import request

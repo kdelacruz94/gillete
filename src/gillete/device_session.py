@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import fcntl
+import logging
 import os
 from pathlib import Path
 import struct
@@ -27,6 +28,10 @@ from .profiles import PreparedConfig
 from .reports import decode
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
+
+
+# Never log window titles, classes or launch argv.
+logger = logging.getLogger(__name__)
 
 
 class SessionInterrupted(ProtocolError):
@@ -154,6 +159,12 @@ class DeviceSession:
         return (self.engine is not None and generation == self.engine.generation
                 and self.coordinator.available and not self.coordinator.focus_pending
                 and self.coordinator.emergency_ready and not self.stop_requested.is_set())
+
+    def macro_failed(self, owner, error):
+        """A macro or turbo job raised: show it in status and log it."""
+        self.action_error = 'Macro failed: ' + (str(error) or type(error).__name__)
+        logger.error('%s: macro on %s failed', self.device.model, owner.rsplit(':', 1)[-1],
+                     exc_info=(type(error), error, error.__traceback__))
 
     def cleanup_error(self, label, error, *, allow_retry=False):
         self.error += f' {label}: {str(error) or type(error).__name__}'
@@ -414,6 +425,7 @@ class DeviceSession:
                                  device_action=lambda target: self.enqueue('native', target),
                                  select_profile=lambda target: self.enqueue('profile', target),
                                  input_boundary=self.capture_pending)
+            self.engine.macros.on_error = self.macro_failed
             self.preflight = self.coordinator.prepared
             self.validate_profiles(self.preflight)
             if not self.coordinator.available:
@@ -475,6 +487,13 @@ class DeviceSession:
                 seat_active=self.seat_active is not None and self.seat_active())
             self.retryable = bool(self.retry_reason)
             self.seat_sensitive = seat_sensitive_error(error)
+            model = getattr(self.device, 'model', 'mouse')
+            if self.retryable:
+                # Expected while a wireless mouse is off or a mode is lost: one
+                # line per attempt, not a traceback every 5 seconds.
+                logger.warning('%s: session ended, will retry: %s', model, self.error)
+            else:
+                logger.exception('%s: session failed', model)
         finally:
             self.ready = False
             self.stop_requested.set()
