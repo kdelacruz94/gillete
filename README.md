@@ -26,6 +26,9 @@ libxkbcommon 1.11+, xkeyboard-config and GLib 2.84+, and on the exact Python min
 version it was built with: pacman refuses a Python minor upgrade until Gillete is
 rebuilt against the new interpreter.
 
+Upgrades, rollback, backups, a Python minor upgrade and troubleshooting are
+covered in the [operations runbook](docs/operations.md).
+
 Open the editor with `gillete gui` or the launcher. `gillete --version` names the
 running build as version, package release and commit (`0.1.0-4 (<commit>)`); a
 run from a checkout reports `(dev)`. `gillete control status` reports the same
@@ -852,11 +855,15 @@ The builder requires git, uv, pacman and makepkg. It refuses a working tree with
 uncommitted or untracked files and builds only the committed tree, with the
 hash-pinned build tools in `requirements-build.txt` and `SOURCE_DATE_EPOCH` set
 from the commit. It writes the source archive, wheel and Arch package to `dist/`,
-plus `dist/build-manifest.json` with the commit, the build date and this host's
-installed version of every runtime dependency. The version is written only in
+plus `dist/build-manifest.json` with the commit, each file's name and SHA-256,
+the build date and this host's installed version of every runtime dependency.
+`check_package.py` refuses a manifest from another commit or `pkgrel`, or a
+file that was replaced after the build, then runs the whole test suite from the
+built source archive and smoke-tests the package and the wheel. The version is written only in
 `pyproject.toml`; a new package release of the same version raises `pkgrel` in
 `PKGBUILD`. The package's Python dependency is bounded to the build interpreter's
-minor version, so rebuild after a Python minor upgrade. The checks do not install
+minor version, so rebuild after a Python minor upgrade (see the
+[operations runbook](docs/operations.md)). The checks do not install
 anything on the host. No service or input-remapper migration is automatically
 enabled by packaging.
 
