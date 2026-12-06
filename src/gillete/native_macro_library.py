@@ -5,9 +5,11 @@ import time
 
 from .dpi_probe import ReadBudget
 from . import macro_memory as memory
-from .macro_reads import MAX_IDS, MAX_MACRO_BYTES
+from .macro_reads import MAX_ID, MAX_IDS, MAX_MACRO_BYTES, catalog
 from .native_macro_plan import MacroAsset
-from .protocol import ProtocolError
+from .protocol import DeviceUnavailable, ProtocolError
+
+MAX_REFERENCES = 1024  # Every binding of every bank on the largest inventory.
 
 
 class LibraryReads(ReadBudget):
@@ -68,3 +70,69 @@ def verify(io, entries, *, stopped=lambda: False):
     for entry in entries:
         if fingerprint(reads, entry['id']) != entry:
             raise ProtocolError(f'Existing native macro {entry["id"]} changed; no dependency overwrite is permitted')
+
+
+def _getters(io):
+    """The getter-only adapter on the caller's already-locked handle.
+
+    A plain binding transport keeps its own allowlist; macro getters go
+    through stored_native.Reads instead. Each use gets a fresh read budget.
+    """
+    from .stored_native import Reads
+    return Reads(io)
+
+
+def capture_references(io, identifiers):
+    """Record what each macro a binding journal can restore looks like now.
+
+    A present macro gets the same fingerprint the catalog checks use; an ID
+    absent from the catalog is recorded as absent, so a later reuse is caught.
+    """
+    present = set(catalog(_getters(io))['ids'])
+    return [fingerprint(_getters(io), identifier) if identifier in present else {'id': identifier, 'absent': True}
+            for identifier in sorted(identifiers)]
+
+
+def validate_references(entries):
+    """Check binding-journal dependency records: fingerprints or absences."""
+    try:
+        if not isinstance(entries, list) or len(entries) > MAX_REFERENCES:
+            raise ValueError('Invalid macro dependency list size')
+        seen = set()
+        for entry in entries:
+            if type(entry['id']) is not int or not 1 <= entry['id'] <= MAX_ID or entry['id'] in seen:
+                raise ValueError('Invalid macro dependency ID')
+            if set(entry) == {'id', 'absent'}:
+                if entry['absent'] is not True:
+                    raise ValueError('Invalid macro absence record')
+            else:
+                validate([entry], {entry['id']})
+            seen.add(entry['id'])
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise ProtocolError('Invalid recovery metadata: macro dependencies') from error
+
+
+def verify_references(io, identifiers, records):
+    """Refuse unless every referenced macro is exactly as recorded."""
+    def changed(identifier):
+        return ProtocolError(f'Macro {identifier} changed since this journal was written')
+    for identifier in sorted(identifiers):
+        if identifier not in records:
+            raise changed(identifier)
+    present = set(catalog(_getters(io))['ids'])
+    for identifier in sorted(identifiers):
+        record = records[identifier]
+        if record.get('absent'):
+            if identifier in present:
+                raise changed(identifier)
+            continue
+        if identifier not in present:
+            raise changed(identifier)
+        try:
+            current = fingerprint(_getters(io), identifier)
+        except DeviceUnavailable:
+            raise
+        except ProtocolError as error:
+            raise changed(identifier) from error
+        if current != record:
+            raise changed(identifier)

@@ -52,7 +52,8 @@ def restore_affected(io, document, path):
     if changed:
         recovery_path = path.with_name('profile-binding-recovery.json')
         tx.ensure_recovery(recovery_path, expected)
-        Programmer(io, recovery_path, document['before']['serial'], set(document['before']['controls'])).restore()
+        Programmer(io, recovery_path, document['before']['serial'],
+                   set(document['before']['controls'])).restore(tx.binding_dependencies(document))
     restored = tx.probe.snapshot(tx.state.ReadBudget(io))
     if tx.probe.normalized(restored) != tx.probe.normalized(projected):
         raise ProtocolError('Affected mappings or unrelated current state changed during undo')

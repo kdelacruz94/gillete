@@ -69,6 +69,9 @@ class Mouse(SettingsMouse):
 
     def _exchange(self, command):
         assert command.category == 6
+        if command.operation >= 0x80:
+            # Getter-only adapters submit queries through the framed exchange.
+            return self.execute(command)
         if self.journal:
             assert self.journal.exists() and json.loads(self.journal.read_text())['status'] != 'prepared-read-only'
         self.writes.append(command)

@@ -15,7 +15,7 @@ from .macro_reads import catalog
 from .model import Profile
 from .native_macro_plan import preview_profile
 from . import native_macro_library as library
-from .onboard import Location, Programmer, durable_json as _durable_json
+from .onboard import Location, Programmer, durable_json as _durable_json, macro_references
 from .protocol import ProtocolError
 
 
@@ -125,6 +125,19 @@ def recovery(document, preview):
                         for w in sorted(old) if (w.bank, w.control) in groups]}
 
 
+def binding_dependencies(document):
+    """The parent's proof for every macro its binding-recovery child restores.
+
+    library_before already covers both layers of each changed control; IDs
+    that were absent from catalog_before must still be absent. Children
+    written by earlier releases carry no fingerprints of their own.
+    """
+    result = list(document.get('library_before', []))
+    covered = {entry['id'] for entry in result} | set(document['catalog_before']['ids'])
+    referenced = macro_references(raw[3:] for raw in originals(document['before']).values())
+    return result + [{'id': identifier, 'absent': True} for identifier in sorted(referenced - covered)]
+
+
 def require_reversible(document, preview):
     before = originals(document['before'])
     for entry in recovery(document, preview)['entries']:
@@ -171,7 +184,8 @@ def restore(io, document, path):
     recovery_path = path.with_name('profile-binding-recovery.json')
     if changed:
         ensure_recovery(recovery_path, expected)
-        Programmer(io, recovery_path, document['before']['serial'], set(document['before']['controls'])).restore()
+        Programmer(io, recovery_path, document['before']['serial'],
+                   set(document['before']['controls'])).restore(binding_dependencies(document))
     current = probe.snapshot(state.ReadBudget(io))
     if probe.normalized(current) != probe.normalized(document['before']):
         raise ProtocolError('Protected state changed; no native objects deleted')

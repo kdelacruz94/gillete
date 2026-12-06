@@ -18,6 +18,20 @@ from typing import Protocol
 from .protocol import ProtocolError
 
 
+MACRO_FAMILIES = (3, 4, 5, 15)  # Stored function families that name a native macro ID.
+MACRO_PRODUCTS = (0xE8,)  # Gillete creates and deletes native macros only on the V3 receiver.
+
+
+def macro_references(functions) -> set[int]:
+    """Native macro IDs that seven-byte stored functions point at.
+
+    Zero and IDs above the 15-bit catalog range can never name a stored macro.
+    """
+    return {identifier for function in functions
+            if len(function) == 7 and function[0] in MACRO_FAMILIES
+            and 1 <= (identifier := int.from_bytes(function[2:4], "big")) <= 0x7FFF}
+
+
 class BindingIO(Protocol):
     product: int
     def device_serial(self) -> str: ...
@@ -96,6 +110,28 @@ class Programmer:
             raise ProtocolError("Unknown binding metadata; no programming is permitted")
         return raw[3:], raw[2]
 
+    def _macro_dependencies(self, values) -> list | None:
+        """Fingerprint every macro the journaled originals point at, before any write."""
+        identifiers = macro_references(values) if self.io.product in MACRO_PRODUCTS else set()
+        if not identifiers:
+            return None
+        from .native_macro_library import capture_references
+        return capture_references(self.io, identifiers)
+
+    def _verify_macros(self, values, document, dependencies):
+        """Refuse a restore that would point a button at a different macro."""
+        identifiers = macro_references(values) if self.io.product in MACRO_PRODUCTS else set()
+        if not identifiers:
+            return
+        from .native_macro_library import validate_references, verify_references
+        own = document.get("macro_dependencies", [])
+        extra = [] if dependencies is None else list(dependencies)
+        validate_references(own)
+        validate_references(extra)
+        # The journal's own fingerprints win; a parent's list covers older children.
+        records = {entry["id"]: entry for entry in extra} | {entry["id"]: entry for entry in own}
+        verify_references(self.io, identifiers, records)
+
     def _record_best_effort(self, document):
         try:
             durable_json(self.path, document)
@@ -158,11 +194,14 @@ class Programmer:
             for where in list(changed):
                 if flags[where] == 1:
                     recovery.add(Location(where.bank, where.control, 1 - where.layer))
+            dependencies = self._macro_dependencies(before[w] for w in recovery)
             document = {"version": 1, "product": self.io.product, "serial": self.serial,
                         "status": "prepared", "power_cycle_verified": False,
                         "entries": [{**w.json(), "before": before[w].hex(), "after": targets[w].hex(),
                                      "reply_flag_before": flags[w]}
                                     for w in self._order(recovery)]}
+            if dependencies is not None:
+                document["macro_dependencies"] = dependencies
             durable_json(self.path, document)  # Must reach disk before the first SET.
             try:
                 for where in self._order(changed):
@@ -186,7 +225,12 @@ class Programmer:
                 self._record_best_effort(document)
                 raise failure
 
-    def restore(self) -> dict:
+    def restore(self, dependencies=None) -> dict:
+        """Write back journaled originals.
+
+        `dependencies` are a parent transaction's validated macro fingerprints,
+        for journals that reference native macros but carry none of their own.
+        """
         with self._lock():
             self._identity()
             with self.path.open("rb") as file:
@@ -217,6 +261,7 @@ class Programmer:
             if any(flag == 1 and Location(w.bank, w.control, 1 - w.layer) not in before
                    for w, flag in flags.items()):
                 raise ProtocolError("Recovery journal is missing a reply-metadata companion")
+            self._verify_macros(before.values(), document, dependencies)
             document["status"] = "restore-required"
             self._record_best_effort(document)
             self._restore_values(before, flags)

@@ -11,10 +11,12 @@ from pathlib import Path
 
 from . import native_profile_transaction as tx
 from . import native_history as history
+from .onboard import macro_references
 from .protocol import ProtocolError
 
 
 KIND = 'native-managed-macro-cleanup'
+PLAIN_RECEIPT = 'Save to Mouse receipt'
 
 
 def snapshot(io, stopped=lambda: False):
@@ -31,10 +33,38 @@ def references(before, identifier):
             and int.from_bytes(raw[5:7], 'big') == identifier]
 
 
+def plain_receipts(directory, identity):
+    """App-managed plain binding receipts for this mouse and the macros their restore needs.
+
+    Only top-level files of the managed journal directory are read. This is a
+    disclosure for the acknowledgement; restore itself refuses changed macros.
+    """
+    result = []
+    for path in sorted(Path(directory).glob('*.json')):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                raw = stream.read(tx.MAX_JOURNAL_BYTES + 1)
+            if len(raw) > tx.MAX_JOURNAL_BYTES:
+                continue
+            document = json.loads(raw)
+            if (not isinstance(document, dict) or document.get('version') != 1 or document.get('kind') is not None
+                    or (document.get('product'), document.get('serial')) != (identity['product'], identity['serial'])):
+                continue
+            identifiers = macro_references(bytes.fromhex(entry['before']) for entry in document['entries'])
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
+            continue  # Not a readable plain receipt.
+        if identifiers:
+            result.append({'path': path.name, 'ids': identifiers})
+    return result
+
+
 def prepare(io, directory, *, stopped=lambda: False):
     before = snapshot(io, stopped)
     inventory = tx.catalog(io)
     receipts, owners = history.scan(directory, before, stopped=stopped)
+    plain = plain_receipts(directory, before)
     rows = []
     reads = tx.library.LibraryReads(io, stopped)
     for identifier in inventory['ids']:
@@ -59,6 +89,8 @@ def prepare(io, directory, *, stopped=lambda: False):
             row['undo'] = [{'path': entry['path'], 'profile': entry['profile'],
                             'mapping_dependency': identifier in entry['dependency_ids']}
                            for entry in receipts['records'] if identifier in entry['catalog_ids']]
+            row['undo'] += [{'path': entry['path'], 'profile': PLAIN_RECEIPT, 'mapping_dependency': True}
+                            for entry in plain if identifier in entry['ids']]
         rows.append(row)
     tx.state.guard(io, before)
     return {'version': 1, 'kind': KIND, 'status': 'prepared-read-only',

@@ -216,7 +216,9 @@ def backup(snapshot: Snapshot, path: Path):
                                     'reply_flag_before': raw[2]} for where, raw in sorted(snapshot.records.items())]})
 
 
-def restore(device: Device, journal: Path) -> dict:
+def restore(device: Device, journal: Path, dependencies=None) -> dict:
+    """Restore any supported journal; `dependencies` are a parent's validated
+    macro fingerprints for a plain binding journal that carries none."""
     document = read_journal(journal)
     if getattr(device, 'product_id', None) == 0xE7:
         from .wired_backend import restore_mode
@@ -241,4 +243,4 @@ def restore(device: Device, journal: Path) -> dict:
             return SettingsTransaction(io, journal, serial, document.get('active_profile')).restore(document)
         if document.get("kind") is not None:
             raise ProtocolError("Unknown recovery journal kind")
-        return Programmer(io, journal, serial, inventory(io)).restore()
+        return Programmer(io, journal, serial, inventory(io)).restore(dependencies)

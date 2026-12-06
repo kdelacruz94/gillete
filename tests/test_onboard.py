@@ -156,3 +156,116 @@ def test_journal_update_failure_still_rolls_back_hardware(tmp_path, monkeypatch)
         p.apply({Location(1, 0x40, 0): bytes(7)})
     assert mouse.values == original
     assert json.loads(p.path.read_text())["status"] == "prepared"
+
+
+# Native macro references in plain V3 receiver journals (W-16).
+
+MACRO_BODY = bytes.fromhex('017311500273')
+
+
+def macro_world():
+    from test_native_macro_probe import Mouse as MacroMouse
+    world = MacroMouse()
+    world.macros[7] = {'data': bytearray(MACRO_BODY), 'metadata': bytearray(b'stored macro'.ljust(250, b'\0'))}
+    world.functions[1, 0x4B, 0] = bytes.fromhex('03030007010000')  # side_12 plays macro 7.
+    return world
+
+
+def binding_hid(world):
+    """A real, never-opened BindingHID whose framed exchange reaches the fake world."""
+    from gillete.hid import BindingHID
+    hid = BindingHID('/dev/hidraw-test', 0xE8)
+    def exchange(command):
+        pair, payload = (command.category, command.operation), command.payload
+        if pair == (0, 0x82):
+            return world.serial.encode().ljust(22, b'\0')
+        if pair == (2, 0x0C):
+            world.write_binding(*payload[:3], payload[3:10])
+            return payload
+        return world.execute(command)
+    hid._exchange = exchange
+    return hid
+
+
+def test_plain_save_and_restore_on_binding_hid_fingerprint_macros_through_the_getter_adapter(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from gillete import hardware
+    from gillete.compile_onboard import CONTROL_IDS
+    from gillete.devices import Device
+    from gillete.hid import READ_COMMANDS
+    from gillete.macro_reads import request
+    from gillete.model import Action, Layers, MODELS, Profile
+    allowlist = frozenset(READ_COMMANDS)
+    world = macro_world()
+    hid = binding_hid(world)
+    monkeypatch.setattr(hardware, 'transport', lambda _: nullcontext(hid))
+    device = Device(MODELS[1], 'Test Naga', '2.4 GHz', 0xE8, '/test', '')
+    records = {Location(1, c, l): hid.read_binding_record(1, c, l)
+               for c in CONTROL_IDS[MODELS[1]].values() for l in (0, 1)}
+    snapshot = hardware.Snapshot(0xE8, MODELS[1], world.serial, 1, (1,), 1, set(world.controls),
+                                 records, {}, {'firmware': '0101'})
+    original = dict(world.functions)
+    profile = Profile('p', 'P', Layers(normal={'side_12': Action('keys', keys=('KEY_F24',))}))
+    journal = tmp_path / 'save.json'
+    hardware.apply(device, snapshot, profile, journal)
+    saved = json.loads(journal.read_text())
+    assert [entry['id'] for entry in saved['macro_dependencies']] == [7]
+    assert saved['macro_dependencies'][0]['size'] == len(MACRO_BODY)
+    assert world.functions[1, 0x4B, 0] != original[1, 0x4B, 0]
+    # The ordinary transport still refuses macro getters; only the adapter sent them.
+    assert READ_COMMANDS == allowlist
+    with pytest.raises(ProtocolError, match='read-only'):
+        hid.execute(request(0x88, (7).to_bytes(2, 'big') + bytes(4)))
+    assert any(c.category == 6 and c.operation == 0x89 for c in world.reads)
+    hardware.restore(device, journal)
+    assert world.functions[1, 0x4B, 0] == original[1, 0x4B, 0]
+    assert json.loads(journal.read_text())['status'] == 'restored-readback-verified'
+    world.macros[7]['data'][-1] ^= 1
+    writes = len(world.writes)
+    with pytest.raises(ProtocolError, match='Macro 7 changed since this journal was written'):
+        hardware.restore(device, journal)
+    assert len(world.writes) == writes
+
+
+def test_older_plain_journal_referencing_a_macro_without_fingerprints_is_refused(tmp_path):
+    from gillete.onboard import durable_json
+    world = macro_world()
+    path = tmp_path / 'older.json'
+    Programmer(world, path, world.serial, set(world.controls)).apply({Location(1, 0x4B, 0): bytes.fromhex('02020073000000')})
+    document = json.loads(path.read_text())
+    del document['macro_dependencies']  # As written before fingerprints existed.
+    durable_json(path, document)
+    writes = len(world.writes)
+    with pytest.raises(ProtocolError, match='Macro 7 changed since this journal was written'):
+        Programmer(world, path, world.serial, set(world.controls)).restore()
+    assert len(world.writes) == writes
+    assert json.loads(path.read_text())['status'] == 'applied-readback-verified'
+
+
+def test_absent_macro_reference_must_still_be_absent_at_restore(tmp_path):
+    world = macro_world()
+    world.macros.clear()  # side_12 points at a macro ID the catalog does not hold.
+    path = tmp_path / 'dangling.json'
+    programmer = Programmer(world, path, world.serial, set(world.controls))
+    programmer.apply({Location(1, 0x4B, 0): bytes.fromhex('02020073000000')})
+    assert json.loads(path.read_text())['macro_dependencies'] == [{'id': 7, 'absent': True}]
+    world.macros[7] = {'data': bytearray(b'later'), 'metadata': bytearray(250)}
+    writes = len(world.writes)
+    with pytest.raises(ProtocolError, match='Macro 7 changed'):
+        programmer.restore()
+    assert len(world.writes) == writes
+    world.macros.clear()
+    programmer.restore()
+    assert world.functions[1, 0x4B, 0] == bytes.fromhex('03030007010000')
+
+
+def test_macro_references_and_v2_journals_without_a_macro_catalog(tmp_path):
+    from gillete.onboard import macro_references
+    assert macro_references([bytes.fromhex('03030007010000'), bytes.fromhex('05020000000000'),
+                             bytes.fromhex('03038000010000'), bytes.fromhex('0202001e000000')]) == {7}
+    mouse, p = make(tmp_path)
+    mouse.values[Location(1, 0x40, 0)] = bytes.fromhex('03030007010000')
+    p.apply({Location(1, 0x40, 0): bytes(7)})  # The fake V2 has no macro getters at all.
+    assert 'macro_dependencies' not in json.loads(p.path.read_text())
+    p.restore()
+    assert mouse.values[Location(1, 0x40, 0)] == bytes.fromhex('03030007010000')
