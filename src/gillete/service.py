@@ -6,6 +6,7 @@ can exit while this process keeps serving profiles and cancellable actions.
 
 import asyncio
 from dataclasses import asdict
+import datetime
 import fcntl
 import json
 import os
@@ -15,6 +16,7 @@ import socket
 import struct
 import time
 
+from . import build_identity
 from .device_session import DeviceSession, recover_device_mode
 from .devices import discover
 from .diagnostics import transport_identity
@@ -67,6 +69,7 @@ class Daemon:
         self.shutdown = asyncio.Event()
         self.config_error = ''
         self.command_lock = asyncio.Lock()
+        self.started_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
 
     def validate_config(self, config):
         for session in self.sessions.values():
@@ -89,6 +92,7 @@ class Daemon:
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
         return {'running': True, 'config_path': str(self.store.path.resolve()),
+                'build': build_identity(), 'pid': os.getpid(), 'started_at': self.started_at,
                 'startup_pending': sorted(self.startup_pending),
                 'focus_available': self.coordinator.available,
                 'focus_pending': self.coordinator.focus_pending,

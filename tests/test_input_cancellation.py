@@ -368,7 +368,7 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
         pressed, blocked, finish = asyncio.Event(), asyncio.Event(), threading.Event()
         loop = asyncio.get_running_loop()
         class Output(RecordingOutput):
-            def __init__(self, suffix):
+            def __init__(self, suffix, signature=None):
                 super().__init__()
                 self.closed = False
                 self.keymap = SimpleNamespace(watch=self.watch)

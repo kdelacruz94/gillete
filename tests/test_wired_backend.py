@@ -126,7 +126,7 @@ def test_default_service_selects_wired_adapter_and_cleans_up_real_mode_lease(con
     import gillete.device_session as sessions
     device,mouse,_,directory=connected
     class Output(RecordingOutput):
-        def __init__(self,*args):
+        def __init__(self,*args,**kwargs):
             super().__init__();self.keymap=self;self.closed=False
         async def prepare_keyboard(self): pass
         async def restore_keyboard(self): pass

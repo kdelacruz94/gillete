@@ -1,5 +1,52 @@
 # Current implementation state
 
+## Current state (2026-12-05)
+
+- **Installed:** the Arch package `gillete` release 4 (pkgrel 4), built with
+  `tools/build_arch.py` from commit 9d02120 and installed with pacman. That
+  package runs at login, not this checkout's `.venv`. Releases 2 (2026-12-02),
+  3 (2026-12-03) and 4 (2026-12-05) followed the 2026-11-28 cutover.
+- **Login:** the XDG autostart entry written by **Start with desktop** opens the
+  tray and starts the service (`gui --background --start-service`). Release 4's
+  window starts the daemon as a detached process. Code after release 4 starts
+  the packaged user unit `gillete.service` instead when it is installed and the
+  default profile file is in use (README, "Install and run").
+- **Window:** layout A has been the default since release 4. The classic window
+  (`gillete gui --layout classic`) is the only place with **Standalone mappings…**.
+- **Repository:** public on GitHub (`origin`); work lands on `main`. Private
+  evidence stays ignored (`*.local.json`, `*.local.lock`, `*.local/`).
+- **Development leftovers on the owner's machine:** `~/.local/bin/gillete` still
+  links to this checkout's `.venv`, so a shell `gillete` can run the checkout
+  instead of `/usr/bin/gillete`, and `/etc/udev/rules.d/70-gillete.rules` is an
+  older copy of the packaged rule that overrides it. From the next release,
+  `gillete --version` and `gillete control status` name the build that is running.
+- **Software input** needs membership of the `input` group (README, "Software
+  input needs the input group").
+
+### 2026-11-30 to 2026-12-05
+
+- 2026-11-30: the UI research behind the redesign was recorded
+  (`docs/ui-research.md`) and layout A was added behind `--layout a`, with mouse
+  pictures fetched from Razer's site and cropped into the user cache and the tray
+  menu shared by both windows. The service now pauses mice while the desktop
+  session is inactive (a console switch or another login on the seat) and resumes
+  them afterwards instead of forgetting them.
+- 2026-12-02: a session start that finds a button held now retries after the usual
+  backoff instead of dropping the mouse, and names the held keys and the replug
+  fix when the kernel reports keys down that are not pressed. Release 2 packaged
+  these session recovery fixes.
+- 2026-12-03: at login on 2026-12-02 the focus monitor went pending while the
+  first mouse was being enabled, and both saved startup mice were dropped. They
+  now keep waiting and retry. Hyprland resends active-window events on every
+  title change; those resends no longer count as focus moves, so they stop
+  cancelling turbo and HyperShift. Release 3 was packaged and installed.
+- 2026-12-05: after trying it against the release 3 service, the owner chose
+  layout A for daily use. It became the default window in release 4, which was
+  installed and pushed to `main`. An adversarial review of the repository
+  followed; its fixes land on separate branches.
+
+## Handoff
+
 The interview is complete and implementation is authorized. Follow
 `specification.md`; do not repeat the design interview or ask for its approval.
 The user wants a finished native CachyOS/Hyprland app for both Naga mice, with
@@ -279,7 +326,10 @@ bytes in backups; do not ask what they did or invent behavior for reference0000.
 The four other opaque V2 turbo functions were retired by the owner on
 2026-11-12 (see the priority decision above); keep their bytes in backups only.
 
-## Installed development build
+## Development install (before the 2026-11-28 cutover)
+
+The `.venv`, launcher symlink and `/etc` rule below are still present; see
+"Current state" at the top for what runs now.
 
 - `.venv` uses **/usr/bin/python 3.14**, system site packages (PySide6 6.12 and
   evdev), editable Gillete install. Default uv initially selected 3.12; that
@@ -290,11 +340,11 @@ The four other opaque V2 turbo functions were retired by the owner on
   It adds uaccess only for HID VID 1532, PIDs 00b4/00e7/00e8. Reloaded rules and
   triggered only the connected supported hidraw nodes. Normal-user read/write
   access was verified for both mice. No input or OpenRazer daemon was restarted.
-- `dist/` contains a built Arch package, wheel and source archive. Staged Arch
-  launcher/GUI/CLI and a separate wheel install passed. The package is not
-  installed system-wide and full hardware acceptance remains incomplete.
-  No systemd service was installed/enabled.
-- No remote or PR exists. Source is checkpointed locally in git on main.
+- `dist/` holds the built Arch packages, wheels and source archives. Staged Arch
+  launcher/GUI/CLI and a separate wheel install passed. Since the cutover the
+  package is installed; it ships the `gillete.service` user unit without
+  enabling it. Full hardware acceptance remains incomplete.
+- The repository is public on GitHub (`origin`); work lands on `main`.
   Private evidence is ignored (`*.local.json`, `*.local.lock`, `*.local/`).
 
 ## Implemented modules
@@ -360,12 +410,16 @@ The four other opaque V2 turbo functions were retired by the owner on
   apply at the next start after focus/suspend/shortcut preflight. Ctrl+Alt+Pause is added only when
   enabling; an existing different binding blocks activation. Removing the
   shortcut only removes this app's unchanged binding.
-- keyboard_map: per-output Hyprland `fkeys:basic_13-24` plus
-  `resolve_binds_by_sym=true`, applied before grabbing physical input. Preserves
-  other options and restores its own option change. A one-second monitor stops
-  the session if a config reload/edit removes the correction; re-enable to
-  recheck. Symbol-based binding policy is restricted to the ephemeral output.
-  Does not edit Hyprland files or configure physical keyboards/mice.
+- keyboard_map: compiles a private keymap for Gillete's uniquely named virtual
+  output (F13–F24 as one-level function keys; the current layouts, variants and
+  options otherwise unchanged) and loads it on that output only, with `kb_file`
+  and `resolve_binds_by_sym=true`, before grabbing physical input. Input
+  ownership waits until Hyprland reports the map's unique layout marker. A
+  one-second watcher stops the session if a reload, layout or option change,
+  replaced output or changed file removes it. Cleanup closes the output and
+  deletes the private file; it sends no inverse setters and changes no global or
+  physical-keyboard setting. Does not edit Hyprland files or configure physical
+  keyboards/mice. See `virtual-function-keymap.md`.
 - gui_service: service start/stop, per-mouse enable/disable, emergency stop, live
   status/tray tooltip. GUI can close while daemon continues. Hardware panel needs
   software control disabled because the service owns the HID transport lock.

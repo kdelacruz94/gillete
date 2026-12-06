@@ -64,6 +64,36 @@ raise SystemExit(start(ProfileStore(root / 'profiles.json')))
         process.communicate()
 
 
+def test_classic_layout_opens_when_no_editor_is_running(tmp_path, env):
+    # The documented way to reach classic-only features: quit the editor from the
+    # tray, then run `gillete gui --layout classic`.
+    script = '''
+import sys
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gillete.cli import main
+from gillete.gui import MainWindow
+root = Path(sys.argv[1])
+app = QApplication([])
+def check():
+    windows = [w for w in app.topLevelWidgets() if isinstance(w, MainWindow) and w.isVisible()]
+    if windows:
+        windows[0].service.timer.stop()
+        (root / 'opened').write_text(type(windows[0]).__name__)
+        app.quit()
+timer = QTimer()
+timer.timeout.connect(check)
+timer.start(25)
+QTimer.singleShot(8000, lambda: app.exit(2))
+raise SystemExit(main(['--config', str(root / 'profiles.json'), 'gui', '--layout', 'classic']))
+'''
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], env=env, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr.decode()
+    assert (tmp_path / 'opened').read_text() == 'MainWindow'
+    assert not list((Path(env['XDG_RUNTIME_DIR']) / 'gillete').glob('*.sock'))
+
+
 def test_editor_reclaims_stale_socket_after_process_crash(tmp_path, env):
     script = '''
 import os,sys

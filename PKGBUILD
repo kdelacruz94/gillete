@@ -1,12 +1,17 @@
 # tools/build_arch.py stages this recipe and a source archive in a temporary
-# directory, pins its SHA256, and runs makepkg. No service is enabled on install.
+# directory, fills pkgver from pyproject.toml, pins the archive's SHA256, and
+# runs makepkg with the hash-pinned tools of requirements-build.txt first on
+# PATH. No service is enabled on install.
+# It also bounds python to the minor version it builds with: the package installs
+# into that version's site-packages, so pacman must refuse a Python minor upgrade
+# until Gillete is rebuilt.
 pkgname=gillete
-pkgver=0.1.0
+pkgver=@VERSION@
 pkgrel=4
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')
-depends=('python' 'python-evdev' 'pyside6' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
+depends=('python>=@PYTHON@' 'python<@PYTHON_NEXT@' 'python-evdev' 'pyside6' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP') # Replaced with the generated archive's SHA256 by the builder.
@@ -18,7 +23,7 @@ build() {
 
 package() {
     cd "$srcdir/$pkgname-$pkgver"
-    python packaging/install_wheel.py "$pkgdir" dist/gillete-0.1.0-py3-none-any.whl
+    python packaging/install_wheel.py "$pkgdir" "dist/$pkgname-$pkgver-py3-none-any.whl"
     install -Dm644 packaging/70-gillete.rules "$pkgdir/usr/lib/udev/rules.d/70-gillete.rules"
     install -Dm644 packaging/org.gillete.Gillete.desktop "$pkgdir/usr/share/applications/org.gillete.Gillete.desktop"
     install -Dm644 packaging/gillete.service "$pkgdir/usr/lib/systemd/user/gillete.service"

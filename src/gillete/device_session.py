@@ -327,7 +327,7 @@ class DeviceSession:
                 raise SessionInterrupted('Hyprland focus monitoring is unavailable')
             if self.stop_requested.is_set():
                 return
-            self.output = UInputOutput(f'{self.device.product_id:04x}')
+            self.output = UInputOutput(f'{self.device.product_id:04x}', signature=self.coordinator.signature)
             self.engine.ledger.output = self.output
             await self.output.prepare_keyboard()
             if self.stop_requested.is_set():

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gillete import applications
 from gillete.applications import launch_command
 from gillete.compile_onboard import SoftwareOnly, encode_action
 from gillete.device_session import DeviceSession
@@ -34,7 +35,9 @@ def test_desktop_action_roundtrip_and_software_only_status():
             Action('disabled', desktop_id=identifier)
 
 
-def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failure(tmp_path):
+def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failure(tmp_path, monkeypatch):
+    # Today's direct spawn; the scoped launch is covered below with a fake systemd-run.
+    monkeypatch.setattr(applications, 'scope_runner', lambda: None)
     async def check():
         script = tmp_path / 'record.py'
         script.write_text('import json,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n')
@@ -63,6 +66,52 @@ def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failu
         await asyncio.gather(*session.launch_waiters)
         assert 'status 7' in session.action_error and not session.error
     asyncio.run(check())
+
+
+def fake_systemd_run(tmp_path):
+    """A systemd-run that records its arguments, then runs the command after --."""
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    runner = tools / 'systemd-run'
+    runner.write_text(f'#!{sys.executable}\n'
+                      'import json, os, sys\nfrom pathlib import Path\n'
+                      f'Path({str(tmp_path / "systemd-run.json")!r}).write_text(json.dumps(sys.argv[1:]))\n'
+                      'command = sys.argv[sys.argv.index("--") + 1:]\nos.execvp(command[0], command)\n')
+    runner.chmod(0o755)
+    return runner
+
+
+def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp_path, monkeypatch):
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/nonexistent/test-bus')
+    script = tmp_path / 'record.py'
+    script.write_text('import json,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n')
+    output = tmp_path / 'argv.json'
+    action = Action('launch', argv=(sys.executable, str(script), str(output), 'space name', '$(touch ignored)', '--'))
+    assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--', *action.argv)
+    async def check():
+        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launch(action)
+        await asyncio.gather(*session.launch_waiters)
+        assert not session.action_error
+    asyncio.run(check())
+    assert json.loads((tmp_path / 'systemd-run.json').read_text()) == ['--user', '--scope', '--collect', '--', *action.argv]
+    assert json.loads(output.read_text()) == ['space name', '$(touch ignored)', '--']
+
+
+def test_argv_launch_spawns_directly_without_a_reachable_systemd_run(tmp_path, monkeypatch):
+    action = Action('launch', argv=('/usr/bin/true', 'one'))
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.delenv('DBUS_SESSION_BUS_ADDRESS', raising=False)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    assert launch_command(action) == action.argv  # No user bus to reach the service manager.
+    (tmp_path / 'runtime').mkdir()
+    (tmp_path / 'runtime/bus').touch()
+    assert launch_command(action)[:5] == (str(runner), '--user', '--scope', '--collect', '--')
+    monkeypatch.setattr(applications.shutil, 'which', lambda name: None)
+    assert launch_command(action) == action.argv
 
 
 def test_system_desktop_registry_precedence_and_real_launch(tmp_path):

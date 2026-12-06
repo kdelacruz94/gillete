@@ -399,6 +399,27 @@ def test_layout_a_is_the_default_and_classic_stays_available(monkeypatch):
         window_class('b')
 
 
+def test_blocked_mouse_save_says_how_to_reach_standalone_mappings(app):
+    from PySide6.QtWidgets import QTextEdit
+    from gillete.compile_onboard import CONTROL_IDS
+    from gillete.gui_hardware import SavePreview
+    from gillete.hardware import Snapshot
+    from gillete.onboard import Location
+    records = {Location(1, c, layer): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
+               for c in CONTROL_IDS[V2].values() for layer in (0, 1)}
+    snapshot = Snapshot(0xB4, V2, 'test', 1, (1,), 1, set(CONTROL_IDS[V2].values()), records, {})
+    # A Linux macro cannot be stored on the mouse, so the save is blocked.
+    profile = Profile('p', 'P', Layers(normal={'side_12': sequence(('KEY_LEFTCTRL', 'KEY_K'), ('KEY_M',))}))
+    preview = SavePreview(snapshot, profile, None)
+    try:
+        assert not preview.save_button.isEnabled()
+        message = preview.findChild(QTextEdit).toPlainText()
+        assert message.startswith('Save blocked') and 'Standalone mappings' in message
+        assert 'Quit editor' in message and 'gillete gui --layout classic' in message
+    finally:
+        shiboken6.delete(preview)
+
+
 def test_cli_passes_the_layout_switch_to_the_gui(monkeypatch, tmp_path):
     from gillete import cli, gui
     calls = []

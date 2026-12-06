@@ -2,7 +2,7 @@
 Type=Application
 Name=Gillete
 Comment=Profiles, macros and onboard mappings for Razer Naga mice
-Exec=gillete gui
+Exec=/usr/bin/gillete gui
 Icon=input-mouse
 Terminal=false
 Categories=Settings;HardwareSettings;
