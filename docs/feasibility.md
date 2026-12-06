@@ -30,9 +30,9 @@ reported available. No binary analysis or USB protocol commands were performed.
 
 Existing work worth consulting, without assuming it remains the desired design:
 
-- `/home/kdelacruz/Projects/terminal-config/cachyos/naga/`: input-remapper
+- `~/Projects/terminal-config/cachyos/naga/`: input-remapper
   profiles and Hyprland focus watchers.
-- `/home/kdelacruz/Projects/AI-Brain/Fleet/reports/naga-cap-scout.md`: earlier
+- `~/Projects/AI-Brain/Fleet/reports/naga-cap-scout.md`: earlier
   investigation, including WoW/MapleStory context and unverified physical inputs.
 
 ## V2: protocol evidence
