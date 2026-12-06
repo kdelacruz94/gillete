@@ -143,6 +143,7 @@ class ProfilesPage(QWidget):
         super().__init__()
         self.window = window
         self.selected = None
+        self.loaded_rules = list(window.config.rules)  # The rules the table was last loaded with or saved.
         self.map_model = MODELS[0]
         self.map_shifted = False
         outer = QHBoxLayout(self)
@@ -471,31 +472,36 @@ class ProfilesPage(QWidget):
             self.rules.removeRow(row)
             self.show_profile()
 
+    def draft_rules(self):
+        """The rule table as rules, or None while a row is not valid."""
+        try:
+            return self.rules.rules()
+        except ValueError:
+            return None
+
     def rules_dirty(self):
         """Whether the rule table differs from the saved rules; a draft that is not valid counts as a change."""
-        try:
-            return self.rules.rules() != list(self.window.config.rules)
-        except ValueError:
-            return True
+        draft = self.draft_rules()
+        return draft is None or draft != self.loaded_rules
 
     def update_dirty(self):
         self.unsaved.setVisible(self.rules_dirty())
 
     def save_rules(self):
-        config = self.window.config
-        old = config.rules
+        """Save the rule table; False when it was not saved."""
         try:
-            config.rules = self.rules.rules()
-            if not self.window.save_config():
-                config.rules = old
-                return False
-            self.window.toast.show_message('Window rules saved.')
-            self.window.refresh()
-            return True
+            draft = self.rules.rules()
         except ValueError as error:
-            config.rules = old
             QMessageBox.warning(self, 'Invalid rule', str(error))
             return False
+        # The draft stays in the table and loaded_rules stays as loaded until a save succeeds,
+        # so a conflict can still tell the draft from the rules it started from.
+        self.window.config.rules = draft
+        if not self.window.save_config(rules=True):
+            return False
+        self.window.toast.show_message('Window rules saved.')
+        self.window.refresh()
+        return True
 
     def preview_rules(self):
         from copy import deepcopy

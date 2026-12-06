@@ -1651,8 +1651,34 @@ def test_cancelled_import_and_stale_preview_leave_disk_unchanged(transfer_editor
     window.import_profile()
     saved = store.read()
     assert len(saved.profiles) == 1 and saved.profiles['default'].name == 'Renamed elsewhere'
-    assert window.config.json() == before and window.rules.rowCount() == 1
-    assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+    # The window shows the profiles saved elsewhere, not the stale ones it had before the import.
+    assert window.config.json() == saved.json() and window.rules.rowCount() == 1
+    assert window.current().name == 'Renamed elsewhere'
+    assert len(warnings) == 1 and 'changed elsewhere and were reloaded' in warnings[0]
+
+
+def test_classic_save_after_an_outside_save_reloads_once_and_the_next_save_succeeds(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    window, store = profile_editor(tmp_path, Profile('default', 'Default'))
+    window.service.timer.stop()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('Mine', True))
+    try:
+        changed = store.read()
+        changed.profiles['other'] = Profile('other', 'Other')
+        store.save(changed, expected_revision=changed.revision)
+        window.rename()
+        assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+        assert window.config == store.read() and window.current().name == 'Default'
+        assert window.profile.findData('other') >= 0
+        window.rename()
+        saved = store.read()
+        assert len(warnings) == 1 and saved.profiles['default'].name == 'Mine' and 'other' in saved.profiles
+        assert window.config == saved
+    finally:
+        window.service.shutdown_ui()
+        shiboken6.delete(window)
 
 
 def wait_for_gui(app, predicate):

@@ -6,7 +6,7 @@ import shiboken6
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox, QPushButton
 
 from gillete import gui_diagnostics, gui_hardware
 from gillete.device_images import DeviceImages
@@ -959,5 +959,153 @@ def test_closing_without_a_tray_asks_about_unsaved_rule_edits(app, isolated, mon
         asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Discard)
         window.close()
         assert asked == ['Save rule changes?'] and not window.isVisible()
+    finally:
+        close(window)
+
+
+def save_elsewhere(store, change):
+    """Change the profile file as another editor or the tray would."""
+    config = store.read()
+    change(config)
+    store.save(config, expected_revision=config.revision)
+
+
+def answer_edits(monkeypatch, *actions):
+    answers = iter(actions)
+
+    def answer(dialog):
+        dialog.action = next(answers)
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+
+
+def test_edits_after_an_outside_save_to_another_button_keep_it_and_undo_keeps_it(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: pytest.fail('warned: ' + args[2]))
+    answer_edits(monkeypatch, KEY('A'), KEY('B'), KEY('C'))
+    try:
+        save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'side_2', False, KEY('F10')))
+        assert window.edit_control(V2, 'side_1', False, 'default') is True
+        assert window.edit_control(V2, 'side_6', False, 'default') is True
+        normal = store.read().profiles['default'].overrides[V2].normal
+        assert (normal['side_1'], normal['side_2'], normal['side_6']) == (KEY('A'), KEY('F10'), KEY('B'))
+        window.undo()
+        normal = store.read().profiles['default'].overrides[V2].normal
+        assert (normal['side_1'], normal['side_2']) == (KEY('A'), KEY('F10')) and 'side_6' not in normal
+        # Undo of an edit made again on the saved profiles keeps what was saved elsewhere.
+        save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'wheel_tilt_left', True, KEY('END')))
+        assert window.edit_control(V2, 'side_1', False, 'default') is True
+        assert store.read().profiles['default'].overrides[V2].normal['side_1'] == KEY('C')
+        window.undo()
+        layers = store.read().profiles['default'].overrides[V2]
+        assert layers.normal['side_1'] == KEY('A') and layers.shifted['wheel_tilt_left'] == KEY('END')
+        assert window.config == store.read()
+    finally:
+        close(window)
+
+
+def test_an_edit_of_a_button_changed_elsewhere_reloads_and_shows_the_saved_value(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    answer_edits(monkeypatch, KEY('A'))
+    try:
+        save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'side_1', False, KEY('F10')))
+        assert window.edit_control(V2, 'side_1', False, 'default') is False
+        assert store.read().profiles['default'].overrides[V2].normal['side_1'] == KEY('F10')
+        assert window.config == store.read() and window.undo_state is None
+        assert window.mice[V2].customize.list.rows['side_1'].text(1) == 'F10'
+        assert warnings == ['Profiles changed elsewhere and were reloaded; make the change again if you still want it.']
+    finally:
+        close(window)
+
+
+def test_an_edit_of_a_profile_deleted_elsewhere_reloads_without_it(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday(), Profile('games', 'Games')))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    answer_edits(monkeypatch, KEY('A'))
+    try:
+        window.mice[V2].select_profile('games')
+        save_elsewhere(store, lambda c: c.profiles.pop('games'))
+        assert window.edit_control(V2, 'side_1', False, 'games') is False
+        assert 'games' not in store.read().profiles and 'games' not in window.config.profiles
+        assert window.mice[V2].picker.findData('games') == -1 and window.mice[V2].profile_id() == 'default'
+        assert [window.profiles_page.list.item(row).data(Qt.ItemDataRole.UserRole)
+                for row in range(window.profiles_page.list.count())] == ['default']
+        assert len(warnings) == 1 and 'reloaded' in warnings[0]
+    finally:
+        close(window)
+
+
+def test_copy_to_the_other_mouse_after_an_outside_save_reloads_and_warns(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    try:
+        save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'side_2', False, KEY('F10')))
+        assert window.copy_control(V2, 'side_1', 'default') is False
+        saved = store.read()
+        assert 'side_1' not in saved.profiles['default'].overrides[V3].normal  # Not replayed.
+        assert saved.profiles['default'].overrides[V2].normal['side_2'] == KEY('F10')
+        assert window.config == saved and len(warnings) == 1 and 'reloaded' in warnings[0]
+    finally:
+        close(window)
+
+
+def answer_rules_question(monkeypatch, button):
+    asked = []
+
+    def answer(box):
+        asked.append(box.text())
+        next(b for b in box.buttons() if b.text() == button).click()
+        return 0
+    monkeypatch.setattr(QMessageBox, 'exec', answer)
+    return asked
+
+
+@pytest.mark.parametrize('button', ['Use saved', 'Replace'])
+def test_saving_a_rule_draft_after_an_outside_rule_edit_asks_which_rules_to_keep(app, isolated, monkeypatch, button):
+    rules = [Rule('default', app_class='firefox')]
+    window, store, _ = open_window(isolated, config_with(everyday(), rules=rules))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    asked = answer_rules_question(monkeypatch, button)
+    page = window.profiles_page
+    outside = [Rule('default', app_class='firefox'), Rule('default', app_class='steam')]
+    try:
+        save_elsewhere(store, lambda c: setattr(c, 'rules', list(outside)))
+        page.rules.item(0, 1).setText('code')
+        save = next(b for b in page.findChildren(QPushButton) if b.text() == 'Save rules')
+        revision = store.read().revision
+        save.click()
+        assert asked == ['The saved rules changed. Replace them with your draft, or use the saved rules?']
+        saved = store.read()
+        if button == 'Use saved':
+            assert saved.rules == outside and saved.revision == revision
+            assert page.rules.rules() == outside
+        else:
+            assert saved.rules == [Rule('default', app_class='code')] and saved.revision == revision + 1
+            assert page.rules.rules() == saved.rules
+        assert window.config == saved and not page.rules_dirty() and not warnings
+    finally:
+        close(window)
+
+
+def test_a_rule_draft_started_from_the_saved_rules_survives_an_outside_profile_save(app, isolated, monkeypatch):
+    rules = [Rule('default', app_class='firefox')]
+    window, store, _ = open_window(isolated, config_with(everyday(), rules=rules))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(QMessageBox, 'exec', lambda box: pytest.fail('asked: ' + box.text()))
+    page = window.profiles_page
+    try:
+        save_elsewhere(store, lambda c: setattr(c.profiles['default'], 'name', 'Renamed'))
+        page.rules.item(0, 1).setText('code')
+        assert window.copy_control(V2, 'side_1', 'default') is False  # Reloads; the draft stays unsaved.
+        assert page.rules.rules() == [Rule('default', app_class='code')] and page.rules_dirty()
+        assert page.save_rules() is True
+        saved = store.read()
+        assert saved.rules == [Rule('default', app_class='code')] and saved.profiles['default'].name == 'Renamed'
     finally:
         close(window)

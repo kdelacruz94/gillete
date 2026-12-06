@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, 
 
 from . import gui_diagnostics
 from .device_images import DeviceImages
-from .gui import ActionDialog
+from .gui import RELOADED, ActionDialog, settle_rules
 from .gui_a_mouse import MouseTab, OTHER
 from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
 from .gui_a_parts import Choice, Toast, push, text
@@ -30,13 +30,13 @@ from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
 from .hypershift import resolve_action
-from .mapping_labels import action_text, copy_control as copy_layers, label, set_at, set_override
+from .mapping_labels import action_text, copy_control as copy_layers, explicit, label, set_at, set_override
 from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
 from .photo_layout import NAMES, SHORT_MODEL
 from .profile_from_mouse import MouseProfileDraft
 from .profile_status import connection as connection_line, mouse_state, route
-from .profiles import ProfileStore
+from .profiles import ConflictError, ProfileStore
 from .stored_actions import from_snapshot
 
 TABS = ((MODELS[0], MODEL_NAMES[MODELS[0]]), (MODELS[1], MODEL_NAMES[MODELS[1]]),
@@ -218,19 +218,75 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.macros_page.refresh()
 
     # ---- saving, undo ------------------------------------------------------------------------
-    def save_config(self):
+    def save_config(self, *, replay=None, rules=False):
+        """Save the profiles; False when nothing was saved.
+
+        When they changed elsewhere, replay(fresh) may make the edit again on the saved profiles;
+        otherwise they are reloaded. rules marks a save of the rule table, which settles its own draft.
+        """
         try:
             self.store.save(self.config, expected_revision=self.config.revision)
-            self.saved_config = deepcopy(self.config)
-            return True
+        except ConflictError:
+            if replay is not None and self.replay_saved(replay):
+                return True
+            return self.reload_from_disk(warn=not rules, saving_rules=rules) and rules
         except (ValueError, OSError) as error:
             self.config = deepcopy(self.saved_config)
             self.refresh()
             QMessageBox.warning(self, 'Cannot save', str(error))
             return False
+        self.saved_config = deepcopy(self.config)
+        self.profiles_page.loaded_rules = list(self.config.rules)
+        return True
 
-    def change_profile(self, identifier, change, message):
-        """Apply one edit to a profile, save it, and offer Undo."""
+    def replay_saved(self, replay):
+        """Make an edit again on the profiles as saved elsewhere, and save them; False if it can't."""
+        try:
+            fresh = self.store.read()
+            if not replay(fresh):
+                return False
+            self.store.save(fresh, expected_revision=fresh.revision)
+        except (ValueError, OSError):
+            return False
+        self.adopt(fresh)
+        return True
+
+    def reload_from_disk(self, *, warn=False, saving_rules=False):
+        """Use the profiles as saved elsewhere and settle the rule draft; True when the draft was saved."""
+        try:
+            fresh = self.store.read()
+        except (ValueError, OSError) as error:
+            self.config = deepcopy(self.saved_config)
+            self.refresh()
+            QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            return False
+        saved = self.adopt(fresh, saving_rules)
+        self.refresh()
+        if warn:
+            QMessageBox.warning(self, 'Profiles changed elsewhere', RELOADED)
+        return saved
+
+    def adopt(self, fresh, saving_rules=False):
+        """Take profiles read from disk; Undo goes when its profile changed there."""
+        if self.undo_state is not None:
+            identifier = self.undo_state[0]
+            if fresh.profiles.get(identifier) != self.config.profiles.get(identifier):
+                self.undo_state = None
+        page = self.profiles_page
+        self.config, keep, saved = settle_rules(self, self.store, fresh, page.draft_rules(), page.loaded_rules,
+                                                saving_rules)
+        self.saved_config = deepcopy(self.config)
+        page.loaded_rules = list(self.config.rules)
+        if not keep:
+            page.rules.load(self.config.rules)
+        return saved
+
+    def change_profile(self, identifier, change, message, baseline=None):
+        """Apply one edit to a profile, save it, and offer Undo.
+
+        baseline is (model, layer, control, value before the edit) for an edit of one binding. If the
+        profiles changed elsewhere but that binding did not, the edit is made again on the saved ones.
+        """
         before = deepcopy(self.config.profiles[identifier])
         try:
             change(self.config.profiles[identifier])
@@ -240,9 +296,21 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return False
         if self.config.profiles[identifier] == before:
             return False
-        if not self.save_config():
+        replayed = {}
+
+        def replay(fresh):
+            profile = fresh.profiles.get(identifier)
+            if baseline is None or profile is None:
+                return False
+            model, layer, control, value = baseline
+            if explicit(profile, model, control, layer == 'shifted') != value:
+                return False
+            replayed['before'] = deepcopy(profile)
+            change(profile)
+            return True
+        if not self.save_config(replay=replay):
             return False
-        self.undo_state = identifier, before
+        self.undo_state = identifier, replayed.get('before', before)
         self.refresh()
         self.toast.show_message(message, undo=self.undo)
         return True
@@ -254,13 +322,11 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.undo_state = None
         if identifier not in self.config.profiles:
             return
-        current = self.config.profiles[identifier]
         self.config.profiles[identifier] = before
+        # A failed save already put back the saved or reloaded profiles.
         if self.save_config():
             self.refresh()
             self.toast.show_message('Undone')
-        else:
-            self.config.profiles[identifier] = current
 
     # ---- editing -----------------------------------------------------------------------------
     def edit_control(self, model, control, shifted, identifier, anchor=None):
@@ -299,13 +365,15 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if action.kind == 'passthrough' and not shifted and control not in profile.common.normal:
             action = None  # Leaving it to the mouse needs no override.
         text_now = action_text(action, self.config.profiles) if action else 'left to the mouse'
-        self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
-                            f'{NAMES[control]} → {text_now}')
+        value = deepcopy(explicit(profile, model, control, shifted))  # What this mouse's layer had before.
+        baseline = model, 'shifted' if shifted else 'normal', control, value
+        return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
+                                   f'{NAMES[control]} → {text_now}', baseline)
 
     def copy_control(self, model, control, identifier):
         other = OTHER[model]
-        self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
-                            f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
+        return self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
+                                   f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
 
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
@@ -367,12 +435,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if command == 'stop-actions':
             self.toast.show_message('Stopped every running action')
         if command == 'pin':
-            try:
-                self.config = self.store.read()
-                self.saved_config = deepcopy(self.config)
-                self.refresh()
-            except (ValueError, OSError) as error:
-                QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            self.reload_from_disk()
 
     # ---- pictures ----------------------------------------------------------------------------
     def download_images(self):
