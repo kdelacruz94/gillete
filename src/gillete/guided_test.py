@@ -5,7 +5,6 @@ input or change a device mode. No firmware commands beyond binding read/write.
 """
 
 import argparse
-import json
 import os
 from pathlib import Path
 import select

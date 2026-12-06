@@ -4,3 +4,4 @@ recursive-include packaging *.rules *.desktop *.service *.py
 recursive-include docs *.md
 recursive-include tools *.py
 recursive-include tests/fixtures *.json
+include tests/conftest.py

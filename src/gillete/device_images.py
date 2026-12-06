@@ -156,7 +156,14 @@ class HttpsRedirects(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def downloads_enabled() -> bool:
+    """False when GILLETE_DOWNLOAD_IMAGES=0 (tests, CI): nothing is fetched and missing pictures stay missing."""
+    return os.environ.get('GILLETE_DOWNLOAD_IMAGES', '').strip() != '0'
+
+
 def download(url: str, timeout: float = 20) -> bytes:
+    if not downloads_enabled():
+        raise ImageError('Picture downloads are turned off (GILLETE_DOWNLOAD_IMAGES=0)')
     if urlsplit(url).scheme.lower() != 'https':
         raise ImageError('Pictures are downloaded over https only')
     request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)'})
@@ -191,8 +198,8 @@ def failures(problems) -> str:
 class DeviceImages:
     """Find, or fetch and crop, the four pictures. ``fetch`` is injectable for tests."""
 
-    def __init__(self, fetch=download, override=None, cache=None):
-        self.fetch = fetch
+    def __init__(self, fetch=None, override=None, cache=None):
+        self.fetch = fetch  # None: the module's download, looked up when used
         self.override = override if override is not None else override_dir()
         self.cache = cache if cache is not None else cache_dir()
         self.loaded: dict[tuple[str, str], QImage] = {}
@@ -236,7 +243,8 @@ class DeviceImages:
         for key in self.missing():
             source = SOURCES[key]
             try:
-                written.append(self.save(key, process(self.fetch(source.url), source), source))
+                data = (self.fetch or download)(source.url)
+                written.append(self.save(key, process(data, source), source))
             except Exception as error:  # noqa: BLE001 - reported per picture below
                 problems.append((key, str(error) or type(error).__name__))
         self.loaded.clear()

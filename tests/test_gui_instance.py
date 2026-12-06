@@ -10,6 +10,9 @@ import pytest
 
 @pytest.fixture
 def env(tmp_path):
+    # os.environ already carries conftest's hermetic settings (temporary HOME and
+    # cache, no session bus or compositor, GILLETE_DOWNLOAD_IMAGES=0), so the
+    # editor started below downloads nothing.
     # Unix socket paths have a 108-byte limit, independent of config path length.
     with TemporaryDirectory(prefix='gillete-test-runtime-') as runtime:
         yield {**os.environ, 'QT_QPA_PLATFORM': 'offscreen', 'XDG_RUNTIME_DIR': runtime,

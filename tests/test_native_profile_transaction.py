@@ -4,7 +4,7 @@ import pytest
 
 from gillete import native_profile_transaction as tx
 from gillete.model import Action, Layers, Profile, Step
-from gillete.protocol import ProtocolError
+from gillete.protocol import DeviceUnavailable, ProtocolError
 from test_native_macro_probe import Mouse
 
 
@@ -39,7 +39,7 @@ def test_multiple_asset_profile_save_leaves_verified_bindings_and_explicit_undo(
 def test_lost_ack_never_repeats_upload_and_rollback_preserves_unknown_partial_objects(tmp_path, write):
     mouse, prepared = setup(tmp_path)
     mouse.fail_write = write
-    with pytest.raises(Exception): tx.apply(mouse, prepared, mouse.journal)
+    with pytest.raises(DeviceUnavailable, match='ACK lost'): tx.apply(mouse, prepared, mouse.journal)
     result = json.loads(mouse.journal.read_text())
     assert result['status'] in ('failed-restored', 'recovery-required')
     allocations = [int.from_bytes(c.payload[:2], 'big') for c in mouse.writes if c.category == 6 and c.operation == 8]
@@ -136,12 +136,6 @@ def test_oversized_receipt_cannot_replace_readable_originals_or_submit_setters(t
 
 
 # Recovery after a code upgrade (W-17).
-
-@pytest.fixture
-def app():
-    from PySide6.QtWidgets import QApplication
-    return QApplication.instance() or QApplication([])
-
 
 def later_release(monkeypatch):
     """Simulate a later compiler: other macro names and other plain encodings."""

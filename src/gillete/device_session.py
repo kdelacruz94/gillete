@@ -5,7 +5,6 @@ import errno
 import fcntl
 import logging
 import os
-from pathlib import Path
 import struct
 import subprocess
 import threading

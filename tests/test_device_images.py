@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QImage
 
 from gillete import device_images
 from gillete.device_images import (FILES, MARKER, SOURCES, DeviceImages, HttpsRedirects, ImageError, download, process,
-                                   trimmed)
+                                   VIEWS, trimmed)
 from gillete.model import MODELS
 
 V2, V3 = MODELS
@@ -151,6 +151,7 @@ class Opener:
 
 
 def test_download_checks_the_length_and_stays_on_https(monkeypatch):
+    monkeypatch.delenv('GILLETE_DOWNLOAD_IMAGES')
     handlers = []
 
     def opener(answer):
@@ -217,3 +218,15 @@ def test_trim_finds_the_bounding_box_of_visible_pixels():
     image.setPixelColor(18, 9, QColor(0, 0, 0, 10))  # at the threshold: not part of the picture
     result = trimmed(image, 10)
     assert (result.width(), result.height()) == (13, 7)
+
+
+def test_downloads_turned_off_fetch_nothing_and_leave_the_pictures_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv('GILLETE_DOWNLOAD_IMAGES', '0')
+    monkeypatch.setattr(device_images, 'build_opener', lambda *_: pytest.fail('opened a connection'))
+    with pytest.raises(ImageError, match='turned off'):
+        download('https://example.invalid/picture.jpg')
+    monkeypatch.setattr(device_images, 'download', download)  # The real one, not the test guard.
+    images = DeviceImages(override=None, cache=tmp_path / 'cache')
+    with pytest.raises(ImageError, match='turned off'):
+        images.fetch_missing()
+    assert images.missing() == [(m, v) for m in MODELS for v in VIEWS]

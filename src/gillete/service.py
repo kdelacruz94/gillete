@@ -158,7 +158,7 @@ class Daemon:
         runs the candidate; the other sessions do.
         """
         rejected = []
-        for model, session in list(self.sessions.items()):
+        for session in list(self.sessions.values()):
             if getattr(session, 'engine', None) is None or getattr(session, 'checked', None) is prepared:
                 continue
             try:

@@ -4,7 +4,7 @@ import time
 from evdev import ecodes
 import pytest
 
-from gillete import hardware, wired_backend as backend, wired_probe as wired
+from gillete import hardware, wired_backend as backend
 from gillete.device_action_support import support
 from gillete.device_session import DeviceSession
 from gillete.driver_mode import ModeLease
@@ -17,18 +17,6 @@ from gillete.onboard import durable_json
 from gillete.profile_from_mouse import MouseProfileDraft
 from gillete.profiles import Configuration
 from gillete.protocol import Command, ProtocolError
-from gillete.wired_probe import WiredQueryHID
-from test_wired_capture import environment
-
-
-@pytest.fixture
-def connected(environment, monkeypatch):
-    _,device,mouse,report,directory=environment
-    for entry in report['descriptors'].values(): entry['hid_driver']='hid-generic'
-    monkeypatch.setattr(backend,'discover',lambda:[device])
-    monkeypatch.setattr(hardware,'discover',lambda:[device])
-    monkeypatch.setattr(wired,'WiredQueryHID',WiredQueryHID)
-    return device,mouse,report,directory
 
 
 def test_ordinary_snapshot_and_copy_are_read_only_without_enabling_onboard_transport(connected):

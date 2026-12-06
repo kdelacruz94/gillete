@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, 
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import gui_diagnostics
-from .device_images import DeviceImages
+from .device_images import DeviceImages, downloads_enabled
 from .gui import RELOADED, ActionDialog, settle_rules
 from .gui_a_mouse import MouseTab, OTHER
 from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
@@ -124,7 +124,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.refresh()
         self.service_status(None)
         self.show_tab(MODELS[0])
-        if download and self.images.missing():
+        if download and downloads_enabled() and self.images.missing():
             QTimer.singleShot(0, self.download_images)
 
     # ---- navigation and shared panels --------------------------------------------------------

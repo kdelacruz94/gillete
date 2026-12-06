@@ -2,7 +2,6 @@ import asyncio
 import gc
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace

@@ -4,7 +4,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from copy import deepcopy
 import pytest
 import shiboken6
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QMessageBox
 
 from gillete.gui import ActionDialog, MainWindow
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile, Step
@@ -24,14 +24,18 @@ from types import SimpleNamespace
 
 
 @pytest.fixture(scope='module')
-def app():
-    application = QApplication.instance() or QApplication([])
-    yield application
-    application.closeAllWindows()
-    application.processEvents()
-    for window in application.topLevelWidgets():
-        shiboken6.delete(window)
-    shiboken6.delete(application)
+def app(app):
+    """The shared application, with the windows this module left behind deleted at its end.
+
+    Windows from earlier modules are left alone: deleting them can crash.
+    """
+    earlier = {shiboken6.getCppPointer(window)[0] for window in app.topLevelWidgets()}
+    yield app
+    app.closeAllWindows()
+    app.processEvents()
+    for window in app.topLevelWidgets():
+        if shiboken6.getCppPointer(window)[0] not in earlier:
+            shiboken6.delete(window)
 
 
 def test_scroll_and_dpi_editors_preserve_assignments(app):

@@ -23,12 +23,6 @@ V2, V3 = MODELS
 KEY = lambda *keys: Action('keys', keys=tuple('KEY_' + k for k in keys))  # noqa: E731
 
 
-@pytest.fixture(scope='module')
-def app():
-    application = QApplication.instance() or QApplication([])
-    yield application
-
-
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
     """No real mice, service socket, config or cache; pictures are stand-ins."""
