@@ -330,7 +330,8 @@ def test_reload_rejects_newly_reachable_draft_before_engine_selection(tmp_path, 
             assert 'Unfinished draft' in daemon.config_error
             assert session.engine.profile.id == 'default'
             assert daemon.coordinator.config.json() == before
-            assert session.stop_requested.is_set() and not daemon.requested
+            # A rejected change keeps the mouse on its last good configuration.
+            assert not session.stop_requested.is_set() and daemon.requested == {MODELS[0]}
         finally:
             await daemon.coordinator.detach(MODELS[0])
     asyncio.run(check())

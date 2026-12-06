@@ -447,16 +447,20 @@ class Daemon:
                 return
             # The file changed: publish it. Mice whose selected profile is
             # unchanged keep running it (the coordinator compares tokens).
-            self.validate_config(prepared)
+            try:
+                self.validate_config(prepared)
+            except Exception:
+                # The rejection depends on the running mice, not only on the
+                # file: check the same file again at the next forced recheck.
+                self.config_digest = None
+                raise
             await self.publish(prepared)
             self.config_error = ''
         except Exception as error:
-            # Any failure is a configuration error; the watch task never dies.
-            self.config_error = str(error) or type(error).__name__
-            self.startup_pending.clear()
-            self.requested.clear()
-            for session in self.sessions.values():
-                session.stop_requested.set()
+            # A rejected change stops nothing: the mice keep the last good
+            # configuration until a valid file is published. Any failure is
+            # reported this way, so the watch task never dies.
+            self.config_error = 'Latest profile change was not applied: ' + (str(error) or type(error).__name__)
 
     async def watch_config(self):
         while not self.shutdown.is_set():

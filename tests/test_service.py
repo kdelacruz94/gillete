@@ -1125,3 +1125,45 @@ def test_session_preflighted_against_an_old_configuration_checks_the_new_one_bef
             session.stop_requested.set()
             await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
     asyncio.run(check())
+
+
+@pytest.mark.parametrize('rejection', ['invalid for the mouse', 'corrupt'])
+def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(tmp_path, rejection):
+    from gillete.model import Action, Layers, Profile
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        sessions = {model: attached_session(daemon, model, tmp_path) for model in MODELS}
+        for session in sessions.values():
+            await daemon.coordinator.attach(session.device.identity, session.engine)
+        daemon.requested.update(MODELS)
+        daemon.startup_pending.add(MODELS[0])
+        good = daemon.coordinator.prepared
+        if rejection == 'corrupt':
+            store.path.write_text('{"version": 1, "profiles": [')
+        else:
+            # A shifted layer with no HyperShift trigger cannot run on these mice.
+            await asyncio.to_thread(external_pin, store, MODELS[0], 'other')
+            config = store.read()
+            config.profiles['other'] = Profile('other', 'Other', Layers(shifted={'side_1': Action('keys', keys=('KEY_A',))}))
+            store.save(config, expected_revision=config.revision)
+        await daemon.reload_config()
+        assert daemon.config_error.startswith('Latest profile change was not applied: ')
+        assert daemon.status()['configuration_error'] == daemon.config_error
+        assert daemon.coordinator.prepared is good and daemon.requested == set(MODELS)
+        assert daemon.startup_pending == {MODELS[0]}
+        assert not any(s.stop_requested.is_set() for s in sessions.values())
+        assert all(s.device.identity in daemon.coordinator.engines for s in sessions.values())
+        # The next valid file is applied and clears the error.
+        config = Configuration()
+        config.profiles['other'] = Profile('other', 'Other')
+        config.pinned[MODELS[0]] = 'other'
+        store.path.unlink()
+        store.save(config, expected_revision=0)
+        await daemon.reload_config()
+        assert not daemon.config_error and daemon.coordinator.prepared is not good
+        assert sessions[MODELS[0]].engine.profile.id == 'other'
+        daemon.sessions.clear()
+        for session in sessions.values():
+            await daemon.coordinator.detach(session.device.identity)
+    asyncio.run(check())
