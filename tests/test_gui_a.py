@@ -406,3 +406,22 @@ def test_cli_passes_the_layout_switch_to_the_gui(monkeypatch, tmp_path):
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui', '--layout', 'a']) == 0
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui']) == 0
     assert calls[0]['layout'] == 'a' and calls[1]['layout'] is None
+
+
+def test_held_hypershift_on_wheel_up_is_refused_with_the_availability_message(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    opened = []
+
+    def answer(dialog):
+        opened.append(dialog.control)
+        dialog.action = Action('hypershift', playback='held')
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    try:
+        window.mice[V2].customize.stage.picked.emit('wheel_up')
+        assert opened == ['wheel_up']
+        assert store.read().revision == 1 and window.config.profiles['default'] == everyday()
+        assert 'held HyperShift ends with each scroll event' in window.toast.message.text()
+        assert not window.toast.undo.isVisibleTo(window)
+    finally:
+        close(window)

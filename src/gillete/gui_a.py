@@ -28,7 +28,7 @@ from .gui_service import ServicePanel
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
-from .hypershift import resolve_action
+from .hypershift import availability, resolve_action
 from .mapping_labels import action_text, copy_control as copy_layers, label, set_at, set_override
 from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
@@ -192,9 +192,14 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             QMessageBox.warning(self, 'Cannot save', str(error))
             return False
 
-    def change_profile(self, identifier, change, message):
-        """Apply one edit to a profile, save it, and offer Undo."""
+    def change_profile(self, identifier, change, message, models=()):
+        """Apply one edit to a profile, save it, and offer Undo.
+
+        An edit that would give one of the mice it touches a new HyperShift
+        problem is refused here, so the service never has to reject it.
+        """
         before = deepcopy(self.config.profiles[identifier])
+        known = {model: set(availability(before, model).issues) for model in models}
         try:
             change(self.config.profiles[identifier])
         except ValueError as error:
@@ -203,6 +208,13 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return False
         if self.config.profiles[identifier] == before:
             return False
+        for model in models:
+            added = [issue for issue in availability(self.config.profiles[identifier], model).issues
+                     if issue not in known[model]]
+            if added:
+                self.config.profiles[identifier] = before
+                self.toast.show_message(' '.join(added))
+                return False
         if not self.save_config():
             return False
         self.undo_state = identifier, before
@@ -237,7 +249,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         layer = 'HyperShift' if shifted else 'Standard'
         dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
-                              model=model, snapshot=snapshot)
+                              control=control, model=model, snapshot=snapshot)
         dialog.setWindowTitle(f'{NAMES[control]} · {layer} · {profile.name} · {SHORT_MODEL[model]}')
         current = mapping_view(profile, model, control, shifted, stored)
         note = QLabel(f'{MODEL_NAMES[model]} only. Now: {current.description}'
@@ -263,12 +275,12 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             action = None  # Leaving it to the mouse needs no override.
         text_now = action_text(action, self.config.profiles) if action else 'left to the mouse'
         self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
-                            f'{NAMES[control]} → {text_now}')
+                            f'{NAMES[control]} → {text_now}', models=(model,))
 
     def copy_control(self, model, control, identifier):
         other = OTHER[model]
         self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
-                            f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
+                            f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)', models=(other,))
 
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
@@ -279,7 +291,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                               f'{profile.name} · {where}')
         if dialog.exec():
             self.change_profile(use.profile, lambda p: set_at(p, use, dialog.action),
-                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}')
+                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}',
+                                models=(use.model,) if use.model else MODELS)
 
     def jump_to(self, model, control, shifted, identifier):
         tab = self.mice[model]
