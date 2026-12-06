@@ -133,6 +133,57 @@ def test_title_refresh_does_not_cancel_turbo_when_profile_and_focus_stay_the_sam
     asyncio.run(check())
 
 
+def test_repeated_active_window_events_for_the_same_window_keep_turbo_running(monkeypatch):
+    # Seen 2026-12-03: a Cookie Clicker tab retitled itself about 30 times a
+    # second, Hyprland resent both active-window events each time, and every
+    # resend cancelled HyperShift turbo click.
+    async def check():
+        config = Configuration()
+        wow = example_profiles()[3]
+        config.profiles[wow.id] = wow
+        config.pinned[MODELS[0]] = wow.id
+        coordinator = focus.ProfileCoordinator(config)
+        engine = Engine(MODELS[0], wow, KeyLedger(RecordingOutput()))
+        await coordinator.attach('v2', engine)
+        reader = EventReader()
+        watcher = focus.HyprlandWatcher(coordinator, signature='test')
+        windows = {b'1': Window('0x1', 'vivaldi', 'Cookies'), b'2': Window('0x2', 'herdr', 'Herdr')}
+        current = [b'1']
+        async def query(_signature):
+            return windows[current[0]]
+        monkeypatch.setattr(focus, 'query_window', query)
+
+        async def settle():
+            for _ in range(50):
+                await asyncio.sleep(0)
+            assert not coordinator.focus_pending
+
+        task = asyncio.create_task(watcher.monitor(reader))
+        try:
+            reader.feed_data(b'activewindow>>vivaldi,1 cookies\nactivewindowv2>>1\n')
+            await reader.consumed_events(2)
+            await settle()
+            await engine.press('side_1')
+            assert engine.macros.jobs
+            generation = engine.generation
+            for count in range(2, 32):
+                reader.feed_data(b'activewindow>>vivaldi,%d cookies\nactivewindowv2>>1\n' % count)
+                reader.feed_data(b'windowtitle>>1\nwindowtitlev2>>1,%d cookies\n' % count)
+            await reader.consumed_events(120)
+            await settle()
+            assert engine.macros.jobs and engine.generation == generation
+            current[0] = b'2'
+            reader.feed_data(b'activewindow>>herdr,Herdr\nactivewindowv2>>2\n')
+            await reader.consumed_events(2)
+            await settle()
+            assert not engine.macros.jobs and engine.generation > generation
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await coordinator.unavailable()
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize('failure', ['disconnect', 'query'])
 def test_monitor_failure_cancels_its_sibling_and_marks_focus_unavailable(monkeypatch, failure):
     async def check():

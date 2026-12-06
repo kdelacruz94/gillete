@@ -292,6 +292,32 @@ def test_startup_failure_is_visible_and_never_retried_without_explicit_enable(tm
     asyncio.run(check())
 
 
+def test_focus_change_during_startup_enable_keeps_both_mice_waiting(tmp_path):
+    # Seen 2026-12-02 at login: focus moved while the first mouse installed the
+    # emergency shortcut, and both saved startup mice were dropped for good.
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = store.read()
+        config.startup_models = list(MODELS)
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        daemon.sleep_monitor_ready = True
+        await daemon.coordinator.focus_changed(Window('one', 'app'))
+        installs = []
+        async def install():
+            installs.append(True)
+            if len(installs) == 1:
+                await daemon.coordinator.focus_event(moved=True)
+        daemon.emergency.install = install
+        await daemon.start_preferences()
+        assert not daemon.requested and daemon.startup_pending == set(MODELS)
+        assert not any(d['error'] for d in daemon.status()['devices'].values())
+        await daemon.coordinator.focus_changed(Window('two', 'other'), revision=daemon.coordinator.focus_revision)
+        await daemon.start_preferences()
+        assert daemon.requested == set(MODELS) and not daemon.startup_pending
+    asyncio.run(check())
+
+
 def test_cancelling_startup_waits_for_shortcut_ownership_before_cleanup(tmp_path):
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')

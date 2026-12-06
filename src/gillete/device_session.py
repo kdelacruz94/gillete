@@ -9,7 +9,7 @@ import struct
 import time
 from uuid import uuid4
 
-from evdev import InputDevice
+from evdev import InputDevice, ecodes
 
 from .applications import launch_command
 from .device_controls import Controls
@@ -19,6 +19,7 @@ from .engine import Engine
 from .hardware import inspect, read_journal, transport
 from .hid import device_io
 from .hypershift import availability
+from .keyboard_map import KeyboardLost
 from .macros import KeyLedger
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
@@ -31,11 +32,31 @@ class SessionInterrupted(ProtocolError):
     """A known normal-mode restart or lost desktop monitor needs a new session."""
 
 
+def key_name(code):
+    name = ecodes.KEY.get(code) or ecodes.BTN.get(code) or str(code)
+    return name[0] if isinstance(name, (list, tuple)) else name
+
+
+class ButtonsHeld(SessionInterrupted):
+    """A button was down when the session started; grabbing it would strand the press."""
+
+
 def retryable_session_error(error):
     # Classify the outer failure only. A recovery/identity error must not become
     # retryable merely because a transport timeout appears in its cause chain.
     return (isinstance(error, (DeviceUnavailable, SessionInterrupted, UnexpectedInput))
             or isinstance(error, DeviceStatusError) and error.status in (1, 4))
+
+
+def seat_sensitive_error(error):
+    """A failure the desktop session going inactive can cause by itself.
+
+    The compositor drops the virtual keyboard and the user loses access to the
+    device nodes. Only the daemon can tell whether that happened, so this does
+    not make the error retryable on its own.
+    """
+    return (isinstance(error, KeyboardLost)
+            or isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM))
 
 
 class DeviceSession:
@@ -50,6 +71,7 @@ class DeviceSession:
         self.ready = False
         self.error = ''
         self.retryable = True
+        self.seat_sensitive = False
         self.action_error = ''
         self.engine = None
         self.snapshot = None
@@ -78,6 +100,7 @@ class DeviceSession:
     def cleanup_error(self, label, error, *, allow_retry=False):
         self.error += f' {label}: {str(error) or type(error).__name__}'
         self.retryable = self.retryable and allow_retry and retryable_session_error(error)
+        self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
 
     async def hardware_call(self, fn, *args, generation=None):
         async with self.io_lock:
@@ -207,7 +230,11 @@ class DeviceSession:
                 with device_io():
                     held = source.active_keys()
                 if held:
-                    raise ProtocolError('Release all mouse buttons before enabling software remapping')
+                    # Lost input events can leave a key down in the kernel with
+                    # nothing pressed; only a fresh device node clears that.
+                    names = ', '.join(key_name(code) for code in sorted(held))
+                    raise ButtonsHeld('Release all mouse buttons before enabling software remapping (held: ' + names
+                                      + '). If nothing is pressed, unplug and replug the mouse or its receiver.')
                 try:
                     with device_io():
                         source.grab()
@@ -344,6 +371,7 @@ class DeviceSession:
             primary_error = error
             self.error = str(error) or type(error).__name__
             self.retryable = retryable_session_error(error)
+            self.seat_sensitive = seat_sensitive_error(error)
         finally:
             self.ready = False
             self.stop_requested.set()
