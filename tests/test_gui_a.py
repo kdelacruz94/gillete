@@ -563,3 +563,103 @@ def test_connection_line_follows_discovery_while_a_mouse_has_no_session(app, iso
         assert refresh([]) == 0 and tab.connection.text() == 'USB-C cable'
     finally:
         close(window)
+
+
+def fake_mice(*models):
+    from gillete.devices import Device
+    return [Device(model, 'Test ' + model, '2.4 GHz', 0xB4 if model == V2 else 0xE8, '/test/' + model, '')
+            for model in models]
+
+
+def wait_idle(panel):
+    import time
+    deadline = time.monotonic() + 3
+    while panel.job is not None and time.monotonic() < deadline:
+        QTest.qWait(5)
+    assert panel.job is None
+
+
+def test_mouse_pages_for_an_unconnected_mouse_are_disabled(app, isolated, monkeypatch):
+    monkeypatch.setattr(gui_hardware, 'discover', lambda: fake_mice(V2))
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        window.show_tab(V2)
+        window.mice[V2].show_sub('perf')
+        assert window.hardware.isEnabled() and window.hardware.devices.currentData().model == V2
+        window.show_tab(V3)
+        window.mice[V3].show_sub('perf')
+        assert not window.hardware.isEnabled()
+        assert window.hardware.status.text() == 'Connect the Naga V3 Pro to read or change its settings.'
+        window.mice[V3].show_sub('mem')
+        assert not window.hardware.isEnabled()
+    finally:
+        close(window)
+
+
+def test_a_read_finishing_after_a_tab_switch_never_lands_on_the_other_mouse(app, isolated, monkeypatch):
+    import threading
+    from test_guided_service import snapshot
+    monkeypatch.setattr(gui_hardware, 'discover', lambda: fake_mice(V2, V3))
+    release, reads = threading.Event(), []
+
+    def inspect(device, bank):
+        reads.append(device.model)
+        assert release.wait(3)
+        return snapshot(device.model)
+    monkeypatch.setattr(gui_hardware.hardware, 'inspect', inspect)
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    panel = window.hardware
+    try:
+        window.show_tab(V2)
+        window.mice[V2].show_sub('perf')
+        panel.read_mouse()
+        assert panel.busy
+        window.show_tab(V3)
+        window.mice[V3].show_sub('perf')
+        assert panel.bound_model == V3 and panel.devices.currentData().model == V2  # Applied when the read ends.
+        release.set()
+        wait_idle(panel)
+        assert reads == [V2] and panel.snapshot is None and window.stored(V2) is None
+        assert panel.devices.currentData().model == V3 and panel.isEnabled()
+        assert not panel.settings_button.isEnabled() and not panel.preview.isEnabled()
+        assert panel.status.text() == 'Read the Naga V3 Pro first.'
+        panel.read_mouse()
+        wait_idle(panel)
+        assert reads == [V2, V3] and panel.snapshot.model == V3 and panel.settings_button.isEnabled()
+    finally:
+        release.set()
+        close(window)
+
+
+def test_reads_and_writes_for_another_mouse_than_the_page_are_refused(app, isolated, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from gillete.gui_settings import SettingsDialog
+    from test_guided_service import snapshot
+    monkeypatch.setattr(gui_hardware, 'discover', lambda: fake_mice(V2, V3))
+    for name in ('inspect', 'apply', 'apply_settings', 'restore'):
+        monkeypatch.setattr(gui_hardware.hardware, name, lambda *a, **k: pytest.fail('reached the mouse'))
+    monkeypatch.setattr(SettingsDialog, 'exec', lambda dialog: pytest.fail('opened the settings editor'))
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *a: pytest.fail('asked for a journal'))
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    panel = window.hardware
+    try:
+        window.show_tab(V3)
+        window.mice[V3].show_sub('perf')
+        panel.devices.setCurrentIndex(next(i for i in range(panel.devices.count())
+                                           if panel.devices.itemData(i).model == V2))
+        panel.snapshot = snapshot(V2)
+        for request in (panel.edit_settings, panel.save_mouse, panel.restore_mouse, panel.read_mouse):
+            request()
+            assert panel.job is None and 'This page is for the Naga V3 Pro' in panel.status.text()
+    finally:
+        close(window)
+
+
+def test_settings_editor_title_names_the_mouse(app):
+    from gillete.gui_settings import SettingsDialog
+    from test_guided_service import snapshot
+    dialog = SettingsDialog(snapshot(V3))
+    try:
+        assert dialog.windowTitle() == 'Naga V3 Pro DPI and polling rate'
+    finally:
+        shiboken6.delete(dialog)

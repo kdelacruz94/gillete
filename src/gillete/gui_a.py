@@ -144,8 +144,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         target = {'perf': tab.perf_host, 'mem': tab.memory_host}.get(sub)
         if target is not None and self.hardware.parentWidget() is not target:
             target.layout().addWidget(self.hardware)
-        if sub in ('perf', 'mem') and not self.hardware.busy:
-            choose(self.hardware.devices, tab.model)
+        if sub in ('perf', 'mem'):
+            # Bound even while a job runs: the binding applies when it finishes.
+            self.hardware.bind(tab.model)
         if sub == 'status':
             if self.diagnostics.parentWidget() is not tab.checks_host:
                 tab.checks_host.layout().addWidget(self.diagnostics)
