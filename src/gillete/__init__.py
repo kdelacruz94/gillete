@@ -1,3 +1,9 @@
 """Gillete. Importing the package never opens devices or starts services."""
 
-__version__ = "0.1.0"
+from importlib import metadata
+
+# pyproject.toml is the only place the version is written.
+try:
+    __version__ = metadata.version('gillete')
+except metadata.PackageNotFoundError:
+    __version__ = 'dev'

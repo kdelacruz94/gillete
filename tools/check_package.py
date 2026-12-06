@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import tomllib
 import zipfile
 
 
@@ -25,13 +27,15 @@ def check_python_bound(pkginfo, site):
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    package = root / 'dist/gillete-0.1.0-1-any.pkg.tar.zst'
-    wheel = root / 'dist/gillete-0.1.0-py3-none-any.whl'
-    source = root / 'dist/gillete-0.1.0.tar.gz'
+    version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']
+    pkgrel = re.search(r'^pkgrel=(\S+)$', (root / 'PKGBUILD').read_text(), re.MULTILINE).group(1)
+    package = root / f'dist/gillete-{version}-{pkgrel}-any.pkg.tar.zst'
+    wheel = root / f'dist/gillete-{version}-py3-none-any.whl'
+    source = root / f'dist/gillete-{version}.tar.gz'
     with tarfile.open(source) as archive:
         names = archive.getnames()
-        assert 'gillete-0.1.0/tests/fixtures/naga_v3_descriptors.json' in names
-        assert 'gillete-0.1.0/tests/fixtures/naga_v3_wired_controls.json' in names
+        assert f'gillete-{version}/tests/fixtures/naga_v3_descriptors.json' in names
+        assert f'gillete-{version}/tests/fixtures/naga_v3_wired_controls.json' in names
         assert all(not Path(name).is_absolute() and '..' not in Path(name).parts for name in names)
         assert not any('/evidence/' in name or '.local' in name for name in names)
     with zipfile.ZipFile(wheel) as archive:
@@ -78,7 +82,7 @@ def main():
                        'XDG_RUNTIME_DIR': str(runtime),
                        'XDG_CONFIG_HOME': str(stage / 'config'), 'XDG_STATE_HOME': str(stage / 'state')}
         run(['bsdtar', '-xf', str(source), '-C', str(stage)])
-        source_root = stage / 'gillete-0.1.0'
+        source_root = stage / f'gillete-{version}'
         # Exercise the public byte fixtures from the shipped source, with its
         # own imports, rather than accidentally relying on checkout-only data.
         run([sys.executable, '-I', '-c',
