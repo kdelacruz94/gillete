@@ -58,7 +58,10 @@ class SessionHID(ModeCaptureHID):
         if command.operation < 0x80:
             candidates = []
             for path in self.state.glob('mode-*.json'):
-                document = read_journal(path)
+                try:
+                    document = read_journal(path)
+                except FileNotFoundError:
+                    continue  # Pruned by another process since the glob; pruning only takes finished leases.
                 if (document.get('kind') == 'driver-mode' and document.get('product') == wired.PRODUCT
                         and document.get('serial') == self.expected_serial
                         and document.get('status') in ('prepared', 'driver-mode-active')):

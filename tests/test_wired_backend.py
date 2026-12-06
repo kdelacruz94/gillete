@@ -82,6 +82,24 @@ def test_normal_runtime_mode_lease_pins_serial_and_rejects_all_saved_state_comma
     assert read_journal(adapter.state/'mode-owned.json')['status']=='normal-mode-restored'
 
 
+def test_a_finished_journal_pruned_during_the_lease_lookup_does_not_fail_the_mode_write(connected,monkeypatch):
+    from gillete import wired_transport
+    device,mouse,_,directory=connected
+    adapter=backend.Backend(directory/'state')
+    real=wired_transport.read_journal
+    def racing(path):
+        if path.name=='mode-finished.json':
+            path.unlink()
+            raise FileNotFoundError(path)
+        return real(path)
+    with adapter.transport(device) as io:
+        with ModeLease(io,adapter.state/'mode-owned.json'):
+            durable_json(adapter.state/'mode-finished.json',{'version':1,'kind':'driver-mode','status':'normal-mode-restored'})
+            monkeypatch.setattr(wired_transport,'read_journal',racing)
+    assert [c.payload for c in mouse.writes]==[b'\3\0',bytes(2)]
+    assert read_journal(adapter.state/'mode-owned.json')['status']=='normal-mode-restored'
+
+
 @pytest.mark.parametrize('kind',['device-settings','device-setting','native-macro-profile-transaction',None])
 def test_wired_write_and_recovery_entry_points_fail_before_any_transport_open(connected,kind):
     device,mouse,_,directory=connected
