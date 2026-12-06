@@ -1174,3 +1174,22 @@ def test_a_rule_draft_started_from_the_saved_rules_survives_an_outside_profile_s
         assert saved.rules == [Rule('default', app_class='code')] and saved.profiles['default'].name == 'Renamed'
     finally:
         close(window)
+
+
+def test_held_hypershift_on_wheel_up_is_refused_with_the_availability_message(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    opened = []
+
+    def answer(dialog):
+        opened.append(dialog.control)
+        dialog.action = Action('hypershift', playback='held')
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    try:
+        window.mice[V2].customize.stage.picked.emit('wheel_up')
+        assert opened == ['wheel_up']
+        assert store.read().revision == 1 and window.config.profiles['default'] == everyday()
+        assert 'held HyperShift ends with each scroll event' in window.toast.message.text()
+        assert not window.toast.undo.isVisibleTo(window)
+    finally:
+        close(window)

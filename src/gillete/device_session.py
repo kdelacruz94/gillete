@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import fcntl
+import logging
 import os
 from pathlib import Path
 import struct
@@ -23,9 +24,14 @@ from .keyboard_map import KeyboardLost
 from .macros import KeyLedger
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
+from .profiles import PreparedConfig
 from .reports import decode
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
+
+
+# Never log window titles, classes or launch argv.
+logger = logging.getLogger(__name__)
 
 
 class SessionInterrupted(ProtocolError):
@@ -42,10 +48,53 @@ class ButtonsHeld(SessionInterrupted):
 
 
 def retryable_session_error(error):
-    # Classify the outer failure only. A recovery/identity error must not become
-    # retryable merely because a transport timeout appears in its cause chain.
+    """Whether the failure that ended a session is retried. The whole policy:
+
+    Retried after 5 s (the mouse stays requested):
+      DeviceUnavailable               unplugged, asleep or out of range
+      SessionInterrupted              mode lost, focus monitoring lost, the
+                                      emergency stop not confirmed bound
+      UnexpectedInput                 a report outside the expected protocol
+      DeviceStatusError 1 or 4        the mouse was busy
+      reason 'keymap'                 KeyboardLost, a TimeoutError, or a failed
+                                      hyprctl call while preparing or watching
+                                      the virtual keymap, with the desktop
+                                      session active (see retry_reason). The
+                                      4th within 2 minutes drops the mouse.
+    Permanent (the mouse is dropped):
+      identity mismatch               ProtocolError: another mouse answered
+      unverified recovery             any cleanup step whose outcome is not
+                                      verified (cleanup_error vetoes a retry)
+      configuration error             ConfigurationError from the profiles
+      any other error                 other ProtocolErrors, and keymap errors
+                                      outside the keymap phases
+    A seat-sensitive failure while the desktop session is inactive is paused,
+    not dropped (the daemon's seat check).
+
+    Classify the outer failure only. A recovery/identity error must not become
+    retryable merely because a transport timeout appears in its cause chain.
+    """
     return (isinstance(error, (DeviceUnavailable, SessionInterrupted, UnexpectedInput))
             or isinstance(error, DeviceStatusError) and error.status in (1, 4))
+
+
+# KeyboardMap.hyprctl's own error prefix: a compositor call that failed.
+KEYMAP_HYPRCTL = 'Virtual keyboard setup: '
+
+
+def keymap_failure(error):
+    """A keymap failure Hyprland causes by itself, as on a config reload."""
+    return (isinstance(error, (KeyboardLost, TimeoutError))
+            or type(error) is RuntimeError and str(error).startswith(KEYMAP_HYPRCTL))
+
+
+def retry_reason(error, *, keymap_phase=False, seat_active=False):
+    """'retry', 'keymap' (retried, counted by the daemon) or '' (permanent)."""
+    if retryable_session_error(error):
+        return 'retry'
+    if keymap_phase and seat_active and keymap_failure(error):
+        return 'keymap'
+    return ''
 
 
 def seat_sensitive_error(error):
@@ -71,7 +120,8 @@ def recover_device_mode(device, state, skip=()):
 
 
 class DeviceSession:
-    def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None):
+    def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None,
+                 seat_active=None):
         self.device, self.coordinator = device, coordinator
         if hardware is None and getattr(device, 'product_id', None) == 0xE7:
             from .wired_backend import Backend
@@ -82,7 +132,13 @@ class DeviceSession:
         self.ready = False
         self.error = ''
         self.retryable = True
+        self.retry_reason = ''
         self.seat_sensitive = False
+        # The daemon's seat predicate. Without one, a keymap failure is never
+        # attributed to Hyprland, so it is not retried.
+        self.seat_active = seat_active
+        # The error the keymap preparation or watch phase raised, if any.
+        self.keymap_error = None
         self.action_error = ''
         self.engine = None
         self.snapshot = None
@@ -94,6 +150,13 @@ class DeviceSession:
         self.failure = None
         self.launch_waiters = set()
         self.needs_mode_check = False
+        # The PreparedConfig the full preflight (device checks and native
+        # macro verification) ran against, and the last one the device check
+        # accepted. Attachment and publication compare them by identity.
+        self.preflight = None
+        self.checked = None
+        # Profile switches this session's buttons admitted; the daemon owns them.
+        self.pins = set()
         from .control_trace import ControlTrace
         self.input_trace = ControlTrace() if trace_controls else None
 
@@ -106,11 +169,19 @@ class DeviceSession:
     def current_input(self, generation):
         return (self.engine is not None and generation == self.engine.generation
                 and self.coordinator.available and not self.coordinator.focus_pending
-                and not self.stop_requested.is_set())
+                and self.coordinator.emergency_ready and not self.stop_requested.is_set())
+
+    def macro_failed(self, owner, error):
+        """A macro or turbo job raised: show it in status and log it."""
+        self.action_error = 'Macro failed: ' + (str(error) or type(error).__name__)
+        logger.error('%s: macro on %s failed', self.device.model, owner.rsplit(':', 1)[-1],
+                     exc_info=(type(error), error, error.__traceback__))
 
     def cleanup_error(self, label, error, *, allow_retry=False):
         self.error += f' {label}: {str(error) or type(error).__name__}'
         self.retryable = self.retryable and allow_retry and retryable_session_error(error)
+        if not self.retryable:
+            self.retry_reason = ''
         self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
 
     async def hardware_call(self, fn, *args, generation=None):
@@ -173,9 +244,9 @@ class DeviceSession:
         try:
             self.control_queue.put_nowait((self.engine.generation, kind, target))
         except asyncio.QueueFull:
-            error = ProtocolError('Mouse command queue overflowed; remapping stopped')
-            self.fail(error)
-            raise error
+            # A fast wheel mapped to DPI or a profile outpaces the USB settings
+            # transactions. Skip the excess commands; the session stays up.
+            self.action_error = 'Too many mouse commands at once; some were skipped'
 
     async def launch(self, action):
         label = action.desktop_id or action.argv[0]
@@ -197,6 +268,7 @@ class DeviceSession:
         waiter.add_done_callback(self.launch_waiters.discard)
 
     def validate_profiles(self, config):
+        """Device-dependent checks; a PreparedConfig is not validated again."""
         if self.engine is None:
             return
         profiles = reachable_profiles(config, self.device.model, self.engine.stored)
@@ -216,6 +288,25 @@ class DeviceSession:
                           device_action_issues(profile, self.device.model, self.engine.stored, self.snapshot))
         if issues:
             raise ProtocolError('Device-action configuration needs attention: ' + '; '.join(issues))
+        if isinstance(config, PreparedConfig):
+            self.checked = config
+
+    async def verify_required_macros(self, prepared):
+        from .stored_native import required_ids, verify as verify_native_macros
+        required = required_ids(self.snapshot, reachable_profiles(prepared, self.device.model, self.engine.stored))
+        await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+
+    async def attach(self):
+        """Attach under the publication lock, after a preflight against the current configuration."""
+        async with self.coordinator.publication:
+            prepared = self.coordinator.prepared
+            if prepared is not self.preflight:
+                # A reload or pin published a new configuration while this
+                # session was setting up: check it before admitting input.
+                self.validate_profiles(prepared)
+                await self.verify_required_macros(prepared)
+                self.preflight = prepared
+            await self.coordinator.attach(self.device.identity, self.engine)
 
     def recover_previous_mode(self):
         recover_leases(self.state, self.device.product_id, self.open_transport)
@@ -279,7 +370,10 @@ class DeviceSession:
                     return
                 if not self.coordinator.available:
                     raise SessionInterrupted('Hyprland focus monitoring is unavailable; reconnecting')
+                # Releases still pass; new presses wait for focus details and
+                # for the emergency stop to be confirmed bound.
                 await router.feed(frame, activate=(not self.coordinator.focus_pending
+                                                   and self.coordinator.emergency_ready
                                                    and generation == self.engine.generation))
 
     async def process_controls(self, controls):
@@ -291,9 +385,19 @@ class DeviceSession:
             if not self.current_input(generation):
                 continue
             if kind == 'profile':
-                await self.pin_profile(self.device.model, target)
+                admitted = await self.pin_profile(self.device.model, target)
+                if isinstance(admitted, asyncio.Future):
+                    self.pins.add(admitted)
+                    admitted.add_done_callback(self.pins.discard)
             else:
                 await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target, generation=generation)
+
+    async def watch_keymap(self):
+        try:
+            await self.output.keymap.watch()
+        except Exception as error:
+            self.keymap_error = error
+            raise
 
     async def watch_held_input(self):
         # Receiver USB nodes can remain present while a wireless mouse is off.
@@ -322,24 +426,27 @@ class DeviceSession:
                                  device_action=lambda target: self.enqueue('native', target),
                                  select_profile=lambda target: self.enqueue('profile', target),
                                  input_boundary=self.capture_pending)
-            self.validate_profiles(self.coordinator.config)
+            self.engine.macros.on_error = self.macro_failed
+            self.preflight = self.coordinator.prepared
+            self.validate_profiles(self.preflight)
             if not self.coordinator.available:
                 raise SessionInterrupted('Hyprland focus monitoring is unavailable')
             if self.stop_requested.is_set():
                 return
             self.output = UInputOutput(f'{self.device.product_id:04x}', signature=self.coordinator.signature)
             self.engine.ledger.output = self.output
-            await self.output.prepare_keyboard()
+            try:
+                await self.output.prepare_keyboard()
+            except Exception as error:
+                self.keymap_error = error
+                raise
             if self.stop_requested.is_set():
                 return
             self.io = self.open_transport()
             self.io.__enter__()
             if await self.hardware_call(self.io.device_serial) != self.snapshot.serial:
                 raise ProtocolError('Mouse identity changed after inspection')
-            from .stored_native import required_ids, verify as verify_native_macros
-            required = required_ids(self.snapshot, reachable_profiles(
-                self.coordinator.config, self.device.model, self.engine.stored))
-            await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+            await self.verify_required_macros(self.preflight)
             if self.stop_requested.is_set():
                 return
             self.open_inputs()
@@ -349,8 +456,13 @@ class DeviceSession:
                 return
             controls = Controls(self.io, self.snapshot, self.state)
             router = Router(self.engine, trace=self.input_trace)
-            await self.coordinator.attach(self.device.identity, self.engine)
+            await self.attach()
             attached = True
+            # The real input-admission boundary: a Hyprland reload during the
+            # setup above clears every bind, so the stop chord is confirmed
+            # (and reinstalled if needed) before any press can be read.
+            if self.coordinator.confirm_emergency is not None:
+                await self.coordinator.confirm_emergency()
             if self.failure.done():
                 raise self.failure.result()
             if self.stop_requested.is_set():
@@ -361,7 +473,7 @@ class DeviceSession:
             tasks = [asyncio.create_task(self.process_frames(router)),
                      asyncio.create_task(self.process_controls(controls)),
                      asyncio.create_task(self.watch_held_input()),
-                     asyncio.create_task(self.output.keymap.watch()),
+                     asyncio.create_task(self.watch_keymap()),
                      asyncio.create_task(self.stop_requested.wait())]
             done, _ = await asyncio.wait([*tasks, self.failure], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -371,8 +483,18 @@ class DeviceSession:
         except Exception as error:
             primary_error = error
             self.error = str(error) or type(error).__name__
-            self.retryable = retryable_session_error(error)
+            self.retry_reason = retry_reason(
+                error, keymap_phase=error is self.keymap_error,
+                seat_active=self.seat_active is not None and self.seat_active())
+            self.retryable = bool(self.retry_reason)
             self.seat_sensitive = seat_sensitive_error(error)
+            model = getattr(self.device, 'model', 'mouse')
+            if self.retryable:
+                # Expected while a wireless mouse is off or a mode is lost: one
+                # line per attempt, not a traceback every 5 seconds.
+                logger.warning('%s: session ended, will retry: %s', model, self.error)
+            else:
+                logger.exception('%s: session failed', model)
         finally:
             self.ready = False
             self.stop_requested.set()
@@ -432,3 +554,8 @@ class DeviceSession:
                     self.cleanup_error('Input release failed', error)
             self.fds.clear()
             self.evdev.clear()
+            # Never cancel an admitted profile switch: wait for it to settle
+            # (bounded by the file-lock wait plus the save), after the mouse
+            # itself has been restored.
+            if self.pins:
+                await asyncio.gather(*self.pins, return_exceptions=True)

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from evdev import ecodes
 
-from .macros import KeyLedger, MacroRunner
+from .macros import KeyLedger, MacroRunner, ReleaseFailed
 from .hypershift import resolve_action
 from .model import Action, Profile, key_code
 
@@ -118,13 +118,33 @@ class Engine:
         self.disarmed.add(control)
 
     async def cancel(self, *, preserve_pointer=True):
-        """Cancel generated actions; a held trigger must be released before reuse."""
-        await self.macros.cancel_all()
+        """Cancel generated actions; a held trigger must be released before reuse.
+
+        preserve_pointer=False (Stop all, suspend, disconnect) also sweeps
+        every owner left in the ledger. A key-up that cannot be written is
+        kept owned and reported after the cancellation boundary is published.
+        """
+        failed, cause = [], None
+        try:
+            await self.macros.cancel_all()
+        except ReleaseFailed as error:
+            failed.extend(error.codes)
+            cause = error.cause
         for control, press in list(self.pressed.items()):
             if press.action.kind != "passthrough" and not (preserve_pointer and press.preserve_pointer):
-                self.ledger.release(press.owner)
                 self.disarmed.add(control)
                 self.pressed.pop(control)
+                try:
+                    self.ledger.release(press.owner)
+                except ReleaseFailed as error:
+                    failed.extend(error.codes)
+                    cause = cause or error.cause
+        if not preserve_pointer:
+            try:
+                self.ledger.release_all()
+            except ReleaseFailed as error:
+                failed.extend(error.codes)
+                cause = cause or error.cause
         self.shift_holders.clear()
         self.shift_latched = False
         # Capture already-buffered physical reports using the old generation.
@@ -132,6 +152,8 @@ class Engine:
         if self.input_boundary is not None:
             self.input_boundary()
         self.generation += 1
+        if failed:
+            raise ReleaseFailed(sorted(set(failed)), cause)
 
     async def change_profile(self, profile: Profile):
         await self.cancel()

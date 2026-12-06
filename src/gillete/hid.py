@@ -40,6 +40,10 @@ def device_io():
         raise
 
 
+class TransportBusy(DeviceUnavailable):
+    """Another Gillete operation holds the mouse's transport lock; a later session may retry."""
+
+
 def feature_ioctl(number: int, length: int = 91) -> int:
     return (3 << 30) | (length << 16) | (ord("H") << 8) | number
 
@@ -69,7 +73,10 @@ class ReadOnlyHID:
             bus, vendor, product = struct.unpack("IHH", raw)
             if bus != 3 or vendor != 0x1532 or product != self.product:
                 raise ProtocolError("Device identity changed before opening")
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise TransportBusy('Mouse is busy with another Gillete operation') from error
         except BaseException:
             os.close(self.fd)
             self.fd = None

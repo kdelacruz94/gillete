@@ -150,8 +150,9 @@ def test_inactive_invalid_action_can_be_saved_but_pin_and_enabled_rule_reject_it
         config.rules = [Rule('draft', app_class='future game')]
         store.save(config, expected_revision=config.revision)
         await daemon.reload_config()
-        assert 'Device-action configuration' in daemon.config_error and session.stop_requested.is_set()
-        assert not daemon.requested and session.engine.profile.id == 'default'
+        # A rejected change keeps the mouse on its last good configuration.
+        assert 'Device-action configuration' in daemon.config_error and not session.stop_requested.is_set()
+        assert daemon.requested == {MODELS[0]} and session.engine.profile.id == 'default'
     asyncio.run(check())
 
 

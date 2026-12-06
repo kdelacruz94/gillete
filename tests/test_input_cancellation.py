@@ -18,7 +18,7 @@ from gillete.focus import ProfileCoordinator
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.hardware import Snapshot
 from gillete.model import Action, Layers, MODELS, Profile
-from gillete.profiles import Configuration, Rule, Window
+from gillete.profiles import Configuration, Rule, Window, prepare
 from gillete.onboard import Location
 from gillete.protocol import DeviceUnavailable, ProtocolError
 from gillete.reports import Frame
@@ -83,7 +83,7 @@ def test_buffered_press_never_runs_after_cancellation_until_release_and_fresh_pr
             elif boundary == 'profile':
                 config = deepcopy(coordinator.config)
                 config.pinned[MODELS[0]] = 'next'
-                await coordinator.reload(config)
+                await coordinator.reload(prepare(config))
             elif boundary == 'emergency':
                 await engine.cancel(preserve_pointer=False)
             elif boundary == 'focus_query':
@@ -304,21 +304,22 @@ def test_admitted_hardware_operation_finishes_before_cancellation_releases_its_l
     asyncio.run(check())
 
 
-def test_command_queue_overflow_stops_before_any_queued_command_can_execute(tmp_path):
+def test_command_queue_overflow_skips_the_excess_command_and_keeps_the_session(tmp_path):
     async def check():
         session, _, pins = await setup_session(tmp_path)
         writes = []
         controls = SimpleNamespace(dpi=lambda target: writes.append(target))
         for _ in range(session.control_queue.maxsize):
             await session.enqueue('dpi', 'up')
-        with pytest.raises(ProtocolError, match='command queue overflowed'):
-            await session.enqueue('dpi', 'up')
-        assert session.stop_requested.is_set() and session.failure.done()
+        await session.enqueue('dpi', 'skipped')
+        assert not session.stop_requested.is_set() and not session.failure.done()
+        assert session.action_error == 'Too many mouse commands at once; some were skipped'
         task = asyncio.create_task(session.process_controls(controls))
-        await asyncio.sleep(0)
+        while not session.control_queue.empty():
+            await asyncio.sleep(0)
         session.control_queue.put_nowait(None)
         await task
-        assert not writes and not pins
+        assert writes == ['up'] * session.control_queue.maxsize and not pins
     asyncio.run(check())
 
 
@@ -432,4 +433,72 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
             assert 'Session worker failed' in session.error and str(worker_error) in session.error
         keys = [value for kind, code, value in session.output.events if kind == 'key' and code == E.KEY_1]
         assert keys and keys[::2] == [1] * (len(keys) // 2) and keys[1::2] == [0] * (len(keys) // 2)
+    asyncio.run(check())
+
+
+def test_uinput_key_whose_syn_fails_stays_owned_until_stop_all_releases_it(tmp_path):
+    from gillete.runtime import UInputOutput
+    from gillete.service import Daemon
+    from gillete.profiles import ProfileStore
+    class FakeUInput:
+        def __init__(self):
+            self.events, self.fail_syn = [], False
+        def write(self, kind, code, value):
+            self.events.append((kind, code, value))
+        def syn(self):
+            if self.fail_syn:
+                raise OSError('syn failed')
+            self.events.append('syn')
+    async def check():
+        output = UInputOutput.__new__(UInputOutput)
+        output.device, output.closed = FakeUInput(), False
+        profile = Profile('default', 'Default', Layers(normal={'side_1': Action('keys', keys=('KEY_A',))}))
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.config.profiles['default'] = profile
+        engine = Engine(MODELS[0], profile, KeyLedger(output))
+        await daemon.coordinator.attach('test', engine)
+        output.device.fail_syn = True
+        with pytest.raises(OSError, match='syn failed'):
+            await engine.press('side_1')
+        assert output.device.events == [(E.EV_KEY, E.KEY_A, 1)]
+        assert set(engine.ledger.holders) == {E.KEY_A}
+        output.device.fail_syn = False
+        await daemon.command({'command': 'stop-actions'})
+        assert output.device.events[-2:] == [(E.EV_KEY, E.KEY_A, 0), 'syn']
+        assert not engine.ledger.owners and not engine.ledger.holders
+        await daemon.coordinator.detach('test')
+    asyncio.run(check())
+
+
+def test_focus_change_releases_an_orphaned_macro_but_keeps_a_native_drag(tmp_path):
+    from gillete.model import Step
+    class FlakyOutput(RecordingOutput):
+        fail_up = False
+        def key(self, code, value):
+            if value == 0 and self.fail_up:
+                raise OSError('uinput write failed')
+            super().key(code, value)
+    async def check():
+        profile = Profile('default', 'Default', Layers(normal={'side_1': Action('macro', playback='once', steps=(
+            Step('down', key='KEY_LEFTCTRL'), Step('wait', milliseconds=10), Step('up', key='KEY_LEFTCTRL')))}))
+        coordinator = ProfileCoordinator(Configuration(profiles={'default': profile}))
+        output = FlakyOutput()
+        engine = Engine(MODELS[0], profile, KeyLedger(output),
+                        stored={('left_click', False): Action('keys', keys=('BTN_LEFT',))})
+        await coordinator.attach('test', engine)
+        await coordinator.focus_changed(Window('0x1', 'first'))
+        await engine.press('left_click')
+        await engine.press('side_1')
+        await engine.release('side_1')
+        output.fail_up = True
+        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values(), return_exceptions=True), 1)
+        await asyncio.sleep(0)
+        assert engine.macros.orphans and set(engine.ledger.holders) == {E.BTN_LEFT, E.KEY_LEFTCTRL}
+        output.fail_up = False
+        assert await coordinator.focus_changed(Window('0x2', 'second'))
+        assert ('key', E.KEY_LEFTCTRL, 0) in output.events
+        assert set(engine.ledger.holders) == {E.BTN_LEFT} and 'left_click' in engine.pressed
+        assert not engine.macros.orphans
+        await coordinator.detach('test')
+        assert not engine.ledger.holders
     asyncio.run(check())

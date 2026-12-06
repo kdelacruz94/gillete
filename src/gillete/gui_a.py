@@ -29,7 +29,7 @@ from .gui_service import ServicePanel
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
-from .hypershift import resolve_action
+from .hypershift import availability, resolve_action
 from .mapping_labels import action_text, copy_control as copy_layers, explicit, label, set_at, set_override
 from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
@@ -281,17 +281,20 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             page.rules.load(self.config.rules)
         return saved
 
-    def change_profile(self, identifier, change, message, baseline=None):
+    def change_profile(self, identifier, change, message, baseline=None, models=()):
         """Apply one edit to a profile, save it, and offer Undo.
 
         baseline is (model, layer, control, value before the edit) for an edit of one binding. If the
         profiles changed elsewhere but that binding did not, the edit is made again on the saved ones.
+        An edit that would give one of the mice it touches (models) a new HyperShift problem is refused
+        here, so the service never has to reject it.
         """
         if identifier not in self.config.profiles:
             # A reload while the button editor was open removed this profile.
             self.toast.show_message('That profile was removed outside the editor; the change was not saved.')
             return False
         before = deepcopy(self.config.profiles[identifier])
+        known = {model: set(availability(before, model).issues) for model in models}
         try:
             change(self.config.profiles[identifier])
         except ValueError as error:
@@ -300,6 +303,13 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return False
         if self.config.profiles[identifier] == before:
             return False
+        for model in models:
+            added = [issue for issue in availability(self.config.profiles[identifier], model).issues
+                     if issue not in known[model]]
+            if added:
+                self.config.profiles[identifier] = before
+                self.toast.show_message(' '.join(added))
+                return False
         replayed = {}
 
         def replay(fresh):
@@ -309,8 +319,12 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             model, layer, control, value = baseline
             if explicit(profile, model, control, layer == 'shifted') != value:
                 return False
-            replayed['before'] = deepcopy(profile)
+            original = deepcopy(profile)
             change(profile)
+            # Made again on the saved profiles, it must not add a HyperShift problem there either.
+            if any(issue not in availability(original, m).issues for m in models for issue in availability(profile, m).issues):
+                return False
+            replayed['before'] = original
             return True
         if not self.save_config(replay=replay):
             return False
@@ -344,7 +358,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         layer = 'HyperShift' if shifted else 'Standard'
         dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
-                              model=model, snapshot=snapshot)
+                              control=control, model=model, snapshot=snapshot)
         dialog.setWindowTitle(f'{NAMES[control]} · {layer} · {profile.name} · {SHORT_MODEL[model]}')
         current = mapping_view(profile, model, control, shifted, stored)
         note = QLabel(f'{MODEL_NAMES[model]} only. Now: {current.description}'
@@ -372,12 +386,12 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         value = deepcopy(explicit(profile, model, control, shifted))  # What this mouse's layer had before.
         baseline = model, 'shifted' if shifted else 'normal', control, value
         return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
-                                   f'{NAMES[control]} → {text_now}', baseline)
+                                   f'{NAMES[control]} → {text_now}', baseline, models=(model,))
 
     def copy_control(self, model, control, identifier):
         other = OTHER[model]
         return self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
-                                   f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
+                                   f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)', models=(other,))
 
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
@@ -388,7 +402,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                               f'{profile.name} · {where}')
         if dialog.exec():
             self.change_profile(use.profile, lambda p: set_at(p, use, dialog.action),
-                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}')
+                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}',
+                                models=(use.model,) if use.model else MODELS)
 
     def jump_to(self, model, control, shifted, identifier):
         tab = self.mice[model]
