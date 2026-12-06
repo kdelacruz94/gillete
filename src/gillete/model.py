@@ -12,6 +12,10 @@ class ConfigurationError(ValueError):
     pass
 
 
+# The profiles.json schema version this build writes. Files with a lower
+# version stay readable; bump it whenever a stored field is added, renamed or
+# removed (tests/test_profiles.py snapshots the allowed field names).
+SCHEMA_VERSION = 1
 MODELS = ("naga_v2_hyperspeed", "naga_v3_pro")
 COMMON_CONTROLS = (
     "left_click", "right_click", "wheel_click", "wheel_up", "wheel_down",
@@ -77,6 +81,7 @@ def object_fields(data: Any, allowed: set[str], context: str) -> dict:
 
 @dataclass(frozen=True)
 class Step:
+    FIELDS = frozenset({"kind", "key", "milliseconds", "axis", "value"})
     kind: str
     key: str = ""
     milliseconds: int = 0
@@ -97,8 +102,7 @@ class Step:
 
     @classmethod
     def parse(cls, data: Any) -> Step:
-        fields = drop_unused(object_fields(data, {"kind", "key", "milliseconds", "axis", "value"}, "step"),
-                             STEP_FIELD_KINDS)
+        fields = drop_unused(object_fields(data, cls.FIELDS, "step"), STEP_FIELD_KINDS)
         try:
             return cls(**fields)
         except TypeError as e:
@@ -211,12 +215,13 @@ def bindings(data: Any) -> dict[str, Action]:
 
 @dataclass
 class Layers:
+    FIELDS = frozenset({"normal", "shifted"})
     normal: dict[str, Action] = field(default_factory=dict)
     shifted: dict[str, Action] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, data: Any) -> Layers:
-        fields = object_fields(data, {"normal", "shifted"}, "layers")
+        fields = object_fields(data, cls.FIELDS, "layers")
         return cls(bindings(fields.get("normal", {})), bindings(fields.get("shifted", {})))
 
     def json(self) -> dict:
@@ -226,6 +231,7 @@ class Layers:
 
 @dataclass
 class Profile:
+    FIELDS = frozenset({"id", "name", "common", "overrides", "standalone"})
     id: str
     name: str
     common: Layers = field(default_factory=Layers)
@@ -259,7 +265,7 @@ class Profile:
 
     @classmethod
     def parse(cls, data: Any) -> Profile:
-        fields = object_fields(data, {"id", "name", "common", "overrides", "standalone"}, "profile")
+        fields = object_fields(data, cls.FIELDS, "profile")
         overrides = fields.get("overrides", {})
         standalone = fields.get('standalone', {})
         if not isinstance(overrides, dict) or not isinstance(standalone, dict):
