@@ -619,3 +619,115 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
         await daemon.coordinator.detach('first')
         await daemon.coordinator.detach('second')
     asyncio.run(check())
+
+
+def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path, monkeypatch):
+    import os
+    import gillete.service as services
+    parsed = []
+    real = services.parse_bytes
+    def spy(*args):
+        parsed.append(True)
+        return real(*args)
+    monkeypatch.setattr(services, 'parse_bytes', spy)
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = store.read()
+        config.profiles['default'].name = 'Before'
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        now = [100.0]
+        daemon.clock = lambda: now[0]
+        await daemon.reload_config()
+        now[0] += 5
+        await daemon.reload_config()
+        assert len(parsed) == 1 and not daemon.config_error
+        # Rewrite in place with the same inode, size and modification time.
+        stat = store.path.stat()
+        data = store.path.read_bytes().replace(b'"Before"', b'"Latest"')
+        with open(store.path, 'r+b') as file:
+            file.write(data)
+        os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        after = store.path.stat()
+        assert (after.st_ino, after.st_mtime_ns, after.st_size) == (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        now[0] += 4
+        await daemon.reload_config()
+        assert len(parsed) == 1 and daemon.coordinator.config.profiles['default'].name == 'Before'
+        now[0] += 2
+        await daemon.reload_config()
+        assert len(parsed) == 2 and daemon.coordinator.config.profiles['default'].name == 'Latest'
+    asyncio.run(check())
+
+
+def test_oversized_profile_file_is_rejected_by_the_watcher_before_hashing_or_parsing(tmp_path, monkeypatch):
+    import gillete.service as services
+    calls = []
+    monkeypatch.setattr(services, 'parse_bytes', lambda *args: calls.append('parse'))
+    monkeypatch.setattr(services, 'hashlib', SimpleNamespace(sha256=lambda *args: calls.append('hash')))
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        daemon = Daemon(store)
+        store.path.write_bytes(b' ' * (5 * 1024 * 1024))
+        await daemon.reload_config()
+        assert 'size limit' in daemon.config_error and not calls
+    asyncio.run(check())
+
+
+def test_deeply_nested_profile_file_sets_config_error_and_the_watch_keeps_running(tmp_path):
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        daemon = Daemon(store)
+        store.path.write_bytes(b'[' * 200_000 + b']' * 200_000)
+        watch = asyncio.create_task(daemon.watch_config())
+        try:
+            async with asyncio.timeout(5):
+                while not daemon.config_error:
+                    await asyncio.sleep(.01)
+            assert 'nested too deeply' in daemon.config_error
+            await asyncio.sleep(.6)
+            assert not watch.done()
+        finally:
+            daemon.shutdown.set()
+            await asyncio.wait_for(watch, 2)
+    asyncio.run(check())
+
+
+def test_deleting_the_profile_file_loads_the_default_configuration(tmp_path):
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = store.read()
+        config.profiles['default'].name = 'Custom'
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        assert daemon.coordinator.config.profiles['default'].name == 'Custom'
+        store.path.unlink()
+        await daemon.reload_config()
+        assert daemon.coordinator.config.json() == Configuration().json() and not daemon.config_error
+    asyncio.run(check())
+
+
+def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
+    from gillete.model import Profile
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        daemon = Daemon(store)
+        published = []
+        original = daemon.coordinator.reload
+        async def record(config):
+            published.append(dict(config.pinned))
+            await original(config)
+        daemon.coordinator.reload = record
+        # Someone else adds a profile; the watcher has not seen it yet.
+        config = store.read()
+        config.profiles['other'] = Profile('other', 'Other')
+        store.save(config, expected_revision=0)
+        reload = asyncio.create_task(daemon.reload_config())
+        pin = asyncio.create_task(daemon.pin(MODELS[0], 'other'))
+        await asyncio.gather(reload, pin)
+        assert published == [{}, {MODELS[0]: 'other'}]
+        assert daemon.coordinator.config.pinned == {MODELS[0]: 'other'}
+        assert daemon.coordinator.config.json() == store.read().json()
+        # The pin's own file is recognised and not parsed or published again.
+        await daemon.reload_config()
+        assert len(published) == 2 and not daemon.config_error
+    asyncio.run(check())

@@ -157,24 +157,41 @@ def default_path() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "gillete/profiles.json"
 
 
+MAX_BYTES = 4 * 1024 * 1024
+
+
+def read_capped_bytes(path: Path, limit: int = MAX_BYTES) -> bytes:
+    """Read a profile file, refusing an oversized one before reading it all."""
+    with Path(path).open("rb") as file:
+        if os.fstat(file.fileno()).st_size > limit:
+            raise ConfigurationError("Configuration exceeds size limit")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ConfigurationError("Configuration exceeds size limit")
+    return data
+
+
+def parse_bytes(data: bytes, source: Path | str = "profile file") -> Configuration:
+    try:
+        return Configuration.parse(json.loads(data))
+    except RecursionError as e:
+        raise ConfigurationError("Profile file is nested too deeply") from e
+    except (TypeError, ValueError, KeyError) as e:
+        raise ConfigurationError(f"Cannot load {source}: {e}") from e
+
+
 class ProfileStore:
-    MAX_BYTES = 4 * 1024 * 1024
+    MAX_BYTES = MAX_BYTES
 
     def __init__(self, path: Path | None = None):
         self.path = path if path is not None else default_path()
 
     def read(self) -> Configuration:
         try:
-            with self.path.open("rb") as file:
-                data = file.read(self.MAX_BYTES + 1)
+            data = read_capped_bytes(self.path, self.MAX_BYTES)
         except FileNotFoundError:
             return Configuration()
-        if len(data) > self.MAX_BYTES:
-            raise ConfigurationError("Configuration exceeds size limit")
-        try:
-            return Configuration.parse(json.loads(data))
-        except (TypeError, ValueError, KeyError) as e:
-            raise ConfigurationError(f"Cannot load {self.path}: {e}") from e
+        return parse_bytes(data, self.path)
 
     @contextmanager
     def _lock(self):
@@ -184,7 +201,8 @@ class ProfileStore:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def save(self, config: Configuration, *, expected_revision: int) -> None:
+    def save(self, config: Configuration, *, expected_revision: int) -> bytes:
+        """Write the configuration atomically and return the bytes written."""
         config.validate()
         with self._lock():
             if self.read().revision != expected_revision:
@@ -209,3 +227,4 @@ class ProfileStore:
             finally:
                 Path(name).unlink(missing_ok=True)
             config.revision = data["revision"]
+            return encoded

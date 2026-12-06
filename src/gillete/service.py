@@ -7,6 +7,7 @@ can exit while this process keeps serving profiles and cancellable actions.
 import asyncio
 from dataclasses import asdict
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,13 +23,17 @@ from .emergency import EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
 from .macros import key_label
-from .model import MODELS
+from .model import ConfigurationError, MODELS
+from .profiles import Configuration, parse_bytes, read_capped_bytes
 
 
 SEAT_GRACE_SECONDS = 15
 # How long a disable request waits for the session's cleanup before replying.
 # The cleanup itself keeps running under the supervisor.
 DISABLE_REPLY_SECONDS = 10
+# An unchanged stat token skips reading the profile file, but the file is
+# still read and hashed this often in case a rewrite kept the same token.
+CONFIG_RECHECK_SECONDS = 10
 
 
 class DesktopNotReady(ValueError):
@@ -66,22 +71,33 @@ class Daemon:
         self.shutdown = asyncio.Event()
         self.config_error = ''
         self.command_lock = asyncio.Lock()
+        # Serializes every read-through-publication of the configuration
+        # (file reloads and profile pins), so the later one is in effect.
+        self.publication_lock = asyncio.Lock()
+        self.config_token = None
+        self.config_digest = None
+        self.config_checked_at = 0.0
+        self.clock = time.monotonic
 
     def validate_config(self, config):
         for session in self.sessions.values():
             session.validate_profiles(config)
 
     async def pin(self, model, identifier):
-        config = self.store.read()
-        if identifier is None:
-            config.pinned.pop(model, None)
-        else:
-            if identifier not in config.profiles:
-                raise ValueError('Unknown profile')
-            config.pinned[model] = identifier
-        self.validate_config(config)
-        self.store.save(config, expected_revision=config.revision)
-        await self.coordinator.reload(config)
+        async with self.publication_lock:
+            config = self.store.read()
+            if identifier is None:
+                config.pinned.pop(model, None)
+            else:
+                if identifier not in config.profiles:
+                    raise ValueError('Unknown profile')
+                config.pinned[model] = identifier
+            self.validate_config(config)
+            encoded = self.store.save(config, expected_revision=config.revision)
+            # The watcher re-reads the new file once and finds it is what was
+            # just published, so it does not parse it again.
+            self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
+            await self.coordinator.reload(config)
 
     def status(self):
         now = time.monotonic()
@@ -312,15 +328,53 @@ class Daemon:
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
 
-    async def reload_config(self):
+    def read_profile_file(self):
+        """Worker thread: the capped bytes and their SHA-256, or None if missing."""
         try:
-            config = self.store.read()
+            data = read_capped_bytes(self.store.path, self.store.MAX_BYTES)
+        except FileNotFoundError:
+            return None, 'missing'
+        return data, hashlib.sha256(data).hexdigest()
+
+    async def read_changed_config(self):
+        """The configuration if the profile file changed since it was last read, else None."""
+        now = self.clock()
+        try:
+            stat = self.store.path.stat()
+            token = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            token = 'missing'
+        if token == self.config_token and now - self.config_checked_at < CONFIG_RECHECK_SECONDS:
+            return None
+        # Record the attempt first: a file that cannot be read or parsed is
+        # not retried until it changes or the next forced check.
+        self.config_token, self.config_checked_at = token, now
+        if token != 'missing' and stat.st_size > self.store.MAX_BYTES:
+            raise ConfigurationError('Configuration exceeds size limit')
+        data, digest = await asyncio.to_thread(self.read_profile_file)
+        if digest == self.config_digest:
+            return None
+        self.config_digest = digest
+        if data is None:
+            return Configuration()
+        return await asyncio.to_thread(parse_bytes, data, self.store.path)
+
+    async def reload_config(self):
+        async with self.publication_lock:
+            await self._reload_config()
+
+    async def _reload_config(self):
+        try:
+            config = await self.read_changed_config()
+            if config is None:
+                return
             if config.json() != self.coordinator.config.json():
                 self.validate_config(config)
                 await self.coordinator.reload(config)
             self.config_error = ''
-        except (OSError, ValueError) as error:
-            self.config_error = str(error)
+        except Exception as error:
+            # Any failure is a configuration error; the watch task never dies.
+            self.config_error = str(error) or type(error).__name__
             self.startup_pending.clear()
             self.requested.clear()
             for session in self.sessions.values():
