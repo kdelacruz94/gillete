@@ -122,10 +122,19 @@ def fake_systemd_run(tmp_path):
     return runner
 
 
+def reachable_manager(tmp_path, monkeypatch):
+    """A runtime directory holding the user service manager's private socket path."""
+    runtime = tmp_path / 'runtime'
+    (runtime / 'systemd').mkdir(parents=True)
+    (runtime / 'systemd/private').touch()
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+    return runtime
+
+
 def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp_path, monkeypatch):
     runner = fake_systemd_run(tmp_path)
     monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
-    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/nonexistent/test-bus')
+    reachable_manager(tmp_path, monkeypatch)
     script = tmp_path / 'record.py'
     script.write_text('import json,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n')
     output = tmp_path / 'argv.json'
@@ -144,7 +153,7 @@ def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp
 def test_desktop_launch_runs_gio_in_its_own_transient_scope(tmp_path, monkeypatch):
     runner = fake_systemd_run(tmp_path)
     monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
-    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/nonexistent/test-bus')
+    reachable_manager(tmp_path, monkeypatch)
     desktop = tmp_path / 'example.desktop'
     monkeypatch.setattr(applications, 'desktop_application',
                         lambda identifier: SimpleNamespace(get_filename=lambda: str(desktop)))
@@ -158,12 +167,15 @@ def test_desktop_launch_runs_gio_in_its_own_transient_scope(tmp_path, monkeypatc
 def test_argv_launch_spawns_directly_without_a_reachable_systemd_run(tmp_path, monkeypatch):
     action = Action('launch', argv=('/usr/bin/true', 'one'))
     runner = fake_systemd_run(tmp_path)
-    monkeypatch.delenv('DBUS_SESSION_BUS_ADDRESS', raising=False)
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'runtime'))
     monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
-    assert launch_command(action) == action.argv  # No user bus to reach the service manager.
+    assert launch_command(action) == action.argv  # No service manager for this runtime directory.
+    # A session bus the manager is not on (dbus-run-session) does not reach it either.
     (tmp_path / 'runtime').mkdir()
     (tmp_path / 'runtime/bus').touch()
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', f'unix:path={tmp_path / "runtime/bus"}')
+    assert launch_command(action) == action.argv
+    reachable_manager(tmp_path, monkeypatch)
     assert launch_command(action)[:5] == (str(runner), '--user', '--scope', '--collect', '--')
     monkeypatch.setattr(applications.shutil, 'which', lambda name: None)
     assert launch_command(action) == action.argv

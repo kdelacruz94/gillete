@@ -49,10 +49,15 @@ def desktop_application(identifier):
 
 
 def scope_runner():
-    """systemd-run when it can reach this user's service manager, otherwise None."""
+    """systemd-run when it can reach this user's service manager, otherwise None.
+
+    `systemd-run --user` reaches the manager through its private socket. A
+    session bus alone is not enough: under dbus-run-session, or any bus the
+    manager is not on, every launch would fail instead of running directly.
+    """
     runner = shutil.which('systemd-run')
     runtime = os.environ.get('XDG_RUNTIME_DIR')
-    if runner and (os.environ.get('DBUS_SESSION_BUS_ADDRESS') or runtime and Path(runtime, 'bus').exists()):
+    if runner and runtime and Path(runtime, 'systemd/private').exists():
         return runner
     return None
 

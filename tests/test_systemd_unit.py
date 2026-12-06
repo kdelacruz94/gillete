@@ -34,6 +34,10 @@ from gillete.service import request
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The real desktop session, read when the module is imported, before
+# conftest gives each test a temporary runtime directory and no session bus:
+# this test needs the user's own service manager.
+SESSION = dict(os.environ)
 
 pytestmark = pytest.mark.skipif(os.environ.get('GILLETE_SYSTEMD_TESTS') != '1',
                                 reason='starts a throwaway systemd user unit; set GILLETE_SYSTEMD_TESTS=1 to run it')
@@ -91,7 +95,8 @@ def unit_settings():
 
 
 def systemctl(*arguments):
-    return subprocess.run(['systemctl', '--user', *arguments], text=True, capture_output=True, timeout=30)
+    return subprocess.run(['systemctl', '--user', *arguments], text=True, capture_output=True, timeout=30,
+                          env=SESSION)
 
 
 def unit_value(unit, name):
@@ -158,7 +163,7 @@ class FakeCompositor:
 def test_throwaway_unit_reaches_the_compositor_keeps_launched_programs_and_restarts():
     settings = unit_settings()
     restart_seconds = float(settings['RestartSec'].removesuffix('s'))
-    real_runtime = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    real_runtime = SESSION.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     unit = f'gillete-lifecycle-test-{uuid.uuid4().hex[:12]}.service'
     launched = []
     # A short base keeps the control socket path under the Unix socket length limit.
@@ -167,6 +172,10 @@ def test_throwaway_unit_reaches_the_compositor_keeps_launched_programs_and_resta
         runtime, tools = home / 'run', home / 'bin'
         runtime.mkdir(mode=0o700)
         tools.mkdir()
+        # systemd-run reaches the real user service manager through its private
+        # socket, to give each launched program its own scope.
+        (runtime / 'systemd').mkdir()
+        (runtime / 'systemd/private').symlink_to(Path(real_runtime) / 'systemd/private')
         compositor = FakeCompositor(runtime, tools, 'lifecycle')
         (home / 'main.py').write_text(MAIN)
         pids = home / 'launched'
@@ -175,9 +184,6 @@ def test_throwaway_unit_reaches_the_compositor_keeps_launched_programs_and_resta
             'XDG_CACHE_HOME': str(home / '.cache'), 'XDG_RUNTIME_DIR': str(runtime),
             'HYPRLAND_INSTANCE_SIGNATURE': '', 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}',
             'PYTHONPATH': str(ROOT / 'src'),
-            # The runtime directory is private to the test, so name the real user bus
-            # that systemd-run needs to create each launched program's scope.
-            'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS', f'unix:path={real_runtime}/bus'),
         }
         command = ['systemd-run', '--user', '--unit', unit, '--collect', '--quiet',
                    *(f'--property={key}={value}' for key, value in settings.items()),
@@ -185,7 +191,7 @@ def test_throwaway_unit_reaches_the_compositor_keeps_launched_programs_and_resta
                    '--', sys.executable, str(home / 'main.py'), str(pids)]
         control = runtime / 'gillete/control.sock'
         try:
-            subprocess.run(command, check=True, timeout=30)
+            subprocess.run(command, check=True, timeout=30, env=SESSION)
             wait_for(lambda: compositor_ready(control), 20, 'The daemon never reported the compositor ready')
             assert ['-i', 'lifecycle', '-j', 'activewindow'] in compositor.calls()
 
