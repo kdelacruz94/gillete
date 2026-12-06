@@ -336,8 +336,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.stop_button.setEnabled(state is not None)
         for tab in self.mice.values():
             tab.refresh_status()
-        if self.pages.currentWidget() is self.profiles_page:
-            self.profiles_page.refresh()
+        # Only the in-use markers change; rebuilding the page every second
+        # would reset its scroll position, open lists and focus.
+        self.profiles_page.update_in_use()
         self.show_states(state)
 
     def show_states(self, state):
@@ -450,8 +451,23 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         elif self.tray is not None and self.tray.isVisible():
             self.hide()
             event.ignore()
+        elif not self.confirm_quit():
+            event.ignore()
         else:
             super().closeEvent(event)
+
+    def confirm_quit(self):
+        """Ask about unsaved window rules; False keeps the window open."""
+        page = self.profiles_page
+        if not page.rules_dirty():
+            return True
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, 'Save rule changes?',
+                                      'The window rules have changes that are not saved.',
+                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+        if answer == buttons.Save:
+            return page.save_rules()
+        return answer == buttons.Discard
 
 
 def choose(combo, model):

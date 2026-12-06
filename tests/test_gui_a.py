@@ -862,3 +862,102 @@ def test_focused_buttons_look_different(app, isolated):
         assert listing.grab().toImage() != plain
     finally:
         close(window)
+
+
+def test_service_updates_mark_profiles_in_use_without_rebuilding_the_page(app, isolated):
+    profiles = [everyday(), *(Profile(f'p{i}', f'Profile {i:02}') for i in range(40))]
+    window, _, _ = open_window(isolated, config_with(*profiles))
+    try:
+        shown(window)
+        window.show_tab('profiles')
+        page = window.profiles_page
+        bar = page.list.verticalScrollBar()
+        assert wait_for(lambda: bar.maximum() > 0)
+        bar.setValue(bar.maximum() // 2)
+        position, first = bar.value(), page.list.item(0)
+        combo = page.defaults[V2]
+        combo.showPopup()
+        assert combo.view().isVisible()
+        window.service.last = status('p3')
+        window.service_status(window.service.last)
+        assert bar.value() == position and page.list.item(0) is first
+        assert combo.view().isVisible()
+        marked = page.list.item(4)
+        assert marked.text() == 'Profile 03    ● V2 ● V3' and 'Naga V2 HyperSpeed' in marked.toolTip()
+        window.service.last = status('default')
+        window.service_status(window.service.last)
+        assert marked.text() == 'Profile 03' and marked.toolTip() == ''
+        assert page.list.item(0).text().endswith('● V2 ● V3') and bar.value() == position
+        combo.hidePopup()
+    finally:
+        close(window)
+
+
+def quit_recorder(monkeypatch):
+    from types import SimpleNamespace
+    from gillete import gui_tray
+    quits = []
+    monkeypatch.setattr(gui_tray, 'QApplication', SimpleNamespace(instance=lambda: SimpleNamespace(quit=lambda: quits.append(1))))
+    return quits
+
+
+def answer_rule_question(monkeypatch, button):
+    asked = []
+
+    def question(parent, title, *args):
+        asked.append(title)
+        return button
+    monkeypatch.setattr(QMessageBox, 'question', question)
+    return asked
+
+
+@pytest.mark.parametrize('draft', ['changed', 'invalid'])
+def test_quitting_with_unsaved_rule_edits_asks_first(app, isolated, monkeypatch, draft):
+    rules = [Rule('default', app_class='firefox')]
+    window, store, _ = open_window(isolated, config_with(everyday(), rules=rules))
+    quits = quit_recorder(monkeypatch)
+    try:
+        page = window.profiles_page
+        asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Cancel)
+        window.request_quit()
+        assert asked == [] and quits == [1] and not page.unsaved.isVisibleTo(page)
+        quits.clear()
+        if draft == 'changed':
+            page.rules.item(0, 1).setText('code')
+        else:
+            page.add_rule()  # A blank rule cannot be saved as it is.
+        assert page.rules_dirty() and page.unsaved.isVisibleTo(page)
+        window.request_quit()
+        assert asked == ['Save rule changes?'] and quits == []
+        asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Discard)
+        window.request_quit()
+        assert asked == ['Save rule changes?'] and quits == [1]
+        quits.clear()
+        asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Save)
+        warnings = []
+        monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+        window.request_quit()
+        if draft == 'changed':
+            assert quits == [1] and store.read().rules == [Rule('default', app_class='code')]
+            assert not page.rules_dirty()
+        else:
+            assert quits == [] and warnings and store.read().rules == rules  # A failed save cancels the quit.
+    finally:
+        close(window)
+
+
+def test_closing_without_a_tray_asks_about_unsaved_rule_edits(app, isolated, monkeypatch):
+    window, _, _ = open_window(isolated, config_with(everyday(), rules=[Rule('default', app_class='firefox')]))
+    try:
+        shown(window)
+        if window.tray is not None:
+            window.tray.hide()  # As on a desktop without a system tray.
+        window.profiles_page.rules.item(0, 1).setText('code')
+        asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Cancel)
+        window.close()
+        assert asked == ['Save rule changes?'] and window.isVisible()
+        asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Discard)
+        window.close()
+        assert asked == ['Save rule changes?'] and not window.isVisible()
+    finally:
+        close(window)

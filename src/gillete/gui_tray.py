@@ -81,8 +81,12 @@ class TrayMenu:
         # requests live validation or interlocks a genuinely offline save.
         self.service.send('pin', model, profile=identifier)
 
+    def confirm_quit(self):
+        """Whether quitting may go ahead; a window with unsaved work asks first."""
+        return True
+
     def request_quit(self):
         if self.hardware.busy:
             QMessageBox.information(self, "Mouse operation in progress", "Wait for the current mouse operation to finish before quitting.")
-        else:
+        elif self.confirm_quit():
             QApplication.instance().quit()
