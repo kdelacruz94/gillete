@@ -426,9 +426,12 @@ class MouseTab(QWidget):
         if status is not None and not self.user_picked:
             state = status['devices'][self.model]
             if state.get('active') and state.get('profile') in window.config.profiles:
+                before = self.profile_id()
                 self.picker.blockSignals(True)
                 self.select_profile(state['profile'])
                 self.picker.blockSignals(False)
+                if self.profile_id() != before:
+                    self.customize.refresh()
         line = active_line(window.config, self.model, self.profile_id(), status)
         self.active.setText(line.text)
         self.active.setToolTip(line.text)

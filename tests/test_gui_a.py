@@ -439,3 +439,20 @@ def test_layout_a_import_saves_imported_input_actions_disabled_unless_enabled(ap
         assert not warnings and not sent
     finally:
         close(window)
+
+
+def test_customize_follows_the_profile_the_service_switches_to(app, isolated):
+    wow = Profile('wow', 'World of Warcraft', Layers(normal={'side_1': KEY('F12')}))
+    window, _, _ = open_window(isolated, config_with(everyday(), wow))
+    try:
+        tab = window.mice[V2]
+        window.service.last = status('default')
+        window.service_status(window.service.last)
+        assert tab.profile_id() == 'default' and tab.customize.stage.labels['side_1'].value == 'Ctrl+W'
+        window.service.last = status('wow')
+        window.service_status(window.service.last)
+        assert tab.picker.currentText() == 'World of Warcraft'
+        assert tab.customize.stage.labels['side_1'].value == 'F12'
+        assert tab.customize.list.rows['side_1'].text(1) == 'F12'
+    finally:
+        close(window)
