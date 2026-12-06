@@ -21,6 +21,7 @@ from .diagnostics import transport_identity
 from .emergency import EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
+from .macros import key_label
 from .model import MODELS
 
 
@@ -149,6 +150,10 @@ class Daemon:
                     await engine.cancel(preserve_pointer=False)
                 except Exception as error:
                     failures.append((engine.model, str(error) or type(error).__name__))
+                    continue
+                # Never report success while the ledger still holds a key.
+                if held := sorted({code for codes in engine.ledger.owners.values() for code in codes}):
+                    failures.append((engine.model, 'Still holding ' + ', '.join(map(key_label, held))))
         for model, reason in failures:
             # Closing the session's virtual device makes the kernel release
             # whatever this engine could not.

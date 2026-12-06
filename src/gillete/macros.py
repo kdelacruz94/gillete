@@ -16,6 +16,21 @@ class Output(Protocol):
     def relative(self, code: int, value: int) -> None: ...
 
 
+def key_label(code: int) -> str:
+    name = ecodes.KEY.get(code) or ecodes.BTN.get(code) or str(code)
+    return name[0] if isinstance(name, (list, tuple)) else name
+
+
+class ReleaseFailed(RuntimeError):
+    """Generated keys are still down because their key-up could not be written."""
+
+    def __init__(self, codes, cause: BaseException):
+        self.codes = tuple(codes)
+        self.cause = cause
+        names = ', '.join(key_label(code) for code in self.codes)
+        super().__init__(f'Could not release {names}: {str(cause) or type(cause).__name__}')
+
+
 class KeyLedger:
     def __init__(self, output: Output):
         self.output = output
@@ -25,10 +40,14 @@ class KeyLedger:
     def down(self, owner: str, code: int):
         if code in self.owners.get(owner, ()):
             return
-        if not self.holders[code]:
-            self.output.key(code, 1)
+        first = not self.holders[code]
+        # Own the key before writing it: a key-down whose EV_KEY write or SYN
+        # fails may still have reached the kernel, so it must be released
+        # later. A key-up for a down that never arrived is harmless.
         self.owners.setdefault(owner, []).append(code)
         self.holders[code].add(owner)
+        if first:
+            self.output.key(code, 1)
 
     def up(self, owner: str, code: int):
         if code not in self.owners.get(owner, ()):
@@ -43,12 +62,27 @@ class KeyLedger:
             del self.owners[owner]
 
     def release(self, owner: str):
+        """Release every key the owner holds; a failed key-up stays owned."""
+        failed, cause = [], None
         for code in list(reversed(self.owners.get(owner, []))):
-            self.up(owner, code)
+            try:
+                self.up(owner, code)
+            except Exception as error:
+                failed.append(code)
+                cause = cause or error
+        if failed:
+            raise ReleaseFailed(failed, cause)
 
     def release_all(self):
+        failed, cause = [], None
         for owner in list(self.owners):
-            self.release(owner)
+            try:
+                self.release(owner)
+            except ReleaseFailed as error:
+                failed.extend(error.codes)
+                cause = cause or error.cause
+        if failed:
+            raise ReleaseFailed(sorted(set(failed)), cause)
 
 
 class MacroRunner:
@@ -56,6 +90,9 @@ class MacroRunner:
         self.ledger = ledger
         self.jobs: dict[str, asyncio.Task] = {}
         self.errors: list[str] = []
+        # Owners whose job ended while their final key-up failed. Their keys
+        # stay in the ledger until a later cancel releases them.
+        self.orphans: set[str] = set()
 
     def running(self, owner: str) -> bool:
         return owner in self.jobs and not self.jobs[owner].done()
@@ -71,6 +108,8 @@ class MacroRunner:
     def _finished(self, owner: str, task: asyncio.Task):
         if self.jobs.get(owner) is task:
             self.jobs.pop(owner, None)
+        if owner in self.ledger.owners:
+            self.orphans.add(owner)
         if not task.cancelled() and (error := task.exception()) is not None:
             self.errors.append(f"{owner}: {error}")
             self.errors[:] = self.errors[-100:]
@@ -86,15 +125,33 @@ class MacroRunner:
             except Exception:
                 # The done callback records failures; still release this job's keys.
                 pass
-        self.ledger.release(owner)
+        try:
+            self.ledger.release(owner)
+        except ReleaseFailed:
+            self.orphans.add(owner)
+            raise
+        self.orphans.discard(owner)
 
     async def cancel_all(self):
+        """Stop every job and release every key a macro or turbo still holds.
+
+        Orphaned owners (a job that ended while its key-up failed) are retried
+        too. Physical press owners are never touched here.
+        """
         # Signal every job first; awaiting one must not leave siblings running.
         owners = list(self.jobs)
+        owners.extend(sorted(self.orphans - set(owners)))
         for task in list(self.jobs.values()):
             task.cancel()
+        failed, cause = [], None
         for owner in owners:
-            await self.cancel(owner)
+            try:
+                await self.cancel(owner)
+            except ReleaseFailed as error:
+                failed.extend(error.codes)
+                cause = cause or error.cause
+        if failed:
+            raise ReleaseFailed(failed, cause)
 
     async def _step(self, owner: str, step: Step):
         if step.kind == "down":

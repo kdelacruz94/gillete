@@ -434,3 +434,71 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
         keys = [value for kind, code, value in session.output.events if kind == 'key' and code == E.KEY_1]
         assert keys and keys[::2] == [1] * (len(keys) // 2) and keys[1::2] == [0] * (len(keys) // 2)
     asyncio.run(check())
+
+
+def test_uinput_key_whose_syn_fails_stays_owned_until_stop_all_releases_it(tmp_path):
+    from gillete.runtime import UInputOutput
+    from gillete.service import Daemon
+    from gillete.profiles import ProfileStore
+    class FakeUInput:
+        def __init__(self):
+            self.events, self.fail_syn = [], False
+        def write(self, kind, code, value):
+            self.events.append((kind, code, value))
+        def syn(self):
+            if self.fail_syn:
+                raise OSError('syn failed')
+            self.events.append('syn')
+    async def check():
+        output = UInputOutput.__new__(UInputOutput)
+        output.device, output.closed = FakeUInput(), False
+        profile = Profile('default', 'Default', Layers(normal={'side_1': Action('keys', keys=('KEY_A',))}))
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.config.profiles['default'] = profile
+        engine = Engine(MODELS[0], profile, KeyLedger(output))
+        await daemon.coordinator.attach('test', engine)
+        output.device.fail_syn = True
+        with pytest.raises(OSError, match='syn failed'):
+            await engine.press('side_1')
+        assert output.device.events == [(E.EV_KEY, E.KEY_A, 1)]
+        assert set(engine.ledger.holders) == {E.KEY_A}
+        output.device.fail_syn = False
+        await daemon.command({'command': 'stop-actions'})
+        assert output.device.events[-2:] == [(E.EV_KEY, E.KEY_A, 0), 'syn']
+        assert not engine.ledger.owners and not engine.ledger.holders
+        await daemon.coordinator.detach('test')
+    asyncio.run(check())
+
+
+def test_focus_change_releases_an_orphaned_macro_but_keeps_a_native_drag(tmp_path):
+    from gillete.model import Step
+    class FlakyOutput(RecordingOutput):
+        fail_up = False
+        def key(self, code, value):
+            if value == 0 and self.fail_up:
+                raise OSError('uinput write failed')
+            super().key(code, value)
+    async def check():
+        profile = Profile('default', 'Default', Layers(normal={'side_1': Action('macro', playback='once', steps=(
+            Step('down', key='KEY_LEFTCTRL'), Step('wait', milliseconds=10), Step('up', key='KEY_LEFTCTRL')))}))
+        coordinator = ProfileCoordinator(Configuration(profiles={'default': profile}))
+        output = FlakyOutput()
+        engine = Engine(MODELS[0], profile, KeyLedger(output),
+                        stored={('left_click', False): Action('keys', keys=('BTN_LEFT',))})
+        await coordinator.attach('test', engine)
+        await coordinator.focus_changed(Window('0x1', 'first'))
+        await engine.press('left_click')
+        await engine.press('side_1')
+        await engine.release('side_1')
+        output.fail_up = True
+        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values(), return_exceptions=True), 1)
+        await asyncio.sleep(0)
+        assert engine.macros.orphans and set(engine.ledger.holders) == {E.BTN_LEFT, E.KEY_LEFTCTRL}
+        output.fail_up = False
+        assert await coordinator.focus_changed(Window('0x2', 'second'))
+        assert ('key', E.KEY_LEFTCTRL, 0) in output.events
+        assert set(engine.ledger.holders) == {E.BTN_LEFT} and 'left_click' in engine.pressed
+        assert not engine.macros.orphans
+        await coordinator.detach('test')
+        assert not engine.ledger.holders
+    asyncio.run(check())
