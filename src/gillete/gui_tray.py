@@ -72,7 +72,7 @@ class TrayMenu:
         menu.addSeparator()
         if self.service.last is None:
             menu.addAction('Start background service', self.service.start_service)
-        stop = menu.addAction('Stop all software actions', lambda: self.service.send('stop-actions'))
+        stop = menu.addAction('Stop all software actions', self.service.stop_actions)
         stop.setEnabled(self.service.last is not None)
         menu.addAction('Quit editor', self.request_quit)
 

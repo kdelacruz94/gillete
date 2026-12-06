@@ -62,6 +62,7 @@ def open_window(path, config, images=None):
     window.service.timer.stop()
     sent = []
     window.service.send = lambda *args, **kwargs: sent.append((args, kwargs))
+    window.service.stop_actions = lambda: sent.append((('stop-actions',), {'own_request': True}))
     return window, store, sent
 
 
@@ -283,7 +284,7 @@ def test_pin_and_automatic_links_send_the_service_pin_command(app, isolated):
         tab.pin_link.click()
         assert sent[-1] == (('pin', V2), {'profile': None})
         window.stop_button.click()
-        assert sent[-1] == (('stop-actions',), {})
+        assert sent[-1] == (('stop-actions',), {'own_request': True})
     finally:
         close(window)
 
@@ -663,3 +664,79 @@ def test_settings_editor_title_names_the_mouse(app):
         assert dialog.windowTitle() == 'Naga V3 Pro DPI and polling rate'
     finally:
         shiboken6.delete(dialog)
+
+
+def real_service(window, monkeypatch, request):
+    """Undo open_window's recorders and answer service requests with a fake."""
+    from gillete import gui_service
+    del window.service.send
+    del window.service.stop_actions
+    monkeypatch.setattr(gui_service, 'request', request)
+
+
+def wait_for(predicate):
+    import time
+    deadline = time.monotonic() + 3
+    while not predicate() and time.monotonic() < deadline:
+        QTest.qWait(5)
+    return predicate()
+
+
+def test_a_refused_enable_request_shows_its_error_in_the_window(app, isolated, monkeypatch):
+    from gillete.service import DesktopNotReady
+
+    async def request(command, **kwargs):
+        raise DesktopNotReady('Desktop monitoring changed while enabling the mouse; try again when ready')
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        real_service(window, monkeypatch, request)
+        window.service.last = idle()
+        window.service_status(window.service.last)
+        window.mice[V2].take_over.click()
+        assert wait_for(lambda: window.service.job is None)
+        assert window.toast.isVisibleTo(window)
+        assert window.toast.message.text() == ('Taking over the mouse failed: Desktop monitoring changed while '
+                                               'enabling the mouse; try again when ready')
+    finally:
+        close(window)
+
+
+def test_stop_all_is_sent_at_once_while_another_request_waits(app, isolated, monkeypatch):
+    import threading
+    release, calls = threading.Event(), []
+
+    async def request(command, **kwargs):
+        calls.append(command)
+        if command == 'enable':
+            assert release.wait(3)
+        return status()
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        real_service(window, monkeypatch, request)
+        window.service.last = status()
+        window.service_status(window.service.last)
+        window.service.send('enable', V2)
+        assert wait_for(lambda: calls == ['enable'])
+        window.stop_button.click()
+        assert wait_for(lambda: window.toast.message.text() == 'Stopped every running action')
+        assert calls == ['enable', 'stop-actions'] and window.service.job is not None
+        release.set()
+        assert wait_for(lambda: window.service.job is None and not window.service.stop_jobs)
+    finally:
+        release.set()
+        close(window)
+
+
+def test_stop_all_with_a_failing_reply_shows_the_error_not_success(app, isolated, monkeypatch):
+    async def request(command, **kwargs):
+        raise RuntimeError('Could not release a held key')
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        real_service(window, monkeypatch, request)
+        window.service.last = status()
+        window.service_status(window.service.last)
+        window.stop_button.click()
+        assert wait_for(lambda: not window.service.stop_jobs)
+        assert window.toast.message.text() == 'Stop all failed: Could not release a held key'
+    finally:
+        close(window)

@@ -43,6 +43,8 @@ TABS = ((MODELS[0], MODEL_NAMES[MODELS[0]]), (MODELS[1], MODEL_NAMES[MODELS[1]])
         ('profiles', 'Profiles'), ('macros', 'Macros'), ('settings', 'Settings'))
 DISCOVERY_MS = 10_000
 LEVEL_WORDS = {'active': 'on', 'paused': 'waiting', 'off': 'off', 'error': 'error'}
+COMMAND_NAMES = {'enable': 'Taking over the mouse', 'disable': 'Handing back the mouse', 'pin': 'Choosing the profile',
+                 'stop-actions': 'Stop all', 'shutdown': 'Stopping the service', 'ensure-service': 'Starting the service'}
 
 
 class LayoutAWindow(TrayMenu, QMainWindow):
@@ -68,6 +70,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.service = ServicePanel(self.store)
         self.service.updated.connect(self.service_status)
         self.service.command_finished.connect(self.service_command_finished)
+        self.service.command_failed.connect(self.service_command_failed)
         self.startup = StartupPanel(self.store)
         self.startup.saved.connect(lambda: self.service_command_finished('pin', None))
         root = QWidget()
@@ -325,8 +328,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     # ---- service -----------------------------------------------------------------------------
     def stop_all(self):
-        self.service.send('stop-actions')
-        self.toast.show_message('Stopped every running action')
+        # Its own request, so it never waits behind another; the toast follows the reply.
+        self.service.stop_actions()
 
     def service_status(self, state):
         self.diagnostics.set_service_state(state, self.service.last_error)
@@ -355,7 +358,13 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                                                           states[model].headline))
             self.tray.setToolTip('Gillete: ' + ('; '.join(lines) if state else 'service not running'))
 
+    def service_command_failed(self, command, error):
+        what = COMMAND_NAMES.get(command, command or 'Request')
+        self.toast.show_message(f'{what} failed: {error}')
+
     def service_command_finished(self, command, _data):
+        if command == 'stop-actions':
+            self.toast.show_message('Stopped every running action')
         if command == 'pin':
             try:
                 self.config = self.store.read()
