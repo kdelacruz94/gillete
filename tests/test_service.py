@@ -470,3 +470,43 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
             for sig in (signal.SIGINT, signal.SIGTERM):
                 asyncio.get_running_loop().remove_signal_handler(sig)
     asyncio.run(check())
+
+
+def test_second_daemon_leaves_the_running_service_shortcut_and_receipt_alone(tmp_path):
+    import fcntl
+    import os
+    async def check():
+        bindings = []
+        calls = []
+        async def hyprctl(*args):
+            calls.append(args)
+            if args == ('-j', 'binds'):
+                return json.dumps(bindings)
+            if args[1].startswith('hl.bind('):
+                bindings.append({'key': 'Pause', 'modmask': 12, 'description': running.description,
+                                 'dispatcher': 'HL.Dispatcher(exec_cmd)', 'arg': '179'})
+            elif args[1].startswith('hl.unbind('):
+                bindings.clear()
+            return 'ok\n'
+        receipt = tmp_path / 'emergency.json'
+        running = EmergencyShortcut(SimpleNamespace(signature='test'), receipt=receipt)
+        running.hyprctl = hyprctl
+        await running.install()
+        before_bindings, before_receipt = list(bindings), receipt.read_text()
+        calls.clear()
+        path = tmp_path / 'runtime/control.sock'
+        path.parent.mkdir(mode=0o700)
+        holder = os.open(path.parent / 'service.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.write_text('live socket')
+        try:
+            second = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+            second.emergency = EmergencyShortcut(SimpleNamespace(signature='test'), receipt=receipt)
+            second.emergency.hyprctl = hyprctl
+            with pytest.raises(RuntimeError, match='already running for this user; stop it first'):
+                await second.run(path)
+        finally:
+            os.close(holder)
+        assert bindings == before_bindings and receipt.read_text() == before_receipt
+        assert not calls and path.read_text() == 'live socket'
+    asyncio.run(check())

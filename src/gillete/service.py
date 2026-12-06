@@ -407,10 +407,19 @@ class Daemon:
         if path.parent.stat().st_uid != os.getuid() or path.parent.stat().st_mode & 0o077:
             raise PermissionError('Service socket directory must be owned by you with mode 0700')
         lock_fd = os.open(path.parent / 'service.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        # Only the process that owns the lock may tear anything down: the
+        # emergency receipt and socket path are shared with a running service.
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            raise RuntimeError('A Gillete service is already running for this user; stop it first') from None
+        except BaseException:
+            os.close(lock_fd)
+            raise
         jobs = []
         server = None
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             path.unlink(missing_ok=True)
             server = await asyncio.start_unix_server(self.client, str(path), limit=16385)
             os.chmod(path, 0o600)
