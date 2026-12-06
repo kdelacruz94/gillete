@@ -42,6 +42,10 @@ SAVE_LOCK_SECONDS = 2
 # after 1, 2, 4 and 8 seconds, then at the check interval.
 EMERGENCY_CHECK_SECONDS = 10
 EMERGENCY_RETRY_SECONDS = 1
+# A virtual keymap Hyprland dropped with the desktop session active is
+# retried; this many such retries within the window drop the mouse.
+KEYMAP_RETRY_LIMIT = 4
+KEYMAP_RETRY_SECONDS = 120
 
 
 class DesktopNotReady(ValueError):
@@ -77,6 +81,7 @@ class Daemon:
         self.tasks = {}
         self.errors = {}
         self.retry_at = {}
+        self.keymap_retries = {}  # model -> clock times of its recent keymap retries
         self.suspended = False
         self.sleep_monitor_ready = False
         # The desktop session can go inactive without a suspend (a console
@@ -510,7 +515,18 @@ class Daemon:
                     session.error, session.retryable = str(error) or type(error).__name__, False
                 if session.error:
                     self.errors[model] = session.error
-                    if (not session.retryable and getattr(session, 'seat_sensitive', False)
+                    if session.retryable and getattr(session, 'retry_reason', '') == 'keymap':
+                        if self.keymap_retry_exhausted(model):
+                            session.retryable = False
+                            self.errors[model] += (f' (repeated {KEYMAP_RETRY_LIMIT} times in '
+                                                   f'{KEYMAP_RETRY_SECONDS // 60} minutes)')
+                            self.requested.discard(model)
+                        else:
+                            # A Hyprland reload also clears the binds: put the
+                            # stop chord back now (the rebuilt session confirms
+                            # it again before reading input).
+                            await self.recheck_emergency()
+                    elif (not session.retryable and getattr(session, 'seat_sensitive', False)
                             and await self.seat_interrupted()):
                         self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
                     elif not session.retryable:
@@ -535,9 +551,26 @@ class Daemon:
                 self.errors[model] = 'Connect exactly one transport for this mouse' if matches else 'Mouse not connected'
                 continue
             session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(),
-                                                              self.request_pin, trace_controls=self.trace_controls)
+                                                              self.request_pin, trace_controls=self.trace_controls,
+                                                              seat_active=lambda: self.seat_active)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
+
+    def keymap_retry_exhausted(self, model):
+        """Record a keymap retry; True on the limit-th within the window."""
+        now = self.clock()
+        recent = [at for at in self.keymap_retries.get(model, ()) if now - at < KEYMAP_RETRY_SECONDS]
+        recent.append(now)
+        self.keymap_retries[model] = recent
+        return len(recent) >= KEYMAP_RETRY_LIMIT
+
+    async def recheck_emergency(self):
+        if self.emergency is None:
+            return
+        try:
+            await self.check_emergency()
+        except Exception:
+            pass  # Reported as emergency_error; admission and the watch retry it.
 
     def read_profile_file(self):
         """Worker thread: the capped bytes and their SHA-256, or None if missing."""

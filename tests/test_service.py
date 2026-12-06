@@ -424,7 +424,7 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
         ready = asyncio.Event()
         restored = []
         class Session:
-            def __init__(self, device, *_args, trace_controls=False):
+            def __init__(self, device, *_args, trace_controls=False, seat_active=None):
                 assert not trace_controls
                 self.ready = False
                 self.engine = None
@@ -970,14 +970,15 @@ def compositor(daemon, tmp_path):
     return daemon.emergency.hyprctl
 
 
-def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
-    """A real DeviceSession whose hardware is faked so run() reaches ready.
+def fake_mouse(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
+    """Fake the hardware seams so a real DeviceSession's run() reaches ready.
 
-    The stop chord lives in a fake compositor; the session confirms (and
-    binds) it before its readers start.
+    The stop chord lives in a fake compositor; each session confirms (and
+    binds) it before its readers start. make(**kwargs) builds a session and
+    the writer of its input (a datagram socket standing in for hidraw);
+    factory has the daemon's session-factory signature and records into made.
     """
     import socket
-    import threading
     import gillete.device_session as sessions
     from gillete.driver_mode import ModeLease
     from gillete.macros import RecordingOutput
@@ -1019,14 +1020,27 @@ def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None
     state = tmp_path / 'state'
     state.mkdir(exist_ok=True)
     compositor(daemon, tmp_path)
-    session = DeviceSession(device, daemon.coordinator, state, daemon.request_pin)
-    reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-    reader.setblocking(False)
-    fd = reader.detach()
-    monkeypatch.setattr(session, 'open_inputs', lambda: session.fds.update({fd: '02'}))
+    made = []
+    def make(**kwargs):
+        session = DeviceSession(device, daemon.coordinator, state, daemon.request_pin, **kwargs)
+        reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        reader.setblocking(False)
+        fd = reader.detach()
+        monkeypatch.setattr(session, 'open_inputs', lambda: session.fds.update({fd: '02'}))
+        made.append((session, writer))
+        return session, writer
+    def factory(_device, _coordinator, _state, _pin, **kwargs):
+        return make(**kwargs)[0]
+    return SimpleNamespace(device=device, Output=Output, reached=reached, make=make, factory=factory, made=made)
+
+
+def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
+    """A real DeviceSession with faked hardware (see fake_mouse), already running."""
+    mouse = fake_mouse(monkeypatch, daemon, tmp_path, model, gate=gate)
+    session, writer = mouse.make()
     daemon.sessions[model] = session
     daemon.tasks[model] = asyncio.create_task(session.run())
-    return session, writer, reached
+    return session, writer, mouse.reached
 
 
 async def until_ready(daemon, session, model=MODELS[0]):

@@ -9,11 +9,12 @@ import pytest
 from gillete import device_session as sessions, hardware, hid, service
 from gillete.compile_onboard import CONTROL_IDS
 from gillete.device_controls import Controls
-from gillete.device_session import DeviceSession, SessionInterrupted, retryable_session_error
+from gillete.device_session import DeviceSession, SessionInterrupted, retry_reason, retryable_session_error
 from gillete.devices import Device
 from gillete.hardware import Snapshot
 from gillete.focus import ProfileCoordinator
-from gillete.model import MODELS
+from gillete.keyboard_map import KeyboardLost
+from gillete.model import ConfigurationError, MODELS
 from gillete.onboard import Location
 from gillete.profiles import Configuration, ProfileStore
 from gillete.protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, checksum
@@ -192,7 +193,7 @@ def test_supervisor_retry_uses_outcome_and_waits_for_backoff_and_unambiguous_tra
         created = []
         class Session:
             ready, error = False, ''
-            def __init__(self, *_args, trace_controls=False):
+            def __init__(self, *_args, trace_controls=False, seat_active=None):
                 assert not trace_controls
                 self.stop_requested = asyncio.Event()
                 created.append(self)
@@ -345,4 +346,68 @@ def test_recovery_or_resource_failure_vetoes_retry_after_a_transient_disconnect(
             assert json.loads(journal.read_text())['status'] == 'driver-mode-active'
         if failure == 'identity': assert io.writes == [b'\3\0']
         else: assert io.mode == bytes(2)
+    asyncio.run(check())
+
+
+LOST = 'Gillete function-key map was not retained by Hyprland'
+
+
+@pytest.mark.parametrize('error, keymap_phase, seat_active, expected', [
+    (DeviceUnavailable('Mouse not connected'), False, True, 'retry'),
+    (SessionInterrupted('Mouse returned to normal mode or restarted; reconnecting'), False, True, 'retry'),
+    (sessions.UnexpectedInput('Unmapped report'), False, True, 'retry'),
+    (DeviceStatusError(1), False, True, 'retry'),
+    (DeviceStatusError(4), False, True, 'retry'),
+    (DeviceStatusError(3), False, True, ''),
+    (ProtocolError('Mouse identity changed after inspection'), False, True, ''),
+    (ProtocolError('Unexpected mouse mode; recovery requires attention'), False, True, ''),
+    (ConfigurationError('Profile cannot run on this mouse'), False, True, ''),
+    (KeyboardLost(LOST), True, True, 'keymap'),
+    (KeyboardLost(LOST), True, False, ''),  # Seat inactive: the seat pause decides instead.
+    (KeyboardLost(LOST), False, True, ''),
+    (TimeoutError(), True, True, 'keymap'),
+    (TimeoutError(), False, True, ''),
+    (RuntimeError('Virtual keyboard setup: compositor did not answer'), True, True, 'keymap'),
+    (RuntimeError('Inherited custom keymap changed; restart software control to rebuild it'), True, True, ''),
+])
+def test_session_failure_policy(error, keymap_phase, seat_active, expected):
+    assert retry_reason(error, keymap_phase=keymap_phase, seat_active=seat_active) == expected
+    assert retryable_session_error(error) is (expected == 'retry')
+
+
+def test_an_unverified_cleanup_vetoes_a_keymap_retry(tmp_path):
+    session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+    session.retryable, session.retry_reason = True, 'keymap'
+    session.cleanup_error('Session worker failed', DeviceUnavailable('gone'), allow_retry=True)
+    assert session.retryable and session.retry_reason == 'keymap'
+    session.cleanup_error('Mode recovery retained at /x', ProtocolError('recovery'), allow_retry=True)
+    assert not session.retryable and not session.retry_reason
+
+
+@pytest.mark.parametrize('phase', ['keymap watch', 'keymap preparation', 'macro verification'])
+def test_a_hyprctl_timeout_is_retried_only_inside_the_keymap_phases(tmp_path, monkeypatch, phase):
+    from test_service import fake_mouse, until
+    async def check():
+        daemon = service.Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.available = True
+        mouse = fake_mouse(monkeypatch, daemon, tmp_path)
+        async def timeout(*_args):
+            raise TimeoutError()
+        if phase == 'keymap preparation':
+            monkeypatch.setattr(mouse.Output, 'prepare_keyboard', timeout)
+        session, writer = mouse.make(seat_active=lambda: True)
+        if phase == 'macro verification':
+            monkeypatch.setattr(session, 'verify_required_macros', timeout)
+        task = asyncio.create_task(session.run())
+        try:
+            if phase == 'keymap watch':
+                await until(lambda: session.ready)
+                session.output.lost.set_exception(TimeoutError())
+            await asyncio.wait_for(task, 2)
+        finally:
+            session.stop_requested.set()
+            writer.close()
+            await asyncio.gather(task, return_exceptions=True)
+        inside = phase != 'macro verification'
+        assert session.retryable is inside and session.retry_reason == ('keymap' if inside else '')
     asyncio.run(check())

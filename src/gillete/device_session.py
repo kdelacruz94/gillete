@@ -43,10 +43,53 @@ class ButtonsHeld(SessionInterrupted):
 
 
 def retryable_session_error(error):
-    # Classify the outer failure only. A recovery/identity error must not become
-    # retryable merely because a transport timeout appears in its cause chain.
+    """Whether the failure that ended a session is retried. The whole policy:
+
+    Retried after 5 s (the mouse stays requested):
+      DeviceUnavailable               unplugged, asleep or out of range
+      SessionInterrupted              mode lost, focus monitoring lost, the
+                                      emergency stop not confirmed bound
+      UnexpectedInput                 a report outside the expected protocol
+      DeviceStatusError 1 or 4        the mouse was busy
+      reason 'keymap'                 KeyboardLost, a TimeoutError, or a failed
+                                      hyprctl call while preparing or watching
+                                      the virtual keymap, with the desktop
+                                      session active (see retry_reason). The
+                                      4th within 2 minutes drops the mouse.
+    Permanent (the mouse is dropped):
+      identity mismatch               ProtocolError: another mouse answered
+      unverified recovery             any cleanup step whose outcome is not
+                                      verified (cleanup_error vetoes a retry)
+      configuration error             ConfigurationError from the profiles
+      any other error                 other ProtocolErrors, and keymap errors
+                                      outside the keymap phases
+    A seat-sensitive failure while the desktop session is inactive is paused,
+    not dropped (the daemon's seat check).
+
+    Classify the outer failure only. A recovery/identity error must not become
+    retryable merely because a transport timeout appears in its cause chain.
+    """
     return (isinstance(error, (DeviceUnavailable, SessionInterrupted, UnexpectedInput))
             or isinstance(error, DeviceStatusError) and error.status in (1, 4))
+
+
+# KeyboardMap.hyprctl's own error prefix: a compositor call that failed.
+KEYMAP_HYPRCTL = 'Virtual keyboard setup: '
+
+
+def keymap_failure(error):
+    """A keymap failure Hyprland causes by itself, as on a config reload."""
+    return (isinstance(error, (KeyboardLost, TimeoutError))
+            or type(error) is RuntimeError and str(error).startswith(KEYMAP_HYPRCTL))
+
+
+def retry_reason(error, *, keymap_phase=False, seat_active=False):
+    """'retry', 'keymap' (retried, counted by the daemon) or '' (permanent)."""
+    if retryable_session_error(error):
+        return 'retry'
+    if keymap_phase and seat_active and keymap_failure(error):
+        return 'keymap'
+    return ''
 
 
 def seat_sensitive_error(error):
@@ -61,7 +104,8 @@ def seat_sensitive_error(error):
 
 
 class DeviceSession:
-    def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None):
+    def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None,
+                 seat_active=None):
         self.device, self.coordinator = device, coordinator
         if hardware is None and getattr(device, 'product_id', None) == 0xE7:
             from .wired_backend import Backend
@@ -72,7 +116,13 @@ class DeviceSession:
         self.ready = False
         self.error = ''
         self.retryable = True
+        self.retry_reason = ''
         self.seat_sensitive = False
+        # The daemon's seat predicate. Without one, a keymap failure is never
+        # attributed to Hyprland, so it is not retried.
+        self.seat_active = seat_active
+        # The error the keymap preparation or watch phase raised, if any.
+        self.keymap_error = None
         self.action_error = ''
         self.engine = None
         self.snapshot = None
@@ -108,6 +158,8 @@ class DeviceSession:
     def cleanup_error(self, label, error, *, allow_retry=False):
         self.error += f' {label}: {str(error) or type(error).__name__}'
         self.retryable = self.retryable and allow_retry and retryable_session_error(error)
+        if not self.retryable:
+            self.retry_reason = ''
         self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
 
     async def hardware_call(self, fn, *args, generation=None):
@@ -328,6 +380,13 @@ class DeviceSession:
             else:
                 await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target, generation=generation)
 
+    async def watch_keymap(self):
+        try:
+            await self.output.keymap.watch()
+        except Exception as error:
+            self.keymap_error = error
+            raise
+
     async def watch_held_input(self):
         # Receiver USB nodes can remain present while a wireless mouse is off.
         # Check reachability while actions/holds are active, not continuously
@@ -363,7 +422,11 @@ class DeviceSession:
                 return
             self.output = UInputOutput(f'{self.device.product_id:04x}')
             self.engine.ledger.output = self.output
-            await self.output.prepare_keyboard()
+            try:
+                await self.output.prepare_keyboard()
+            except Exception as error:
+                self.keymap_error = error
+                raise
             if self.stop_requested.is_set():
                 return
             self.io = self.open_transport()
@@ -397,7 +460,7 @@ class DeviceSession:
             tasks = [asyncio.create_task(self.process_frames(router)),
                      asyncio.create_task(self.process_controls(controls)),
                      asyncio.create_task(self.watch_held_input()),
-                     asyncio.create_task(self.output.keymap.watch()),
+                     asyncio.create_task(self.watch_keymap()),
                      asyncio.create_task(self.stop_requested.wait())]
             done, _ = await asyncio.wait([*tasks, self.failure], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -407,7 +470,10 @@ class DeviceSession:
         except Exception as error:
             primary_error = error
             self.error = str(error) or type(error).__name__
-            self.retryable = retryable_session_error(error)
+            self.retry_reason = retry_reason(
+                error, keymap_phase=error is self.keymap_error,
+                seat_active=self.seat_active is not None and self.seat_active())
+            self.retryable = bool(self.retry_reason)
             self.seat_sensitive = seat_sensitive_error(error)
         finally:
             self.ready = False
