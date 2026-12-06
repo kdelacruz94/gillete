@@ -17,7 +17,12 @@ class ProfileCoordinator:
         self.engines: dict[str, Engine] = {}
         self.available = False
         self.focus_pending = False
+        # Every focus or title event bumps focus_revision. move_revision is
+        # the focus_revision of the latest focus move (or loss of monitoring).
+        # A query result is discarded only when a move happened after it was
+        # requested; title events alone must not starve a real focus change.
         self.focus_revision = 0
+        self.move_revision = 0
         self.lock = asyncio.Lock()
 
     async def attach(self, identity: str, engine: Engine):
@@ -39,6 +44,7 @@ class ProfileCoordinator:
         # event reader keeps consuming changes while hyprctl is outstanding.
         self.focus_revision += 1
         if moved:
+            self.move_revision = self.focus_revision
             self.focus_pending = True
         async with self.lock:
             if moved:
@@ -47,7 +53,7 @@ class ProfileCoordinator:
 
     async def focus_changed(self, window: Window, *, revision=None):
         async with self.lock:
-            if revision is not None and revision != self.focus_revision:
+            if revision is not None and revision < self.move_revision:
                 return False
             moved = self.window.address != window.address or self.window.app_class != window.app_class
             boundary = moved or self.focus_pending
@@ -62,9 +68,11 @@ class ProfileCoordinator:
                     # A pin controls selection, not permission to keep a game
                     # turbo running after the user leaves its window.
                     await engine.cancel()
-            # Cancellation yields. A newer event may have invalidated this
-            # result while another engine was releasing its outputs.
-            if revision is not None and revision != self.focus_revision:
+            # Cancellation yields. A focus move may have invalidated this
+            # result while another engine was releasing its outputs. A title
+            # event alone still publishes the window; the watcher queries
+            # again for the newer title.
+            if revision is not None and revision < self.move_revision:
                 return False
             self.window = window
             self.available = True
@@ -73,6 +81,7 @@ class ProfileCoordinator:
 
     async def unavailable(self):
         self.focus_revision += 1
+        self.move_revision = self.focus_revision
         self.available = False
         self.focus_pending = True
         async with self.lock:
@@ -193,6 +202,8 @@ class HyprlandWatcher:
         Active-window events cancel before querying. Title notifications still
         refresh matching without canceling an otherwise unchanged profile.
         An Event coalesces refresh work; revisions prevent stale publication.
+        A result made stale only by title events still publishes the window
+        identity and asks for one more query to pick up the newer title.
         """
         refresh = asyncio.Event()
         refresh.set()  # Subscribe before the initial query.
@@ -227,6 +238,8 @@ class HyprlandWatcher:
                 window = await query_window(self.signature)
                 if await self.coordinator.focus_changed(window, revision=revision):
                     self.last_error = ''
+                    if revision != self.coordinator.focus_revision:
+                        refresh.set()
 
         jobs = [asyncio.create_task(events()), asyncio.create_task(queries())]
         try:

@@ -306,7 +306,7 @@ def test_cancelling_a_query_kills_and_reaps_its_subprocess(monkeypatch):
     asyncio.run(check())
 
 
-def test_new_title_event_during_profile_change_blocks_input_until_current_result(monkeypatch):
+def test_new_title_event_during_profile_change_publishes_and_the_next_result_wins(monkeypatch):
     async def check():
         config = Configuration()
         config.profiles['next'] = Profile('next', 'Next', Layers())
@@ -329,9 +329,12 @@ def test_new_title_event_during_profile_change_blocks_input_until_current_result
         invalidation = asyncio.create_task(coordinator.focus_event(moved=False))
         await asyncio.sleep(0)
         finish.set()
-        assert await publication is False
+        # A title event alone does not discard the result: the window is the
+        # same, so it is published and the watcher queries again for the title.
+        assert await publication is True
         await invalidation
-        assert coordinator.focus_pending and coordinator.window.title == 'Old title'
+        assert not coordinator.focus_pending and coordinator.window.title == 'New title'
+        assert engine.profile.id == 'next'
         assert await coordinator.focus_changed(Window('0x1', 'app', 'Latest title'), revision=coordinator.focus_revision)
         assert engine.profile.id == 'default' and not coordinator.focus_pending
         await coordinator.detach('mouse')
@@ -420,4 +423,53 @@ def test_focus_event_cancels_turbo_before_a_delayed_window_query_returns(monkeyp
             finish_query.set()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(check())
+
+
+def test_focus_move_settles_while_another_window_retitles_faster_than_the_query(monkeypatch):
+    # A title event every 16 ms and a 20 ms hyprctl round trip used to discard
+    # every result, leaving focus_pending set and every press swallowed.
+    async def check():
+        coordinator = focus.ProfileCoordinator(Configuration())
+        reader = EventReader()
+        watcher = focus.HyprlandWatcher(coordinator, signature='test')
+        current = [Window('0x1', 'first')]
+        calls = 0
+        async def query(_signature):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                await asyncio.sleep(.02)
+            return current[0]
+        monkeypatch.setattr(focus, 'query_window', query)
+        async def retitle():
+            count = 0
+            while True:
+                count += 1
+                reader.feed_data(b'windowtitlev2>>3,progress %d\n' % count)
+                await asyncio.sleep(.016)
+        task = asyncio.create_task(watcher.monitor(reader))
+        titles = None
+        try:
+            async with asyncio.timeout(1):
+                while coordinator.window.address != '0x1' or coordinator.focus_pending:
+                    await asyncio.sleep(0)
+            titles = asyncio.create_task(retitle())
+            await asyncio.sleep(.05)
+            current[0] = Window('0x2', 'second')
+            before = calls
+            reader.feed_data(b'activewindowv2>>2\n')
+            async with asyncio.timeout(1):
+                while not coordinator.focus_pending:
+                    await asyncio.sleep(0)
+                while coordinator.focus_pending:
+                    await asyncio.sleep(0)
+            assert coordinator.window.address == '0x2'
+            # The query in flight at the move is discarded; the next one settles.
+            assert calls - before <= 2
+        finally:
+            if titles is not None:
+                titles.cancel()
+            task.cancel()
+            await asyncio.gather(task, *([titles] if titles else []), return_exceptions=True)
     asyncio.run(check())
