@@ -25,6 +25,9 @@ from .model import MODELS
 
 
 SEAT_GRACE_SECONDS = 15
+# How long a disable request waits for the session's cleanup before replying.
+# The cleanup itself keeps running under the supervisor.
+DISABLE_REPLY_SECONDS = 10
 
 
 class DesktopNotReady(ValueError):
@@ -110,16 +113,55 @@ class Daemon:
                                        and self.sessions[model].engine is not None
                                        and self.sessions[model].input_trace is not None else {})} for model in MODELS}}
 
-    async def command(self, data):
-        # Serialize enable/disable and shortcut ownership across local clients.
-        async with self.command_lock:
-            return await self._command(data)
-
-    async def _command(self, data):
+    def check_request(self, data):
         if not isinstance(data, dict) or set(data) - {'command', 'model', 'profile', 'config_path'}:
             raise ValueError('Invalid service request')
         if data.get('config_path') is not None and data['config_path'] != str(self.store.path.resolve()):
             raise ValueError('A service using a different profile file is already running; stop it before switching configurations')
+
+    async def command(self, data):
+        self.check_request(data)
+        command = data.get('command')
+        # Status and the emergency stop must answer while an enable or
+        # disable is waiting on a slow mouse, so they never queue for it.
+        if command == 'status':
+            return self.status()
+        if command == 'shutdown':
+            self.startup_pending.clear()
+            self.shutdown.set()
+            return self.status()
+        if command == 'stop-actions':
+            if self.shutdown.is_set():
+                raise ValueError('The service is shutting down')
+            await self.stop_actions()
+            return self.status()
+        # Serialize enable/disable and shortcut ownership across local clients.
+        async with self.command_lock:
+            return await self._command(data)
+
+    async def stop_actions(self):
+        """Cancel every engine's generated output, even if one of them fails."""
+        self.startup_pending.clear()
+        failures = []
+        async with self.coordinator.lock:
+            for engine in list(self.coordinator.engines.values()):
+                try:
+                    await engine.cancel(preserve_pointer=False)
+                except Exception as error:
+                    failures.append((engine.model, str(error) or type(error).__name__))
+        for model, reason in failures:
+            # Closing the session's virtual device makes the kernel release
+            # whatever this engine could not.
+            session = self.sessions.get(model)
+            if session is not None:
+                session.action_error = 'Stop all failed: ' + reason
+                session.stop_requested.set()
+        if failures:
+            raise RuntimeError('Stop all could not release ' + '; '.join(
+                f'{model}: {reason}' for model, reason in failures))
+
+    async def _command(self, data):
+        self.check_request(data)
         command, model = data.get('command'), data.get('model')
         if command == 'status':
             return self.status()
@@ -151,7 +193,12 @@ class Daemon:
             self.requested.discard(model)
             if model in self.sessions:
                 self.sessions[model].stop_requested.set()
-                await self.tasks[model]
+                try:
+                    # Bound the reply, not the cleanup: the supervisor still
+                    # collects the session once it has restored the mouse.
+                    await asyncio.wait_for(asyncio.shield(self.tasks[model]), DISABLE_REPLY_SECONDS)
+                except TimeoutError:
+                    raise RuntimeError('Mouse is still shutting down') from None
         elif command in {'pin', 'select-profile'}:
             if command == 'pin' and not isinstance(data.get('profile'), str):
                 raise ValueError('Choose a profile or the legacy automatic selector')
@@ -159,10 +206,7 @@ class Daemon:
             if command == 'pin' and identifier == 'automatic': identifier = None
             await self.pin(model, identifier)
         elif command == 'stop-actions':
-            self.startup_pending.clear()
-            async with self.coordinator.lock:
-                for engine in self.coordinator.engines.values():
-                    await engine.cancel(preserve_pointer=False)
+            await self.stop_actions()
         elif command == 'shutdown':
             self.startup_pending.clear()
             self.shutdown.set()

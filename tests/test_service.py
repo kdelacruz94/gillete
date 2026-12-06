@@ -510,3 +510,112 @@ def test_second_daemon_leaves_the_running_service_shortcut_and_receipt_alone(tmp
         assert bindings == before_bindings and receipt.read_text() == before_receipt
         assert not calls and path.read_text() == 'live socket'
     asyncio.run(check())
+
+
+def turbo_engine(model):
+    from gillete.engine import Engine
+    from gillete.macros import KeyLedger, RecordingOutput
+    from gillete.model import Action, Layers, Profile
+    profile = Profile('default', 'Default', Layers(normal={
+        'side_1': Action('turbo', keys=('KEY_1',), playback='toggle', press_ms=500, interval_ms=1000)}))
+    return Engine(model, profile, KeyLedger(RecordingOutput())), profile
+
+
+class StuckSession:
+    """A session whose cleanup waits until the test lets it finish."""
+    def __init__(self, finish):
+        self.ready, self.engine, self.error, self.retryable = True, None, '', True
+        self.action_error = ''
+        self.stop_requested = asyncio.Event()
+        self.finish = finish
+        self.restored = False
+
+    async def run(self):
+        await self.stop_requested.wait()
+        self.ready = False
+        await self.finish.wait()
+        self.restored = True
+
+
+def test_status_and_stop_actions_answer_while_a_disable_waits_on_a_stuck_session(tmp_path):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        engine, profile = turbo_engine(MODELS[0])
+        daemon.coordinator.config.profiles['default'] = profile
+        await daemon.coordinator.attach('test', engine)
+        finish = asyncio.Event()
+        session = StuckSession(finish)
+        daemon.sessions[MODELS[1]] = session
+        daemon.tasks[MODELS[1]] = asyncio.create_task(session.run())
+        daemon.requested.add(MODELS[1])
+        await engine.press('side_1')
+        await engine.release('side_1')
+        await asyncio.sleep(0)
+        assert engine.macros.jobs and engine.ledger.holders
+        disable = asyncio.create_task(daemon.command({'command': 'disable', 'model': MODELS[1]}))
+        await asyncio.sleep(0)
+        assert daemon.command_lock.locked() and not disable.done()
+        state = await asyncio.wait_for(daemon.command({'command': 'status'}), .1)
+        assert not state['devices'][MODELS[1]]['requested']
+        await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
+        assert not engine.macros.jobs and not engine.ledger.holders
+        assert not disable.done()
+        finish.set()
+        await asyncio.wait_for(disable, 1)
+        assert session.restored
+        await daemon.coordinator.detach('test')
+    asyncio.run(check())
+
+
+def test_disable_on_a_slow_session_replies_after_the_timeout_and_cleanup_still_finishes(tmp_path, monkeypatch):
+    import gillete.service as services
+    assert services.DISABLE_REPLY_SECONDS == 10
+    # Fake clock: shorten the reply wait instead of sleeping ten seconds.
+    monkeypatch.setattr(services, 'DISABLE_REPLY_SECONDS', .05)
+    monkeypatch.setattr(services, 'discover', lambda: [])
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        finish = asyncio.Event()
+        session = StuckSession(finish)
+        daemon.sessions[MODELS[0]] = session
+        daemon.tasks[MODELS[0]] = asyncio.create_task(session.run())
+        daemon.requested.add(MODELS[0])
+        with pytest.raises(RuntimeError, match='Mouse is still shutting down'):
+            await daemon.command({'command': 'disable', 'model': MODELS[0]})
+        assert not daemon.command_lock.locked() and not daemon.tasks[MODELS[0]].done()
+        finish.set()
+        await asyncio.wait_for(asyncio.shield(daemon.tasks[MODELS[0]]), 1)
+        assert session.restored
+        await daemon.supervise_once()
+        assert MODELS[0] not in daemon.sessions and MODELS[0] not in daemon.requested
+        assert not daemon.status()['devices'][MODELS[0]]['error']
+    asyncio.run(check())
+
+
+def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        broken, profile = turbo_engine(MODELS[0])
+        working, _ = turbo_engine(MODELS[1])
+        daemon.coordinator.config.profiles['default'] = profile
+        await daemon.coordinator.attach('first', broken)
+        await daemon.coordinator.attach('second', working)
+        async def fail(**_kwargs): raise RuntimeError('output write failed')
+        broken.cancel = fail
+        sessions = {model: SimpleNamespace(stop_requested=asyncio.Event(), action_error='') for model in MODELS}
+        daemon.sessions.update(sessions)
+        await working.press('side_1')
+        await working.release('side_1')
+        await asyncio.sleep(0)
+        assert working.macros.jobs
+        with pytest.raises(RuntimeError, match=f'{MODELS[0]}: output write failed') as raised:
+            await daemon.command({'command': 'stop-actions'})
+        assert MODELS[1] not in str(raised.value)
+        assert not working.macros.jobs and not working.ledger.holders
+        assert sessions[MODELS[0]].stop_requested.is_set() and 'output write failed' in sessions[MODELS[0]].action_error
+        assert not sessions[MODELS[1]].stop_requested.is_set() and not sessions[MODELS[1]].action_error
+        daemon.sessions.clear()
+        del broken.cancel
+        await daemon.coordinator.detach('first')
+        await daemon.coordinator.detach('second')
+    asyncio.run(check())
