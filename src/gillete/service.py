@@ -15,7 +15,7 @@ import socket
 import struct
 import time
 
-from .device_session import DeviceSession
+from .device_session import DeviceSession, recover_device_mode
 from .devices import discover
 from .diagnostics import transport_identity
 from .emergency import EmergencyShortcut
@@ -25,6 +25,7 @@ from .model import MODELS
 
 
 SEAT_GRACE_SECONDS = 15
+MODE_RECOVERY_BACKOFF = 30
 
 
 class DesktopNotReady(ValueError):
@@ -49,6 +50,10 @@ class Daemon:
         self.tasks = {}
         self.errors = {}
         self.retry_at = {}
+        # Leftover driver-mode recovery per discovered device, keyed by (model,
+        # product, USB path): the journal-directory state last scanned, lease
+        # names already checked, and the last failure with its retry time.
+        self.mode_recovery = {}
         self.suspended = False
         self.sleep_monitor_ready = False
         # The desktop session can go inactive without a suspend (a console
@@ -100,6 +105,8 @@ class Daemon:
                                     'active': bool(self.sessions.get(model) and self.sessions[model].ready),
                                     'profile': self.sessions[model].engine.profile.id if self.sessions.get(model) and self.sessions[model].engine else None,
                                     'error': self.errors.get(model, ''),
+                                    'mode_recovery_error': next((r['error'] for k, r in self.mode_recovery.items()
+                                                                 if k[0] == model and r.get('error')), ''),
                                     'transport': routes.get(model),
                                     'retry_in_ms': (int(max(0, self.retry_at.get(model, 0) - now) * 1000)
                                                     if model in self.requested and model not in self.sessions else 0),
@@ -244,6 +251,7 @@ class Daemon:
                         self.requested.discard(model)
                 self.retry_at[model] = time.monotonic() + 5
         devices = discover()
+        await self.recover_modes(devices)
         if not self.coordinator.available:
             for session in self.sessions.values():
                 session.stop_requested.set()
@@ -263,6 +271,51 @@ class Daemon:
                                     trace_controls=self.trace_controls)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
+
+    async def recover_modes(self, devices):
+        """Return mice with no live session to normal mode after a crash.
+
+        Runs off the event loop through the transport a session would open, so
+        the usual rediscovery, identity checks and hidraw lock apply. Leases a
+        live session holds are skipped, and so is every mouse of a model that
+        has a session (an enable in flight included). A device is rescanned only
+        after the journal directory or the set of held leases changes; a failure
+        is recorded for that device and retried after MODE_RECOVERY_BACKOFF seconds.
+        """
+        if self.shutdown.is_set() or self.suspended or not self.seat_active:
+            return
+        state = journal_directory()
+        owned = {str(s.lease.path) for s in self.sessions.values() if getattr(s, 'lease', None)}
+        try:
+            changed = (state.stat().st_mtime_ns, frozenset(owned))
+        except OSError:
+            changed = (None, frozenset(owned))  # No journal directory yet, so no lease to recover.
+        keys = set()
+        for device in devices:
+            key = (device.model, getattr(device, 'product_id', None), getattr(device, 'usb_path', None))
+            keys.add(key)
+            record = self.mode_recovery.setdefault(key, {'examined': set()})
+            if (key[1] is None or device.model in self.sessions or record.get('scanned') == changed
+                    or time.monotonic() < record.get('retry_at', 0)):
+                continue
+            try:
+                examined = await asyncio.to_thread(recover_device_mode, device, state, owned | record['examined'])
+            except Exception as error:
+                record['error'] = 'Driver-mode recovery failed: ' + (str(error) or type(error).__name__)
+                record['retry_at'] = time.monotonic() + MODE_RECOVERY_BACKOFF
+                self.errors.setdefault(device.model, record['error'])
+                continue
+            record['examined'].update(examined)  # Never reopen the mouse for another serial's lease.
+            record['scanned'] = changed
+            self.clear_mode_error(record, device.model)
+        for key in set(self.mode_recovery) - keys:
+            # A replugged mouse is checked again from scratch.
+            self.clear_mode_error(self.mode_recovery.pop(key), key[0])
+
+    def clear_mode_error(self, record, model):
+        message = record.pop('error', None)
+        if message is not None and self.errors.get(model) == message:
+            self.errors.pop(model)
 
     async def reload_config(self):
         try:

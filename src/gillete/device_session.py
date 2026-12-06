@@ -14,9 +14,9 @@ from evdev import InputDevice, ecodes
 from .applications import launch_command
 from .device_controls import Controls
 from .device_action_support import issues as device_action_issues
-from .driver_mode import ModeLease
+from .driver_mode import ModeLease, recover_leases
 from .engine import Engine
-from .hardware import inspect, read_journal, transport
+from .hardware import inspect, transport
 from .hid import device_io
 from .hypershift import availability
 from .keyboard_map import KeyboardLost
@@ -57,6 +57,17 @@ def seat_sensitive_error(error):
     """
     return (isinstance(error, KeyboardLost)
             or isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM))
+
+
+def recover_device_mode(device, state, skip=()):
+    """Mode recovery for a mouse with no live session, over the transport a
+    session would open (the wired V3 uses its journal-bound SessionHID)."""
+    if getattr(device, 'product_id', None) == 0xE7:
+        from .wired_backend import Backend
+        opener = Backend(state).transport
+    else:
+        opener = transport
+    return recover_leases(state, device.product_id, lambda: opener(device), skip)
 
 
 class DeviceSession:
@@ -207,17 +218,7 @@ class DeviceSession:
             raise ProtocolError('Device-action configuration needs attention: ' + '; '.join(issues))
 
     def recover_previous_mode(self):
-        # Only this app's mode leases are considered; no binding journal is
-        # automatically restored. The serial must match before any mode write.
-        for path in sorted(self.state.glob('mode-*.json')):
-            document = read_journal(path)
-            if document.get('kind') != 'driver-mode' or document.get('status') == 'normal-mode-restored':
-                continue
-            if document.get('product') != self.device.product_id:
-                continue
-            with self.open_transport() as io:
-                if io.device_serial() == document.get('serial'):
-                    ModeLease(io, path).restore()
+        recover_leases(self.state, self.device.product_id, self.open_transport)
 
     def open_inputs(self):
         for node in self.device.interfaces:

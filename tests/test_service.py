@@ -479,3 +479,134 @@ def test_status_reports_the_mode_leases_live_sessions_hold(tmp_path):
     daemon.sessions = {MODELS[0]: SimpleNamespace(lease=lease, ready=False, engine=None),
                        MODELS[1]: SimpleNamespace(lease=None, ready=False, engine=None)}
     assert daemon.status()['owned_leases'] == [str(lease.path)]
+
+
+class LeftoverMouse:
+    """A mode-only fake transport; `current` starts in driver mode."""
+    product = 0xE8
+
+    def __init__(self):
+        self.current, self.serial, self.writes, self.opened, self.fail = b'\3\0', 'test-mouse', [], 0, None
+
+    def __enter__(self):
+        self.opened += 1
+        if self.fail:
+            raise self.fail
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def device_serial(self):
+        return self.serial
+
+    def execute(self, command):
+        assert (command.category, command.operation) == (0, 0x84)
+        return self.current
+
+    def _exchange(self, command):
+        assert (command.category, command.operation) == (0, 4)
+        self.current = command.payload
+        self.writes.append(command.payload)
+
+
+@pytest.fixture
+def leftover(tmp_path, monkeypatch):
+    import gillete.device_session as device_session
+    import gillete.service as services
+    from gillete.onboard import durable_json
+    state = tmp_path / 'state'
+    state.mkdir()
+    mouse = LeftoverMouse()
+    device = SimpleNamespace(model=MODELS[1], product_id=0xE8, usb_path='1-2')
+
+    def transport(found):
+        assert found is device
+        return mouse
+    monkeypatch.setattr(services, 'discover', lambda: [device])
+    monkeypatch.setattr(services, 'journal_directory', lambda: state)
+    monkeypatch.setattr(device_session, 'transport', transport)
+
+    def lease(status, name='mode-left.json'):
+        durable_json(state / name, {'version': 1, 'kind': 'driver-mode', 'product': 0xE8, 'serial': 'test-mouse',
+                                    'before': '0000', 'status': status, 'owner': 'service'})
+        return state / name
+    return SimpleNamespace(daemon=Daemon(ProfileStore(tmp_path / 'profiles.json')), mouse=mouse, lease=lease,
+                           services=services)
+
+
+def lease_status(path):
+    return json.loads(path.read_text())['status']
+
+
+def test_first_supervise_tick_restores_a_leftover_lease_for_a_mouse_nobody_enabled(leftover):
+    path = leftover.lease('driver-mode-active')
+    leftover.lease('normal-mode-restored', 'mode-finished.json')
+    assert not leftover.daemon.requested
+    asyncio.run(leftover.daemon.supervise_once())
+    assert leftover.mouse.opened == 1  # A finished lease is never acted on.
+    assert leftover.mouse.writes == [b'\0\0'] and leftover.mouse.current == b'\0\0'
+    assert lease_status(path) == 'normal-mode-restored'
+    assert not leftover.daemon.sessions and not leftover.daemon.requested
+    assert leftover.daemon.status()['devices'][MODELS[1]]['mode_recovery_error'] == ''
+
+
+@pytest.mark.parametrize('mode, writes', [(b'\3\0', [b'\0\0']), (b'\0\0', [])])
+def test_prepared_lease_writes_normal_mode_only_if_the_mouse_is_in_driver_mode(leftover, mode, writes):
+    path = leftover.lease('prepared')
+    leftover.mouse.current = mode
+    asyncio.run(leftover.daemon.supervise_once())
+    assert leftover.mouse.writes == writes and leftover.mouse.current == b'\0\0'
+    assert lease_status(path) == 'normal-mode-restored'
+
+
+def live(lease):
+    return SimpleNamespace(lease=lease, ready=False, engine=None, stop_requested=asyncio.Event())
+
+
+def test_leases_live_sessions_hold_and_models_with_a_session_are_skipped(leftover):
+    daemon = leftover.daemon
+    held = leftover.lease('driver-mode-active', 'mode-held.json')
+    daemon.sessions = {MODELS[0]: live(SimpleNamespace(path=held))}
+    asyncio.run(daemon.supervise_once())
+    assert daemon.status()['owned_leases'] == [str(held)]
+    assert leftover.mouse.opened == 0 and lease_status(held) == 'driver-mode-active'
+    # A session for this mouse's model, its enable still in flight, owns every
+    # leftover lease for it until it ends.
+    orphan = leftover.lease('driver-mode-active')
+    daemon.sessions = {MODELS[1]: live(None)}
+    asyncio.run(daemon.supervise_once())
+    assert leftover.mouse.opened == 0 and lease_status(orphan) == 'driver-mode-active'
+    daemon.sessions = {}
+    asyncio.run(daemon.supervise_once())
+    assert lease_status(orphan) == lease_status(held) == 'normal-mode-restored'
+
+
+def test_failed_recovery_is_recorded_for_the_device_and_retried_only_after_30_seconds(leftover, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(leftover.services, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    daemon, mouse = leftover.daemon, leftover.mouse
+    path = leftover.lease('driver-mode-active')
+    mouse.fail = BlockingIOError(11, 'Resource temporarily unavailable')
+
+    async def check():
+        await daemon.supervise_once()
+        assert mouse.opened == 1
+        device = daemon.status()['devices'][MODELS[1]]
+        assert device['mode_recovery_error'].startswith('Driver-mode recovery failed: ')
+        assert device['error'] == device['mode_recovery_error']
+        supervisor = asyncio.create_task(daemon.supervise())
+        await asyncio.sleep(.05)
+        clock[0] += 29.9
+        await asyncio.sleep(.6)  # At least one more real tick, still inside the backoff.
+        assert not supervisor.done() and mouse.opened == 1
+        mouse.fail = None
+        clock[0] += .2
+        await asyncio.sleep(.6)
+        assert not supervisor.done() and mouse.opened == 2
+        daemon.shutdown.set()
+        await supervisor
+    asyncio.run(check())
+    assert lease_status(path) == 'normal-mode-restored' and mouse.writes == [b'\0\0']
+    device = daemon.status()['devices'][MODELS[1]]
+    assert device['mode_recovery_error'] == device['error'] == ''

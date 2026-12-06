@@ -67,3 +67,31 @@ class ModeLease:
 
     def __exit__(self, *_):
         self.restore()
+
+
+UNFINISHED = ('prepared', 'driver-mode-active')
+
+
+def recover_leases(state: Path, product, open_transport, skip=()):
+    """Return a mouse to normal mode from leases an interrupted owner left behind.
+
+    Only this app's leases for `product` at prepared or driver-mode-active are
+    considered, and never one named in `skip` (leases live sessions hold). The
+    serial must match before any mode write; ModeLease.restore reads the current
+    mode first and writes normal mode only if the mouse is in driver mode. No
+    binding journal is restored. Returns the lease names it opened the mouse for.
+    """
+    skip = {Path(p).name for p in skip}
+    examined = []
+    for path in sorted(Path(state).glob('mode-*.json')):
+        if path.name in skip:
+            continue
+        document = read_journal(path)
+        if (document.get('kind') != 'driver-mode' or document.get('status') not in UNFINISHED
+                or document.get('product') != product):
+            continue
+        with open_transport() as io:
+            if io.device_serial() == document.get('serial'):
+                ModeLease(io, path).restore()
+        examined.append(path.name)
+    return examined
