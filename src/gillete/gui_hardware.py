@@ -50,7 +50,7 @@ class SavePreview(QDialog):
         heading = QLabel(f"{profile.name} → {snapshot.model.replace('_', ' ').title()}, onboard slot {snapshot.bank}\n"
                          f"{len(changes)} changed assignments. This writes persistent mouse memory.\n"
                          "A recovery journal preserves the original assignments. Linux service actions stay in your profile.\n"
-                         "Choose alternatives first with Standalone mappings in the profile editor. All button layers are shown below.")
+                         "Choose alternatives first with Standalone mappings in the classic window. All button layers are shown below.")
         heading.setWordWrap(True)
         layout.addWidget(heading)
         rows = [(control, shifted) for control in MODEL_CONTROLS[snapshot.model] for shifted in (False, True)]
@@ -78,7 +78,9 @@ class SavePreview(QDialog):
         if plan.issues:
             issues = QTextEdit()
             issues.setReadOnly(True)
-            issues.setPlainText("Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments:\n\n"
+            issues.setPlainText("Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n"
+                                "Standalone mappings is in the classic window: choose Quit editor in the tray menu, "
+                                "then run: gillete gui --layout classic\n\n"
                                 + "\n".join(plan.issues))
             layout.addWidget(issues)
         elif not changes:

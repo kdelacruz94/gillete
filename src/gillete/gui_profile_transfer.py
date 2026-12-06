@@ -45,7 +45,8 @@ class ImportPreview(QDialog):
         self.activate = QCheckBox('Keep enabled program rules active')
         self.activate.setEnabled(any(rule.enabled for rule in plan.rules))
         layout.addWidget(self.activate)
-        note = QLabel('By default, imported rules are saved disabled. Enable them later in Program profiles.\n'
+        note = QLabel('By default, imported rules are saved disabled. Turn them on later in the On column '
+                      'of the Profiles page (Program profiles in the classic window).\n'
                       'Keeping them active can switch profiles immediately if a matching program is focused. '
                       'Existing rules take precedence when priorities tie.')
         note.setWordWrap(True)
