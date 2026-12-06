@@ -717,7 +717,7 @@ def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
         original = daemon.coordinator.reload
         async def record(prepared):
             published.append(dict(prepared.config.pinned))
-            await original(prepared)
+            return await original(prepared)
         daemon.coordinator.reload = record
         # Someone else adds a profile; the watcher has not seen it yet.
         config = store.read()
@@ -1005,7 +1005,7 @@ def test_disable_during_an_admitted_pin_leaves_the_file_and_published_config_in_
         original = daemon.coordinator.reload
         async def record(prepared):
             publications.append(daemon.publication_lock.locked())
-            await original(prepared)
+            return await original(prepared)
         daemon.coordinator.reload = record
         holder = None
         try:
@@ -1213,4 +1213,36 @@ def test_daemon_started_with_a_bad_profile_file_is_inert_until_the_file_is_fixed
         state = daemon.status()
         assert state['emergency_shortcut'] == chord
         assert state['devices'][MODELS[1]]['mode'] == 'automatic'
+    asyncio.run(check())
+
+
+def test_engine_that_fails_to_switch_stops_only_its_own_mouse(tmp_path):
+    from gillete.model import Action, Layers, Profile
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        sessions = {}
+        for model in MODELS:
+            session = attached_session(daemon, model, tmp_path)
+            session.failure = asyncio.get_running_loop().create_future()
+            await daemon.coordinator.attach(session.device.identity, session.engine)
+            sessions[model] = session
+        daemon.requested.update(MODELS)
+        first, second = (sessions[model] for model in MODELS)
+        async def broken(_profile): raise RuntimeError('output release failed')
+        second.engine.change_profile = broken
+        old = daemon.coordinator.prepared
+        config = store.read()
+        config.profiles['default'] = Profile('default', 'Default', Layers(normal={'side_2': Action('keys', keys=('KEY_B',))}))
+        await asyncio.to_thread(store.save, config, expected_revision=config.revision)
+        await daemon.reload_config()
+        new = daemon.coordinator.prepared
+        assert new is not old and not daemon.config_error
+        assert first.engine.profile is new.config.profiles['default'] and not first.stop_requested.is_set()
+        assert second.stop_requested.is_set() and 'output release failed' in str(second.failure.result())
+        assert second.engine.profile is old.config.profiles['default']
+        assert second.device.identity not in daemon.coordinator.engines
+        assert first.device.identity in daemon.coordinator.engines
+        daemon.sessions.clear()
+        await daemon.coordinator.detach(first.device.identity)
     asyncio.run(check())

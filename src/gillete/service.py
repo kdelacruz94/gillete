@@ -127,17 +127,30 @@ class Daemon:
             except Exception as error:
                 rejected.append((session, error))
         for session, error in rejected:
-            failure = ProtocolError('The new profile configuration cannot run on this mouse: '
-                                    + (str(error) or type(error).__name__))
+            await self.stop_session(session, getattr(getattr(session, 'device', None), 'identity', None),
+                                    'The new profile configuration cannot run on this mouse: ', error)
+        failures = await self.coordinator.reload(prepared)
+        # A mouse that could not switch (for example an output release
+        # error) is stopped fail-closed; the other keeps the new configuration.
+        for identity, error in failures.items():
+            session = next((s for s in self.sessions.values()
+                            if getattr(getattr(s, 'device', None), 'identity', None) == identity), None)
+            await self.stop_session(session, identity, 'Could not apply the new profile configuration: ', error)
+
+    async def stop_session(self, session, identity, reason, error):
+        """Stop one mouse fail-closed with the error, and detach its engine."""
+        if session is not None:
+            failure = ProtocolError(reason + (str(error) or type(error).__name__))
             fail = getattr(session, 'fail', None)
             if fail is not None:
                 fail(failure)
             else:
                 session.stop_requested.set()
-            identity = getattr(getattr(session, 'device', None), 'identity', None)
-            if identity in self.coordinator.engines:
+        if identity in self.coordinator.engines:
+            try:
                 await self.coordinator.detach(identity)
-        await self.coordinator.reload(prepared)
+            except Exception:
+                pass  # The session's teardown closes its virtual device.
 
     async def request_pin(self, model, identifier):
         """A profile button: admit the pin as a task the daemon owns, and return it.

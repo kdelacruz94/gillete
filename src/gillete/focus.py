@@ -38,12 +38,14 @@ class ProfileCoordinator:
     def config(self) -> Configuration | None:
         return None if self.prepared is None else self.prepared.config
 
-    def selection(self, model: str, window: Window) -> tuple[str, str | None]:
-        identifier = self.config.decision(model, window).profile_id
-        return identifier, self.prepared.token(identifier)
+    def selection(self, model: str, window: Window, prepared: PreparedConfig | None = None) -> tuple[str, str | None]:
+        prepared = prepared or self.prepared
+        identifier = prepared.config.decision(model, window).profile_id
+        return identifier, prepared.token(identifier)
 
-    async def switch(self, identity: str, engine: Engine, choice: tuple[str, str | None]):
-        await engine.change_profile(self.config.profiles[choice[0]])
+    async def switch(self, identity: str, engine: Engine, choice: tuple[str, str | None],
+                     prepared: PreparedConfig | None = None):
+        await engine.change_profile((prepared or self.prepared).config.profiles[choice[0]])
         self.selected[identity] = choice
 
     async def attach(self, identity: str, engine: Engine):
@@ -111,20 +113,29 @@ class ProfileCoordinator:
             for identity, engine in list(self.engines.items()):
                 await self.switch(identity, engine, self.selection(engine.model, self.window))
 
-    async def reload(self, prepared: PreparedConfig):
+    async def reload(self, prepared: PreparedConfig) -> dict[str, Exception]:
         """Publish a configuration prepared (and validated) off the loop.
 
         A mouse whose selected profile token is unchanged keeps running it,
         even across a new configuration revision, so nothing is cancelled.
+        The configuration is published only after every engine has switched.
+        An engine that fails to switch keeps its old profile and is returned
+        (identity -> error); the caller stops its session. The others run the
+        new configuration.
         """
         if not isinstance(prepared, PreparedConfig):
             raise TypeError('ProfileCoordinator.reload needs a PreparedConfig')
+        failures = {}
         async with self.lock:
-            self.prepared = prepared
             for identity, engine in list(self.engines.items()):
-                choice = self.selection(engine.model, self.window)
+                choice = self.selection(engine.model, self.window, prepared)
                 if choice != self.selected.get(identity):
-                    await self.switch(identity, engine, choice)
+                    try:
+                        await self.switch(identity, engine, choice, prepared)
+                    except Exception as error:
+                        failures[identity] = error
+            self.prepared = prepared
+        return failures
 
 
 async def query_window(signature: str) -> Window:
