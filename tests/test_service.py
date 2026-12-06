@@ -198,11 +198,13 @@ def test_lua_emergency_binding_is_verified_recovered_and_removed(tmp_path):
             if args == ('-j', 'binds'):
                 return json.dumps(bindings)
             assert args[0] == 'eval'
-            if args[1].startswith('hl.bind('):
-                bindings.append({'key': 'Pause', 'modmask': 12, 'description': shortcut.description,
+            name, call = args[1].split('(', 1)
+            chord = StopShortcut.parse(json.JSONDecoder().raw_decode(call)[0])
+            if name == 'hl.bind':
+                bindings.append({'key': chord.key, 'modmask': chord.mask, 'description': shortcut.description,
                                  'dispatcher': 'HL.Dispatcher(exec_cmd)', 'arg': '179'})
-            elif args[1].startswith('hl.unbind('):
-                bindings.clear()
+            elif name == 'hl.unbind':
+                bindings[:] = [binding for binding in bindings if not chord.matches(binding)]
             return 'ok\n'
         shortcut.hyprctl = hyprctl
         await shortcut.install()
@@ -932,8 +934,48 @@ def test_profile_button_pin_gives_up_on_a_held_file_lock_and_the_daemon_keeps_an
     asyncio.run(check())
 
 
+class Compositor:
+    """Fake Hyprland bind registry (Lua backend) for the daemon's stop chord."""
+    def __init__(self, shortcut):
+        self.shortcut, self.bindings, self.calls = shortcut, [], []
+        self.fail = None  # An exception every request raises, like a compositor going away.
+        self.hold = None  # An Event each bind waits for, to observe the time before a reinstall.
+
+    async def __call__(self, *args):
+        self.calls.append(args)
+        if self.fail is not None:
+            raise self.fail
+        if args == ('-j', 'binds'):
+            return json.dumps(self.bindings)
+        name, call = args[1].split('(', 1)
+        chord = StopShortcut.parse(json.JSONDecoder().raw_decode(call)[0])
+        if name == 'hl.bind' and self.hold is not None:
+            await self.hold.wait()
+        if name == 'hl.bind':
+            self.bindings.append({'key': chord.key, 'modmask': chord.mask, 'arg': '1',
+                                  'dispatcher': 'HL.Dispatcher(exec_cmd)', 'description': self.shortcut.description})
+        else:
+            self.bindings[:] = [binding for binding in self.bindings if not chord.matches(binding)]
+        return 'ok\n'
+
+    def base(self):
+        return [binding for binding in self.bindings if self.shortcut.shortcut.matches(binding)]
+
+
+def compositor(daemon, tmp_path):
+    if isinstance(vars(daemon.emergency).get('hyprctl'), Compositor):
+        return daemon.emergency.hyprctl
+    daemon.emergency.receipt = tmp_path / 'emergency.json'
+    daemon.emergency.hyprctl = Compositor(daemon.emergency)
+    return daemon.emergency.hyprctl
+
+
 def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
-    """A real DeviceSession whose hardware is faked so run() reaches ready."""
+    """A real DeviceSession whose hardware is faked so run() reaches ready.
+
+    The stop chord lives in a fake compositor; the session confirms (and
+    binds) it before its readers start.
+    """
     import socket
     import threading
     import gillete.device_session as sessions
@@ -955,7 +997,8 @@ def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None
         def __init__(self, suffix):
             super().__init__()
             self.keymap = SimpleNamespace(watch=self.watch)
-        async def watch(self): await asyncio.Future()
+            self.lost = loop.create_future()  # Set an error here: Hyprland dropped the keymap.
+        async def watch(self): await self.lost
         async def prepare_keyboard(self): pass
         async def restore_keyboard(self): pass
         def close(self): pass
@@ -975,6 +1018,7 @@ def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None
     monkeypatch.setattr(sessions, 'Controls', lambda *_args: SimpleNamespace())
     state = tmp_path / 'state'
     state.mkdir(exist_ok=True)
+    compositor(daemon, tmp_path)
     session = DeviceSession(device, daemon.coordinator, state, daemon.request_pin)
     reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     reader.setblocking(False)
@@ -1245,4 +1289,194 @@ def test_engine_that_fails_to_switch_stops_only_its_own_mouse(tmp_path):
         assert first.device.identity in daemon.coordinator.engines
         daemon.sessions.clear()
         await daemon.coordinator.detach(first.device.identity)
+    asyncio.run(check())
+
+
+def keys_store(tmp_path):
+    """side_1 holds F23 while pressed: held output a fence must release."""
+    from gillete.model import Action, Layers, Profile
+    store = ProfileStore(tmp_path / 'profiles.json')
+    config = store.read()
+    config.profiles['default'] = Profile('default', 'Default', Layers(normal={
+        'side_1': Action('keys', keys=('KEY_F23',))}))
+    store.save(config, expected_revision=0)
+    return store
+
+
+PRESS, RELEASE = b'\0\0\x1e' + bytes(5), bytes(8)  # side_1 on the keyboard interface
+
+
+def keys(session):
+    return [value for kind, _, value in session.output.events if kind == 'key']
+
+
+async def until(condition, timeout=2):
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(.001)
+
+
+def test_binds_cleared_with_a_healthy_keymap_fence_input_until_the_stop_is_reinstalled(tmp_path, monkeypatch):
+    async def check():
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        daemon.emergency_interval = .1
+        session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
+        desktop = compositor(daemon, tmp_path)
+        watch = asyncio.create_task(daemon.watch_emergency())
+        try:
+            await until_ready(daemon, session)
+            assert daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause'
+            writer.send(PRESS)
+            await until(lambda: keys(session) == [1])
+            desktop.hold = asyncio.Event()
+            # A Hyprland config reload clears the binds; the virtual keymap stays healthy.
+            desktop.bindings.clear()
+            await until(lambda: daemon.status()['emergency_shortcut'] is None, timeout=.5)
+            await until(lambda: keys(session) == [1, 0])  # Held output released by the fence.
+            writer.send(RELEASE)
+            writer.send(PRESS)  # A new press while the stop is missing.
+            writer.send(RELEASE)
+            await asyncio.sleep(.1)
+            assert keys(session) == [1, 0] and session.ready and not session.stop_requested.is_set()
+            desktop.hold.set()
+            await until(lambda: daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause')
+            assert desktop.base() and not daemon.status()['emergency_error']
+            writer.send(PRESS)
+            await until(lambda: keys(session) == [1, 0, 1])  # Input resumes.
+            writer.send(RELEASE)
+            await until(lambda: keys(session) == [1, 0, 1, 0])
+        finally:
+            watch.cancel()
+            writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(watch, daemon.tasks[MODELS[0]], return_exceptions=True)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('vanished', ['reload clears keymap and binds', 'while no session was active', 'during setup'])
+def test_a_session_admits_no_input_until_the_stop_chord_is_back(tmp_path, monkeypatch, vanished):
+    import threading
+    from gillete.keyboard_map import KeyboardLost
+    async def check():
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        desktop = compositor(daemon, tmp_path)
+        await daemon.install_emergency()  # As enable does.
+        assert desktop.base() and daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause'
+        gate = threading.Event()
+        if vanished == 'reload clears keymap and binds':
+            first, first_writer, _ = running_session(monkeypatch, daemon, tmp_path)
+            await until_ready(daemon, first)
+            desktop.bindings.clear()
+            first.output.lost.set_exception(KeyboardLost('Gillete function-key map was not retained by Hyprland'))
+            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+            first_writer.close()
+            gate.set()  # The rebuilt session goes straight through setup.
+        elif vanished == 'while no session was active':
+            desktop.bindings.clear()
+            gate.set()
+        desktop.hold = asyncio.Event()
+        start = len(desktop.calls)
+        session, writer, reached = running_session(monkeypatch, daemon, tmp_path, gate=gate)
+        try:
+            await asyncio.wait_for(reached.wait(), 1)
+            if vanished == 'during setup':
+                desktop.bindings.clear()  # Hyprland reloads while the session awaits mode entry.
+                gate.set()
+            # The session reached its admission boundary and is reinstalling the chord.
+            await until(lambda: any(call[:1] == ('eval',) and call[1].startswith('hl.bind(')
+                                    for call in desktop.calls[start:]))
+            writer.send(PRESS)
+            await asyncio.sleep(.05)
+            assert not session.ready and keys(session) == [] and not desktop.base()
+            assert daemon.status()['emergency_shortcut'] is None
+            desktop.hold.set()
+            await until_ready(daemon, session)
+            assert desktop.base() and daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause'
+            writer.send(RELEASE)
+            await until(lambda: keys(session) == [1, 0])  # Read only once the stop was back.
+        finally:
+            gate.set()
+            if desktop.hold is not None:
+                desktop.hold.set()
+            writer.close()
+            session.stop_requested.set()
+            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+    asyncio.run(check())
+
+
+def test_a_queued_wheel_command_is_dropped_while_the_stop_chord_is_missing(tmp_path):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        desktop = compositor(daemon, tmp_path)
+        await daemon.install_emergency()
+        session = attached_session(daemon, MODELS[0], tmp_path)
+        await daemon.coordinator.attach(session.device.identity, session.engine)
+        daemon.coordinator.available = True
+        applied = []
+        controls = SimpleNamespace(dpi=applied.append, native=applied.append)
+        await session.enqueue('dpi', 800)  # The wheel turned while the chord was bound.
+        desktop.hold = asyncio.Event()
+        desktop.bindings.clear()
+        recheck = asyncio.create_task(daemon.check_emergency())
+        await until(lambda: not daemon.coordinator.emergency_ready)
+        # Admitted at the current generation just before the flag fell.
+        session.control_queue.put_nowait((session.engine.generation, 'dpi', 1600))
+        worker = asyncio.create_task(session.process_controls(controls))
+        try:
+            await until(session.control_queue.empty)
+            await asyncio.sleep(.05)
+            assert applied == []
+            desktop.hold.set()
+            await asyncio.wait_for(recheck, 1)
+            await session.enqueue('dpi', 2400)
+            await until(lambda: applied == [2400])
+        finally:
+            desktop.hold.set()
+            session.control_queue.put_nowait(None)
+            await asyncio.wait_for(worker, 1)
+            await asyncio.gather(recheck, return_exceptions=True)
+            daemon.sessions.clear()
+            await daemon.coordinator.detach(session.device.identity)
+    asyncio.run(check())
+
+
+def test_a_failed_reinstall_is_reported_and_retried(tmp_path):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        desktop = compositor(daemon, tmp_path)
+        await daemon.install_emergency()
+        attached_session(daemon, MODELS[0], tmp_path)  # A session exists, so the stop is watched.
+        daemon.emergency_interval, daemon.emergency_retry = .05, .01
+        desktop.bindings.clear()
+        desktop.fail = RuntimeError('Emergency shortcut: Hyprland is reloading')
+        watch = asyncio.create_task(daemon.watch_emergency())
+        try:
+            await until(lambda: daemon.status()['emergency_error'])
+            state = daemon.status()
+            assert 'Hyprland is reloading' in state['emergency_error'] and state['emergency_shortcut'] is None
+            tries = len(desktop.calls)
+            await until(lambda: len(desktop.calls) >= tries + 2)  # Retried with backoff.
+            desktop.fail = None
+            await until(lambda: daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause')
+            assert not daemon.status()['emergency_error'] and desktop.base()
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+            daemon.sessions.clear()
+    asyncio.run(check())
+
+
+def test_status_names_a_variant_left_to_another_program(tmp_path):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        desktop = compositor(daemon, tmp_path)
+        foreign = {'key': 'Pause', 'modmask': StopShortcut.parse('Ctrl+Alt+Super+Pause').mask,
+                   'dispatcher': 'exec', 'arg': 'user action'}
+        desktop.bindings.append(foreign)
+        await daemon.install_emergency()
+        state = daemon.status()
+        assert state['emergency_shortcut'] == 'Ctrl+Alt+Pause'
+        assert state['emergency_skipped'] == ['Ctrl+Alt+Super+Pause'] and foreign in desktop.bindings
     asyncio.run(check())

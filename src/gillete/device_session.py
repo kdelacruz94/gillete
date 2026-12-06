@@ -103,7 +103,7 @@ class DeviceSession:
     def current_input(self, generation):
         return (self.engine is not None and generation == self.engine.generation
                 and self.coordinator.available and not self.coordinator.focus_pending
-                and not self.stop_requested.is_set())
+                and self.coordinator.emergency_ready and not self.stop_requested.is_set())
 
     def cleanup_error(self, label, error, *, allow_retry=False):
         self.error += f' {label}: {str(error) or type(error).__name__}'
@@ -306,7 +306,10 @@ class DeviceSession:
                     return
                 if not self.coordinator.available:
                     raise SessionInterrupted('Hyprland focus monitoring is unavailable; reconnecting')
+                # Releases still pass; new presses wait for focus details and
+                # for the emergency stop to be confirmed bound.
                 await router.feed(frame, activate=(not self.coordinator.focus_pending
+                                                   and self.coordinator.emergency_ready
                                                    and generation == self.engine.generation))
 
     async def process_controls(self, controls):
@@ -379,6 +382,11 @@ class DeviceSession:
             router = Router(self.engine, trace=self.input_trace)
             await self.attach()
             attached = True
+            # The real input-admission boundary: a Hyprland reload during the
+            # setup above clears every bind, so the stop chord is confirmed
+            # (and reinstalled if needed) before any press can be read.
+            if self.coordinator.confirm_emergency is not None:
+                await self.coordinator.confirm_emergency()
             if self.failure.done():
                 raise self.failure.result()
             if self.stop_requested.is_set():

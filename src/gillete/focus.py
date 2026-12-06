@@ -33,6 +33,12 @@ class ProfileCoordinator:
         # a session while it attaches, so no session attaches against a
         # configuration that is about to be replaced.
         self.publication = asyncio.Lock()
+        # Input is admitted only while the emergency stop is confirmed bound.
+        # The daemon owns that check; a coordinator on its own has no
+        # shortcut, so it admits input. confirm_emergency, when set, is
+        # awaited by each session immediately before its readers start.
+        self.emergency_ready = True
+        self.confirm_emergency = None
 
     @property
     def config(self) -> Configuration | None:

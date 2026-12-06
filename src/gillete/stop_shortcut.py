@@ -1,6 +1,7 @@
 """Validated emergency-key preferences, independent of compositor access."""
 
 from dataclasses import dataclass
+from itertools import combinations
 
 from evdev import ecodes
 
@@ -37,6 +38,23 @@ class StopShortcut:
         if parts[-1] in NEEDS_MODIFIER and len(parts) == 1:
             raise ConfigurationError(f'{parts[-1]} needs at least one modifier, such as Ctrl+Alt+{parts[-1]}')
         return cls(tuple(mod for mod in MODIFIERS if mod in parts[:-1]), parts[-1])
+
+    @property
+    def variants(self):
+        """The chord with each set of absent modifiers added (the chord itself excluded).
+
+        Hyprland matches a bind against the modifiers held on every keyboard,
+        Gillete's virtual one included, so a modifier stuck down by a macro
+        would otherwise turn the stop chord into one nothing is bound to.
+        """
+        missing = [modifier for modifier in MODIFIERS if modifier not in self.modifiers]
+        found = []
+        for size in range(1, len(missing) + 1):
+            for extra in combinations(missing, size):
+                chord = StopShortcut(tuple(m for m in MODIFIERS if m in self.modifiers or m in extra), self.key)
+                if chord not in found:
+                    found.append(chord)
+        return tuple(found)
 
     @property
     def label(self):

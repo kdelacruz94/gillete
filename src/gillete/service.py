@@ -16,7 +16,7 @@ import socket
 import struct
 import time
 
-from .device_session import DeviceSession
+from .device_session import DeviceSession, SessionInterrupted
 from .devices import discover
 from .diagnostics import transport_identity
 from .emergency import EmergencyShortcut
@@ -37,6 +37,11 @@ DISABLE_REPLY_SECONDS = 10
 CONFIG_RECHECK_SECONDS = 10
 # A pin waits at most this long for another program's lock on the profile file.
 SAVE_LOCK_SECONDS = 2
+# While any mouse session exists the emergency chord is re-read this often (a
+# Hyprland config reload clears every bind). A failed reinstall is retried
+# after 1, 2, 4 and 8 seconds, then at the check interval.
+EMERGENCY_CHECK_SECONDS = 10
+EMERGENCY_RETRY_SECONDS = 1
 
 
 class DesktopNotReady(ValueError):
@@ -86,6 +91,16 @@ class Daemon:
         self.config_error = ('' if failure is None else
                              'Profile file could not be loaded: ' + (str(failure) or type(failure).__name__))
         self.command_lock = asyncio.Lock()
+        # Shortcut ownership: enable's install, the admission and periodic
+        # checks and shutdown's removal never interleave on the compositor.
+        # A separate lock, so a session confirming its shortcut never waits
+        # behind a disable that is waiting for that session.
+        self.emergency_lock = asyncio.Lock()
+        self.emergency_error = ''
+        self.emergency_interval = EMERGENCY_CHECK_SECONDS
+        self.emergency_retry = EMERGENCY_RETRY_SECONDS
+        self.coordinator.emergency_ready = False
+        self.coordinator.confirm_emergency = self.confirm_emergency
         # Serializes every read-through-publication of the configuration
         # (file reloads and profile pins), so the later one is in effect.
         # Sessions take the same lock to attach.
@@ -224,7 +239,11 @@ class Daemon:
                 'session_active': self.seat_active, 'session_monitor': self.seat_monitor_ready,
                 # Without a loaded configuration the chord is unknown: the
                 # configured and saved entries are left out.
-                'emergency_shortcut': self.emergency.label if emergency and self.emergency.installed else None,
+                # Claimed only while the base chord is confirmed bound.
+                'emergency_shortcut': (self.emergency.label if emergency and self.emergency.installed
+                                       and self.coordinator.emergency_ready else None),
+                'emergency_error': self.emergency_error,
+                'emergency_skipped': list(self.emergency.skipped) if emergency else [],
                 **({'emergency_shortcut_configured': self.emergency.label} if emergency else {}),
                 **({'emergency_shortcut_saved': config.emergency_shortcut} if config else {}),
                 'emergency_shortcut_restart_required': bool(emergency and config
@@ -275,6 +294,16 @@ class Daemon:
     async def stop_actions(self):
         """Cancel every engine's generated output, even if one of them fails."""
         self.startup_pending.clear()
+        failures = await self.release_engines('Stop all failed: ')
+        if failures:
+            raise RuntimeError('Stop all could not release ' + '; '.join(
+                f'{model}: {reason}' for model, reason in failures))
+
+    async def release_engines(self, label):
+        """Cancel every engine's output; a session that cannot release is stopped.
+
+        Returns the (model, reason) failures.
+        """
         failures = []
         async with self.coordinator.lock:
             for engine in list(self.coordinator.engines.values()):
@@ -291,11 +320,73 @@ class Daemon:
             # whatever this engine could not.
             session = self.sessions.get(model)
             if session is not None:
-                session.action_error = 'Stop all failed: ' + reason
+                session.action_error = label + reason
                 session.stop_requested.set()
-        if failures:
-            raise RuntimeError('Stop all could not release ' + '; '.join(
-                f'{model}: {reason}' for model, reason in failures))
+        return failures
+
+    async def emergency_lost(self, error):
+        """The stop chord is not confirmed bound: admit no input, release held output."""
+        self.coordinator.emergency_ready = False
+        if error is not None:
+            self.emergency_error = str(error) or type(error).__name__
+        await self.release_engines('Emergency shortcut missing; release failed: ')
+
+    def emergency_confirmed(self):
+        self.coordinator.emergency_ready = True
+        self.emergency_error = ''
+
+    async def install_emergency(self):
+        """Enable: install the chord (and its variants) under shortcut ownership."""
+        async with self.emergency_lock:
+            try:
+                await self.emergency.install()
+            except Exception as error:
+                await self.emergency_lost(error)
+                raise
+            self.emergency_confirmed()
+
+    async def check_emergency(self):
+        """Verify the base chord is bound; reinstall it, with install's collision checks, if not."""
+        async with self.emergency_lock:
+            try:
+                if self.emergency is None:
+                    raise RuntimeError('No emergency shortcut is configured')
+                if not await self.emergency.verify():
+                    # Fence running input before the compositor round trips.
+                    await self.emergency_lost(None)
+                    await self.emergency.install()
+            except Exception as error:
+                await self.emergency_lost(error)
+                raise
+            self.emergency_confirmed()
+
+    async def confirm_emergency(self):
+        """Session admission: readers start only once the chord is confirmed bound."""
+        try:
+            await self.check_emergency()
+        except Exception as error:
+            raise SessionInterrupted('Emergency shortcut is not installed: '
+                                     + (str(error) or type(error).__name__)) from error
+
+    async def watch_emergency(self):
+        """Re-read the stop chord while any session exists, starting ones included.
+
+        A Hyprland config reload clears every bind but can leave the keymap,
+        and so each session, healthy. A failed reinstall retries with backoff.
+        """
+        failures = 0
+        while True:
+            await asyncio.sleep(self.emergency_interval if not failures else
+                                min(self.emergency_interval, self.emergency_retry * 2 ** (failures - 1)))
+            if not self.sessions or self.emergency is None or self.shutdown.is_set():
+                failures = 0
+                continue
+            try:
+                await self.check_emergency()
+            except Exception:
+                failures += 1
+            else:
+                failures = 0
 
     async def _command(self, data):
         self.check_request(data)
@@ -315,7 +406,7 @@ class Daemon:
                 raise DesktopNotReady('Focus and suspend monitoring must be available with current focus details before enabling a mouse')
             # A shutdown during the compositor request must finish ownership
             # verification so cleanup can remove any shortcut that was created.
-            installation = asyncio.create_task(self.emergency.install())
+            installation = asyncio.create_task(self.install_emergency())
             try:
                 await asyncio.shield(installation)
             except asyncio.CancelledError:
@@ -657,6 +748,7 @@ class Daemon:
             jobs = [asyncio.create_task(self.focus.run()), asyncio.create_task(self.watch_sleep()),
                     asyncio.create_task(self.watch_seat()),
                     asyncio.create_task(self.watch_config()), asyncio.create_task(self.supervise()),
+                    asyncio.create_task(self.watch_emergency()),
                     asyncio.create_task(self.shutdown.wait())]
             for sig in (signal.SIGINT, signal.SIGTERM):
                 asyncio.get_running_loop().add_signal_handler(sig, self.shutdown.set)
@@ -684,7 +776,8 @@ class Daemon:
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)
             try:
                 if self.emergency is not None:
-                    await self.emergency.remove()
+                    async with self.emergency_lock:
+                        await self.emergency.remove()
             except (OSError, ValueError, RuntimeError):
                 pass
             if server:

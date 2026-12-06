@@ -1023,7 +1023,7 @@ def test_software_control_displays_active_and_pending_emergency_shortcuts(app, t
     from gillete.service import Daemon
     store = ProfileStore(tmp_path / 'profiles.json')
     daemon = Daemon(store)
-    daemon.emergency.installed = True
+    daemon.emergency.installed = daemon.coordinator.emergency_ready = True
     daemon.coordinator.config.emergency_shortcut = 'Super+F8'
     panel = ServicePanel(store)
     try:

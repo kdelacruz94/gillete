@@ -165,6 +165,7 @@ async def attach(daemon, tmp_path):
     daemon.sessions[MODELS[0]] = session
     daemon.requested.add(MODELS[0])
     await daemon.coordinator.attach(MODELS[0], session.engine)
+    daemon.coordinator.emergency_ready = True  # As after enable bound the stop chord.
     session.ready = True
     return session
 
