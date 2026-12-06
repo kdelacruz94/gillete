@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "revision": 4,
+  "profiles": [
+    {
+      "id": "default",
+      "name": "Default",
+      "common": {
+        "normal": {
+          "side_1": {"kind": "keys", "keys": ["KEY_A"], "target": "leftover", "argv": ["/usr/bin/true"],
+                     "axis": "REL_HWHEEL", "value": 5, "desktop_id": "old.desktop",
+                     "steps": [{"kind": "wait", "milliseconds": 10}]},
+          "side_2": {"kind": "launch", "argv": ["/usr/bin/true"], "target": "default", "axis": "REL_X",
+                     "value": 3, "steps": [{"kind": "wait", "milliseconds": 10}]},
+          "side_3": {"kind": "scroll", "axis": "REL_WHEEL", "value": -1, "argv": ["/usr/bin/true"],
+                     "target": "up", "desktop_id": "old.desktop"},
+          "side_4": {"kind": "macro", "target": "default", "argv": ["/usr/bin/true"], "value": 9,
+                     "steps": [
+                       {"kind": "down", "key": "KEY_B", "milliseconds": 50, "axis": "REL_X", "value": 3},
+                       {"kind": "wait", "milliseconds": 20, "key": "KEY_C", "axis": "REL_Y"},
+                       {"kind": "relative", "axis": "REL_WHEEL", "value": 1, "key": "KEY_D", "milliseconds": 7},
+                       {"kind": "up", "key": "KEY_B", "value": 9, "milliseconds": 4}
+                     ]},
+          "side_5": {"kind": "dpi", "target": "up", "argv": ["/usr/bin/true"], "value": 7, "axis": "REL_HWHEEL"},
+          "side_6": {"kind": "profile", "target": "default", "desktop_id": "old.desktop", "value": 2},
+          "side_7": {"kind": "disabled", "target": "up", "argv": ["x"], "value": 0}
+        },
+        "shifted": {
+          "side_1": {"kind": "turbo", "keys": ["BTN_LEFT"], "playback": "held", "interval_ms": 80,
+                     "press_ms": 20, "target": "down", "axis": "REL_HWHEEL", "value": 4}
+        }
+      },
+      "overrides": {
+        "naga_v3_pro": {
+          "normal": {"ring_finger": {"kind": "device", "target": "wheel_mode_cycle", "argv": ["x"],
+                                     "steps": [{"kind": "wait", "milliseconds": 1}]}},
+          "shifted": {}
+        }
+      },
+      "standalone": {}
+    }
+  ],
+  "defaults": {"naga_v2_hyperspeed": "default", "naga_v3_pro": "default"},
+  "pinned": {},
+  "rules": []
+}

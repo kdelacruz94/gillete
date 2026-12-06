@@ -46,6 +46,22 @@ def test_scroll_and_dpi_editors_preserve_assignments(app):
         shiboken6.delete(dialog)
 
 
+def test_action_dialog_opens_for_imported_keys_action_that_carried_argv(app):
+    from gillete.profile_transfer import parse_bundle
+    profile = {'id': 'imported', 'name': 'Imported',
+               'common': {'normal': {'side_1': {'kind': 'keys', 'keys': ['KEY_A'], 'argv': [7]}}}}
+    bundle = parse_bundle({'version': 2, 'root': 'imported', 'profiles': [profile]})
+    action = bundle.profiles['imported'].common.normal['side_1']
+    dialog = ActionDialog(action, {})
+    try:
+        assert dialog.argv.text() == ''
+        dialog.save()
+        assert dialog.result() == dialog.DialogCode.Accepted and dialog.action == Action('keys', keys=('KEY_A',))
+    finally:
+        dialog.close()
+        shiboken6.delete(dialog)
+
+
 def test_wired_mouse_read_exposes_copy_and_backup_but_keeps_onboard_writes_disabled(app,monkeypatch):
     from gillete import gui_hardware
     from gillete.devices import Device

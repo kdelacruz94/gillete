@@ -27,6 +27,31 @@ CONTROLS = frozenset(c for controls in MODEL_CONTROLS.values() for c in controls
 ACTION_KINDS = frozenset({"passthrough", "disabled", "keys", "macro", "turbo",
                           "hypershift", "profile", "launch", "scroll", "dpi", "device"})
 STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', 'scroll', 'dpi', 'device'})
+# Fields that only some kinds use. Parsing resets them to their defaults for
+# every other kind, before any recursive parsing, so stray values in older or
+# imported files are dropped instead of persisted or walked.
+ACTION_FIELD_KINDS = {
+    "target": frozenset({"profile", "dpi", "device"}),
+    "argv": frozenset({"launch"}),
+    "desktop_id": frozenset({"launch"}),
+    "axis": frozenset({"scroll"}),
+    "value": frozenset({"scroll"}),
+    "steps": frozenset({"macro"}),
+}
+STEP_FIELD_KINDS = {
+    "key": frozenset({"down", "up"}),
+    "milliseconds": frozenset({"wait"}),
+    "axis": frozenset({"relative"}),
+    "value": frozenset({"relative"}),
+}
+
+
+def drop_unused(fields: dict, users: dict[str, frozenset[str]]) -> dict:
+    """Remove fields the object's kind does not use, so they take their defaults."""
+    kind = fields.get("kind")
+    if not isinstance(kind, str):
+        return fields
+    return {name: value for name, value in fields.items() if name not in users or kind in users[name]}
 
 
 def integer(value: Any, name: str, minimum: int, maximum: int) -> int:
@@ -72,7 +97,8 @@ class Step:
 
     @classmethod
     def parse(cls, data: Any) -> Step:
-        fields = object_fields(data, {"kind", "key", "milliseconds", "axis", "value"}, "step")
+        fields = drop_unused(object_fields(data, {"kind", "key", "milliseconds", "axis", "value"}, "step"),
+                             STEP_FIELD_KINDS)
         try:
             return cls(**fields)
         except TypeError as e:
@@ -156,6 +182,9 @@ class Action:
     @classmethod
     def parse(cls, data: Any) -> Action:
         fields = dict(object_fields(data, set(cls.__dataclass_fields__), "action"))
+        kind = fields.get("kind", "passthrough")
+        if isinstance(kind, str) and kind in ACTION_KINDS:
+            fields = drop_unused({"kind": kind, **fields}, ACTION_FIELD_KINDS)
         for name in ("keys", "steps", "argv"):
             values = fields.get(name, [])
             if not isinstance(values, list):
