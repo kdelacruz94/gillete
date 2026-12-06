@@ -9,9 +9,11 @@ of the same pins first on PATH. SOURCE_DATE_EPOCH is the commit time. The
 staged copy, never the checkout, gets src/gillete/_build.py naming the pkgrel
 and commit, which `gillete --version` and the service status report.
 
-dist/build-manifest.json records the commit, the build date and this host's
+dist/build-manifest.json records the commit, pkgver and pkgrel, the exact file
+name and SHA-256 of the sdist, wheel and package, the build date and this host's
 installed version of every runtime dependency the recipe names, so the runtime
-a release was built against can be recreated later. Nothing is installed or
+a release was built against can be recreated later and tools/check_package.py
+can tell that it is checking this build. Nothing is installed or
 enabled. makepkg operates outside the project's src directory.
 """
 
@@ -90,11 +92,17 @@ def installed_versions(names, query=pacman_version):
     return versions
 
 
-def build_manifest(commit, version, pkgrel, built_at, runtime):
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def build_manifest(commit, version, pkgrel, built_at, runtime, artifacts):
+    """artifacts maps each built file's name in dist/ to its SHA-256."""
     return {
         'commit': commit,
         'pkgver': version,
         'pkgrel': pkgrel,
+        'artifacts': dict(sorted(artifacts.items())),
         'build_date': built_at.date().isoformat(),
         'built_at': built_at.isoformat(timespec='seconds'),
         'runtime_dependencies': runtime,
@@ -164,6 +172,11 @@ def main():
     built_at = datetime.datetime.now(datetime.timezone.utc)
     destination = root / 'dist'
     destination.mkdir(exist_ok=True)
+    manifest = destination / 'build-manifest.json'
+    # A build that stops part way leaves no manifest, so the package check
+    # cannot pass on a mix of old and new files.
+    manifest.unlink(missing_ok=True)
+    artifacts = {}
     with TemporaryDirectory(prefix='gillete-arch-build-') as temporary:
         stage = Path(temporary)
         checkout = stage / 'checkout'
@@ -176,7 +189,7 @@ def main():
         archives = list(stage.glob('gillete-*.tar.gz'))
         if len(archives) != 1:
             raise RuntimeError('Expected one generated source archive')
-        digest = hashlib.sha256(archives[0].read_bytes()).hexdigest()
+        digest = sha256(archives[0])
         (stage / 'PKGBUILD').write_text(stage_recipe(recipe, digest, interpreter_version(), version))
         tools = build_tools(requirements, stage / 'build-tools')
         subprocess.run(['makepkg', '--nodeps'], cwd=stage, check=True,
@@ -187,9 +200,10 @@ def main():
         for artifact in [*archives, *stage.glob('gillete-*.whl'), *packages]:
             target = destination / artifact.name
             shutil.copy2(artifact, target)
+            artifacts[target.name] = sha256(target)
             print(target, flush=True)
-    manifest = destination / 'build-manifest.json'
-    manifest.write_text(json.dumps(build_manifest(commit, version, pkgrel, built_at, runtime), indent=2) + '\n')
+    manifest.write_text(json.dumps(build_manifest(commit, version, pkgrel, built_at, runtime, artifacts),
+                                   indent=2) + '\n')
     print(manifest, flush=True)
 
 

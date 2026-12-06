@@ -7,6 +7,7 @@ Nothing here runs the real uv, makepkg or pacman, and nothing is installed.
 import datetime
 import importlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -102,11 +103,11 @@ def test_manifest_records_every_runtime_dependency_the_recipe_names():
 
     runtime = build_arch.installed_versions(build_arch.runtime_dependencies(recipe), query=query)
     built_at = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
-    manifest = build_arch.build_manifest('c' * 40, '9.9.9', '7', built_at, runtime)
+    manifest = build_arch.build_manifest('c' * 40, '9.9.9', '7', built_at, runtime, {'b.whl': 'e' * 64})
     assert sorted(manifest['runtime_dependencies']) == named == sorted(queried)
     assert all(manifest['runtime_dependencies'][name] for name in named)
     assert manifest['build_date'] == '2026-01-02'
-    assert manifest['commit'] == 'c' * 40 and manifest['pkgver'] == '9.9.9' and manifest['pkgrel'] == '7'
+    assert manifest['commit'] == 'c' * 40 and manifest['pkgver'] == '9.9.9' and manifest['pkgrel'] == '7' and manifest['artifacts'] == {'b.whl': 'e' * 64}
 
 
 def test_build_refuses_a_host_without_a_runtime_dependency_it_would_record():
@@ -146,6 +147,54 @@ def test_build_refuses_a_dirty_tree_before_building_anything(tmp_path):
         assert result.returncode != 0
         assert 'Refusing to build' in result.stderr
         assert not calls.exists() and not (repo / 'dist').exists()
+
+
+def built(dist, *, commit='c' * 40, pkgver='9.9.9', pkgrel='5'):
+    """A dist/ holding one build's three files and the manifest build_arch writes for them."""
+    dist.mkdir(exist_ok=True)
+    artifacts = {}
+    for name in (f'gillete-{pkgver}.tar.gz', f'gillete-{pkgver}-py3-none-any.whl',
+                 f'gillete-{pkgver}-{pkgrel}-any.pkg.tar.zst'):
+        (dist / name).write_bytes(name.encode())
+        artifacts[name] = build_arch.sha256(dist / name)
+    built_at = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    manifest = build_arch.build_manifest(commit, pkgver, pkgrel, built_at, {}, artifacts)
+    (dist / 'build-manifest.json').write_text(json.dumps(manifest))
+    return [dist / name for name in artifacts]
+
+
+def test_package_check_takes_exactly_the_files_the_build_from_head_recorded(tmp_path):
+    dist = tmp_path / 'dist'
+    source, wheel, package = built(dist)
+    built(dist, pkgrel='4')  # An older build's files stay in dist/ ...
+    built(dist)              # ... but the manifest names this one.
+    assert check_package.verified_artifacts(dist, 'c' * 40, '9.9.9', '5') == (source, wheel, package)
+
+
+def test_package_check_refuses_a_bumped_pkgrel_that_was_not_rebuilt(tmp_path):
+    built(tmp_path, pkgrel='5')
+    with pytest.raises(SystemExit, match=r'dist/gillete-9\.9\.9-6-any\.pkg\.tar\.zst is missing'):
+        check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '6')
+
+
+def test_package_check_refuses_a_build_from_an_older_commit(tmp_path):
+    built(tmp_path, commit='a' * 40)
+    with pytest.raises(SystemExit, match='made from commit a{40}, not HEAD'):
+        check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
+
+
+def test_package_check_refuses_a_replaced_or_missing_file_and_a_missing_manifest(tmp_path):
+    _, wheel, package = built(tmp_path)
+    wheel.write_bytes(b'another wheel')
+    with pytest.raises(SystemExit, match='-py3-none-any.whl is not the file that was built'):
+        check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
+    built(tmp_path)
+    package.unlink()
+    with pytest.raises(SystemExit, match='any.pkg.tar.zst from the build manifest is missing'):
+        check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
+    (tmp_path / 'build-manifest.json').unlink()
+    with pytest.raises(SystemExit, match='run tools/build_arch.py first'):
+        check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
 
 
 def pkginfo(*depends):

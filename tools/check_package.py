@@ -1,5 +1,14 @@
-"""Validate staged Arch/wheel artifacts without installing on the host."""
+"""Validate the artifacts of the last build without installing on the host.
 
+dist/build-manifest.json (written by tools/build_arch.py) names the exact
+sdist, wheel and package of that build with their SHA-256. The check refuses
+to run unless the build was made from HEAD with the recipe's pkgver and pkgrel
+and every file is the one built, then runs the whole test suite from the
+shipped sdist and smoke-tests the package and the wheel.
+"""
+
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +22,39 @@ import zipfile
 
 def run(command, **kwargs):
     return subprocess.run(command, check=True, text=True, **kwargs)
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def verified_artifacts(dist, head, version, pkgrel):
+    """The (sdist, wheel, package) the last build recorded, checked against HEAD and the recipe."""
+    try:
+        manifest = json.loads((dist / 'build-manifest.json').read_text())
+    except FileNotFoundError:
+        raise SystemExit('dist/build-manifest.json is missing: run tools/build_arch.py first.') from None
+    if (manifest.get('pkgver'), manifest.get('pkgrel')) != (version, pkgrel):
+        raise SystemExit(f'dist/gillete-{version}-{pkgrel}-any.pkg.tar.zst is missing: the last build was '
+                         f'{manifest.get("pkgver")}-{manifest.get("pkgrel")}. Run tools/build_arch.py.')
+    if manifest.get('commit') != head:
+        raise SystemExit(f'The last build was made from commit {manifest.get("commit")}, not HEAD ({head}). '
+                         'Run tools/build_arch.py.')
+    artifacts = manifest.get('artifacts') or {}
+    for name, digest in artifacts.items():
+        if Path(name).name != name or not (dist / name).is_file():
+            raise SystemExit(f'dist/{name} from the build manifest is missing.')
+        if sha256(dist / name) != digest:
+            raise SystemExit(f'dist/{name} is not the file that was built (its SHA-256 differs from the manifest).')
+    chosen = []
+    for kind, matches in (('source archive', lambda name: name.endswith('.tar.gz')),
+                          ('wheel', lambda name: name.endswith('.whl')),
+                          ('package', lambda name: '.pkg.tar.' in name)):
+        names = [name for name in artifacts if matches(name)]
+        if len(names) != 1:
+            raise SystemExit(f'The build manifest lists {len(names)} {kind} files; expected exactly one.')
+        chosen.append(dist / names[0])
+    return tuple(chosen)
 
 
 def check_python_bound(pkginfo, site):
@@ -29,11 +71,11 @@ def main():
     root = Path(__file__).resolve().parents[1]
     version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']
     pkgrel = re.search(r'^pkgrel=(\S+)$', (root / 'PKGBUILD').read_text(), re.MULTILINE).group(1)
-    package = root / f'dist/gillete-{version}-{pkgrel}-any.pkg.tar.zst'
-    wheel = root / f'dist/gillete-{version}-py3-none-any.whl'
-    source = root / f'dist/gillete-{version}.tar.gz'
+    head = run(['git', '-C', str(root), 'rev-parse', 'HEAD'], stdout=subprocess.PIPE).stdout.strip()
+    source, wheel, package = verified_artifacts(root / 'dist', head, version, pkgrel)
     with tarfile.open(source) as archive:
         names = archive.getnames()
+        assert f'gillete-{version}/tests/conftest.py' in names
         assert f'gillete-{version}/tests/fixtures/naga_v3_descriptors.json' in names
         assert f'gillete-{version}/tests/fixtures/naga_v3_wired_controls.json' in names
         assert all(not Path(name).is_absolute() and '..' not in Path(name).parts for name in names)
@@ -78,56 +120,25 @@ def main():
         check_python_bound((stage / '.PKGINFO').read_text(), sites[0])
         runtime = stage / 'runtime'
         runtime.mkdir(mode=0o700)
+        (stage / 'home').mkdir()
         environment = {**os.environ, 'PYTHONPATH': str(sites[0]), 'QT_QPA_PLATFORM': 'offscreen',
-                       'XDG_RUNTIME_DIR': str(runtime),
-                       'XDG_CONFIG_HOME': str(stage / 'config'), 'XDG_STATE_HOME': str(stage / 'state')}
+                       'XDG_RUNTIME_DIR': str(runtime), 'HOME': str(stage / 'home'),
+                       'XDG_CONFIG_HOME': str(stage / 'config'), 'XDG_STATE_HOME': str(stage / 'state'),
+                       'XDG_CACHE_HOME': str(stage / 'cache'), 'GILLETE_DOWNLOAD_IMAGES': '0'}
+        for name in ('DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'WAYLAND_DISPLAY', 'DISPLAY',
+                     'GILLETE_DEVICE_IMAGES', 'GILLETE_LAYOUT'):
+            environment.pop(name, None)
         run(['bsdtar', '-xf', str(source), '-C', str(stage)])
         source_root = stage / f'gillete-{version}'
         # Exercise the public byte fixtures from the shipped source, with its
         # own imports, rather than accidentally relying on checkout-only data.
+        # The whole suite, from the shipped source with its own imports, rather
+        # than accidentally relying on checkout-only data. No test needs the
+        # git checkout today; one that does is deselected here with its reason.
         run([sys.executable, '-I', '-c',
              'import sys; from pathlib import Path; sys.path.insert(0, str(Path("src").resolve())); '
              'import gillete; assert Path(gillete.__file__).is_relative_to(Path.cwd()); '
-             'import pytest; raise SystemExit(pytest.main(["-q", "tests/test_wired_probe.py", "tests/test_wired_capture.py", "tests/test_wired_acceptance.py", "tests/test_wired_backend.py", "tests/test_wired_binding_probe.py", "tests/test_wired_binding_replug.py", "tests/test_service.py", "tests/test_guided_service.py", "tests/test_reports.py", "tests/test_persistence.py", '
-             '"tests/test_device_action_support.py", "tests/test_macro_inspection.py", '
-             '"tests/test_macro_reads.py", "tests/test_firmware_probe.py", "tests/test_polling_reads.py", "tests/test_dpi_probe.py", '
-             '"tests/test_native_macro.py", "tests/test_native_macro_probe.py", "tests/test_native_macro_observer.py", '
-             '"tests/test_native_macro_plan.py", "tests/test_native_profile_transaction.py", '
-             '"tests/test_native_profile_probe.py", "tests/test_native_profile_review.py", "tests/test_hid_replies.py", '
-             '"tests/test_native_profile_support.py", "tests/test_hardware.py", "tests/test_native_macro_reuse.py", '
-             '"tests/test_native_sequence_probe.py", "tests/test_native_profile_undo.py", "tests/test_stored_native.py", "tests/test_stored_native_sequences.py", '
-             '"tests/test_function_keymap.py", "tests/test_keyboard_map.py", "tests/test_memory_access.py", '
-             '"tests/test_native_cleanup.py", "tests/test_native_cleanup_review.py", '
-             '"tests/test_profile_selection.py", "tests/test_rule_decisions.py", "tests/test_shortcut_roundtrip.py", "tests/test_profile_from_mouse.py", "tests/test_stop_shortcut.py", '
-             '"tests/test_gui.py::test_rule_preview_explains_per_mouse_pins_matches_and_no_focused_window", '
-             '"tests/test_gui.py::test_rule_preview_keeps_manual_input_on_window_load_failure_or_oversized_details", '
-             '"tests/test_gui.py::test_rule_preview_uses_unsaved_rows_without_mutating_or_saving_the_editor", '
-             '"tests/test_gui.py::test_invalid_unsaved_rules_cannot_open_a_misleading_preview", '
-             '"tests/test_gui.py::test_rule_preview_loads_running_windows_through_a_read_only_worker", '
-             '"tests/test_gui.py::test_closing_rule_preview_during_window_query_keeps_worker_until_it_finishes", '
-             '"tests/test_gui.py::test_emergency_shortcut_preferences_are_local_and_preserve_unrelated_edits", '
-             '"tests/test_gui.py::test_software_control_displays_active_and_pending_emergency_shortcuts", '
-             '"tests/test_gui.py::test_mouse_profile_review_keeps_unknowns_until_rows_are_explicitly_disabled", '
-             '"tests/test_gui.py::test_mouse_profile_review_explains_unavailable_device_actions_and_keeps_trigger_layers_consistent", '
-             '"tests/test_gui.py::test_create_profile_from_mouse_is_local_only_and_preserves_selection_rules_and_originals", '
-             '"tests/test_gui.py::test_copied_native_count_keeps_its_zero_extra_gap_in_the_editor", '
-             '"tests/test_gui.py::test_wired_mouse_read_exposes_copy_and_backup_but_keeps_onboard_writes_disabled", '
-             '"tests/test_control_validation.py", "tests/test_control_trace.py", '
-             '"tests/test_control_pad.py", "tests/test_control_runner.py", '
-             '"tests/test_focus.py", "tests/test_focus_watcher.py", "tests/test_input_cancellation.py", '
-             '"tests/test_service.py::test_pending_focus_blocks_enable_and_saved_startup_until_details_settle", '
-             '"tests/test_diagnostics.py::test_connected_monitor_with_pending_focus_is_not_reported_ready", '
-             '"tests/test_gui.py::test_tray_profile_selection_is_per_mouse_durable_and_preserves_external_edits", '
-             '"tests/test_gui.py::test_missing_cached_service_status_still_routes_pin_through_worker", '
-             '"tests/test_gui.py::test_native_library_review_requires_explicit_unused_selection_and_undo_acknowledgement", '
-             '"tests/test_gui.py::test_native_storage_write_waits_for_reader_and_passes_exact_selection", '
-             '"tests/test_gui.py::test_discarding_native_storage_dialog_never_schedules_deletion", '
-             '"tests/test_gui.py::test_native_storage_acknowledgement_is_reset_when_selection_changes", '
-             '"tests/test_gui.py::test_native_macro_review_has_mapping_rows_but_no_save_action_or_writes", '
-             '"tests/test_gui.py::test_explicit_native_save_preview_checks_firmware_and_preserves_cancelled_plan", '
-             '"tests/test_gui.py::test_native_save_waits_for_read_worker_then_runs_once", '
-             '"tests/test_gui.py::test_closing_pending_native_save_panel_cancels_deferred_write", '
-             '"tests/test_gui.py::test_native_sequence_pad_records_desktop_modifiers_and_only_after_ready"]))'],
+             'import pytest; raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests"]))'],
             cwd=source_root, env=environment)
         run([str(executable), '--config', str(stage / 'profiles.json'), 'validate'], env=environment)
         gui_smoke = '''
