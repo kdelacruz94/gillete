@@ -6,15 +6,17 @@ import os
 from pathlib import Path
 
 from .engine import Engine
-from .profiles import Configuration, Window
+from .profiles import Configuration, PreparedConfig, Window, prepare
 
 
 class ProfileCoordinator:
-    def __init__(self, config: Configuration):
-        config.validate()
-        self.config = config
+    def __init__(self, config: Configuration | PreparedConfig):
+        self.prepared = config if isinstance(config, PreparedConfig) else prepare(config)
         self.window = Window()
         self.engines: dict[str, Engine] = {}
+        # (profile id, profile token) each engine runs. An unchanged pair
+        # means the engine keeps its profile and nothing is cancelled.
+        self.selected: dict[str, tuple[str, str | None]] = {}
         self.available = False
         self.focus_pending = False
         # Every focus or title event bumps focus_revision. move_revision is
@@ -25,16 +27,29 @@ class ProfileCoordinator:
         self.move_revision = 0
         self.lock = asyncio.Lock()
 
+    @property
+    def config(self) -> Configuration:
+        return self.prepared.config
+
+    def selection(self, model: str, window: Window) -> tuple[str, str | None]:
+        identifier = self.config.decision(model, window).profile_id
+        return identifier, self.prepared.token(identifier)
+
+    async def switch(self, identity: str, engine: Engine, choice: tuple[str, str | None]):
+        await engine.change_profile(self.config.profiles[choice[0]])
+        self.selected[identity] = choice
+
     async def attach(self, identity: str, engine: Engine):
         async with self.lock:
             if identity in self.engines:
                 raise ValueError("A mouse with this identity is already attached")
-            await engine.change_profile(self.config.select(engine.model, self.window))
+            await self.switch(identity, engine, self.selection(engine.model, self.window))
             self.engines[identity] = engine
 
     async def detach(self, identity: str):
         async with self.lock:
             engine = self.engines.pop(identity, None)
+            self.selected.pop(identity, None)
             if engine:
                 await engine.disconnect()
 
@@ -59,11 +74,11 @@ class ProfileCoordinator:
             boundary = moved or self.focus_pending
             if boundary:
                 self.focus_pending = True
-            for engine in self.engines.values():
-                desired = self.config.select(engine.model, window)
-                if desired.json() != engine.profile.json():
+            for identity, engine in list(self.engines.items()):
+                choice = self.selection(engine.model, window)
+                if choice != self.selected.get(identity):
                     self.focus_pending = True
-                    await engine.change_profile(desired)
+                    await self.switch(identity, engine, choice)
                 elif boundary:
                     # A pin controls selection, not permission to keep a game
                     # turbo running after the user leaves its window.
@@ -86,17 +101,23 @@ class ProfileCoordinator:
         self.focus_pending = True
         async with self.lock:
             self.window = Window()
-            for engine in self.engines.values():
-                await engine.change_profile(self.config.select(engine.model, self.window))
+            for identity, engine in list(self.engines.items()):
+                await self.switch(identity, engine, self.selection(engine.model, self.window))
 
-    async def reload(self, config: Configuration):
-        config.validate()
+    async def reload(self, prepared: PreparedConfig):
+        """Publish a configuration prepared (and validated) off the loop.
+
+        A mouse whose selected profile token is unchanged keeps running it,
+        even across a new configuration revision, so nothing is cancelled.
+        """
+        if not isinstance(prepared, PreparedConfig):
+            raise TypeError('ProfileCoordinator.reload needs a PreparedConfig')
         async with self.lock:
-            self.config = config
-            for engine in self.engines.values():
-                desired = config.select(engine.model, self.window)
-                if desired.json() != engine.profile.json():
-                    await engine.change_profile(desired)
+            self.prepared = prepared
+            for identity, engine in list(self.engines.items()):
+                choice = self.selection(engine.model, self.window)
+                if choice != self.selected.get(identity):
+                    await self.switch(identity, engine, choice)
 
 
 async def query_window(signature: str) -> Window:

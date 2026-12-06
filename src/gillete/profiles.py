@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fcntl
 from fnmatch import fnmatchcase
+import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
+from types import MappingProxyType
 from typing import Any
 
 from .model import ConfigurationError, MODELS, Profile, integer, object_fields
@@ -151,6 +154,40 @@ class Configuration:
 
 class ConflictError(ConfigurationError):
     pass
+
+
+def profile_token(profile: Profile) -> str:
+    """SHA-256 of a profile's canonical JSON: equal tokens mean equal profiles."""
+    canonical = json.dumps(profile.json(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class PreparedConfig:
+    """A structurally validated configuration and a token for each profile.
+
+    Built off the event loop by prepare(). Its existence is the structural
+    validation result: whoever publishes or checks it on the loop does only
+    the device-dependent work, and compares tokens instead of serialising
+    profiles.
+    """
+    config: Configuration
+    tokens: Mapping[str, str]
+
+    def token(self, identifier: str) -> str | None:
+        return self.tokens.get(identifier)
+
+
+def prepare(config: Configuration, *, validated: bool = False) -> PreparedConfig:
+    """Validate (unless Configuration.parse just did) and fingerprint a configuration."""
+    if not validated:
+        config.validate()
+    return PreparedConfig(config, MappingProxyType(
+        {identifier: profile_token(profile) for identifier, profile in config.profiles.items()}))
+
+
+def parse_prepared(data: bytes, source: Path | str = "profile file") -> PreparedConfig:
+    return prepare(parse_bytes(data, source), validated=True)
 
 
 def default_path() -> Path:

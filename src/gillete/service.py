@@ -24,7 +24,7 @@ from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
 from .macros import key_label
 from .model import ConfigurationError, MODELS
-from .profiles import Configuration, parse_bytes, read_capped_bytes
+from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 
 
 SEAT_GRACE_SECONDS = 15
@@ -49,7 +49,9 @@ class Daemon:
         self.store = store
         self.session_factory = session_factory
         self.trace_controls = trace_controls
-        self.coordinator = ProfileCoordinator(store.read())
+        data, digest = self.read_profile_file()
+        self.coordinator = ProfileCoordinator(parse_prepared(data, store.path) if data is not None
+                                              else prepare(Configuration()))
         self.focus = HyprlandWatcher(self.coordinator)
         self.emergency = EmergencyShortcut(self.focus, shortcut=self.coordinator.config.emergency_shortcut)
         self.requested = set()
@@ -75,7 +77,7 @@ class Daemon:
         # (file reloads and profile pins), so the later one is in effect.
         self.publication_lock = asyncio.Lock()
         self.config_token = None
-        self.config_digest = None
+        self.config_digest = digest
         self.config_checked_at = 0.0
         self.clock = time.monotonic
 
@@ -83,21 +85,28 @@ class Daemon:
         for session in self.sessions.values():
             session.validate_profiles(config)
 
+    def prepare_pin(self, model, identifier):
+        """Worker thread: read the profile file, apply the pin and prepare it."""
+        config = self.store.read()
+        if identifier is None:
+            config.pinned.pop(model, None)
+        else:
+            if identifier not in config.profiles:
+                raise ValueError('Unknown profile')
+            config.pinned[model] = identifier
+        return prepare(config)
+
     async def pin(self, model, identifier):
         async with self.publication_lock:
-            config = self.store.read()
-            if identifier is None:
-                config.pinned.pop(model, None)
-            else:
-                if identifier not in config.profiles:
-                    raise ValueError('Unknown profile')
-                config.pinned[model] = identifier
-            self.validate_config(config)
-            encoded = self.store.save(config, expected_revision=config.revision)
+            prepared = await asyncio.to_thread(self.prepare_pin, model, identifier)
+            # Only the device-dependent check runs on the loop.
+            self.validate_config(prepared)
+            config = prepared.config
+            encoded = await asyncio.to_thread(self.store.save, config, expected_revision=config.revision)
             # The watcher re-reads the new file once and finds it is what was
             # just published, so it does not parse it again.
             self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
-            await self.coordinator.reload(config)
+            await self.coordinator.reload(prepared)
 
     def status(self):
         now = time.monotonic()
@@ -337,7 +346,7 @@ class Daemon:
         return data, hashlib.sha256(data).hexdigest()
 
     async def read_changed_config(self):
-        """The configuration if the profile file changed since it was last read, else None."""
+        """The PreparedConfig if the profile file changed since it was last read, else None."""
         now = self.clock()
         try:
             stat = self.store.path.stat()
@@ -356,8 +365,8 @@ class Daemon:
             return None
         self.config_digest = digest
         if data is None:
-            return Configuration()
-        return await asyncio.to_thread(parse_bytes, data, self.store.path)
+            return await asyncio.to_thread(prepare, Configuration())
+        return await asyncio.to_thread(parse_prepared, data, self.store.path)
 
     async def reload_config(self):
         async with self.publication_lock:
@@ -365,12 +374,13 @@ class Daemon:
 
     async def _reload_config(self):
         try:
-            config = await self.read_changed_config()
-            if config is None:
+            prepared = await self.read_changed_config()
+            if prepared is None:
                 return
-            if config.json() != self.coordinator.config.json():
-                self.validate_config(config)
-                await self.coordinator.reload(config)
+            # The file changed: publish it. Mice whose selected profile is
+            # unchanged keep running it (the coordinator compares tokens).
+            self.validate_config(prepared)
+            await self.coordinator.reload(prepared)
             self.config_error = ''
         except Exception as error:
             # Any failure is a configuration error; the watch task never dies.

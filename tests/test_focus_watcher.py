@@ -473,3 +473,52 @@ def test_focus_move_settles_while_another_window_retitles_faster_than_the_query(
             task.cancel()
             await asyncio.gather(task, *([titles] if titles else []), return_exceptions=True)
     asyncio.run(check())
+
+
+def large_macro_profile(identifier, steps=10_000):
+    from gillete.model import Action, Step
+    keys = tuple(Step('down' if index % 2 == 0 else 'up', key='KEY_A') for index in range(steps))
+    return Profile(identifier, identifier, Layers(normal={'side_1': Action('macro', steps=keys)}))
+
+
+def test_focus_notifications_for_the_same_profile_do_no_serialisation_or_validation(monkeypatch):
+    async def check():
+        config = Configuration()
+        config.profiles['big'] = large_macro_profile('big')
+        config.pinned[MODELS[0]] = 'big'
+        coordinator = focus.ProfileCoordinator(config)
+        engine = Engine(MODELS[0], config.profiles['big'], KeyLedger(RecordingOutput()))
+        await coordinator.attach('v2', engine)
+        await coordinator.focus_changed(Window('0x1', 'app', 'title 0'))
+        work = []
+        monkeypatch.setattr(Configuration, 'json', lambda *args: work.append('config json'))
+        monkeypatch.setattr(Configuration, 'validate', lambda *args: work.append('validate'))
+        monkeypatch.setattr(Profile, 'json', lambda *args: work.append('profile json'))
+        generation = engine.generation
+        for count in range(1, 101):
+            await coordinator.focus_event(moved=False)
+            assert await coordinator.focus_changed(Window('0x1', 'app', f'title {count}'),
+                                                   revision=coordinator.focus_revision)
+        assert not work and engine.profile.id == 'big' and engine.generation == generation
+    asyncio.run(check())
+
+
+def test_query_detected_move_with_the_same_pinned_profile_still_cancels_turbo():
+    async def check():
+        config = Configuration()
+        wow = example_profiles()[3]
+        config.profiles[wow.id] = wow
+        config.pinned[MODELS[0]] = wow.id
+        coordinator = focus.ProfileCoordinator(config)
+        engine = Engine(MODELS[0], wow, KeyLedger(RecordingOutput()))
+        await coordinator.attach('v2', engine)
+        await coordinator.focus_changed(Window('0x1', 'wow'))
+        await engine.press('side_1')
+        await engine.release('side_1')
+        await asyncio.sleep(0)
+        assert engine.macros.jobs and engine.ledger.holders
+        assert await coordinator.focus_changed(Window('0x2', 'code'), revision=coordinator.focus_revision)
+        assert engine.profile.id == wow.id
+        assert not engine.macros.jobs and not engine.ledger.holders
+        await coordinator.detach('v2')
+    asyncio.run(check())

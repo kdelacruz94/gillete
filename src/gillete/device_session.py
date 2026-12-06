@@ -186,6 +186,7 @@ class DeviceSession:
         waiter.add_done_callback(self.launch_waiters.discard)
 
     def validate_profiles(self, config):
+        """Device-dependent checks; a PreparedConfig is not validated again."""
         if self.engine is None:
             return
         profiles = reachable_profiles(config, self.device.model, self.engine.stored)
@@ -321,7 +322,7 @@ class DeviceSession:
                                  device_action=lambda target: self.enqueue('native', target),
                                  select_profile=lambda target: self.enqueue('profile', target),
                                  input_boundary=self.capture_pending)
-            self.validate_profiles(self.coordinator.config)
+            self.validate_profiles(self.coordinator.prepared)
             if not self.coordinator.available:
                 raise SessionInterrupted('Hyprland focus monitoring is unavailable')
             if self.stop_requested.is_set():
@@ -337,7 +338,7 @@ class DeviceSession:
                 raise ProtocolError('Mouse identity changed after inspection')
             from .stored_native import required_ids, verify as verify_native_macros
             required = required_ids(self.snapshot, reachable_profiles(
-                self.coordinator.config, self.device.model, self.engine.stored))
+                self.coordinator.prepared, self.device.model, self.engine.stored))
             await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
             if self.stop_requested.is_set():
                 return

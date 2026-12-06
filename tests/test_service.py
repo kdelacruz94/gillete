@@ -623,18 +623,18 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
 
 def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path, monkeypatch):
     import os
-    import gillete.service as services
+    import gillete.profiles as profiles
     parsed = []
-    real = services.parse_bytes
+    real = profiles.parse_bytes
     def spy(*args):
         parsed.append(True)
         return real(*args)
-    monkeypatch.setattr(services, 'parse_bytes', spy)
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
         config = store.read()
         config.profiles['default'].name = 'Before'
         store.save(config, expected_revision=0)
+        monkeypatch.setattr(profiles, 'parse_bytes', spy)
         daemon = Daemon(store)
         now = [100.0]
         daemon.clock = lambda: now[0]
@@ -660,13 +660,14 @@ def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path
 
 
 def test_oversized_profile_file_is_rejected_by_the_watcher_before_hashing_or_parsing(tmp_path, monkeypatch):
+    import gillete.profiles as profiles
     import gillete.service as services
     calls = []
-    monkeypatch.setattr(services, 'parse_bytes', lambda *args: calls.append('parse'))
-    monkeypatch.setattr(services, 'hashlib', SimpleNamespace(sha256=lambda *args: calls.append('hash')))
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
         daemon = Daemon(store)
+        monkeypatch.setattr(profiles, 'parse_bytes', lambda *args: calls.append('parse'))
+        monkeypatch.setattr(services, 'hashlib', SimpleNamespace(sha256=lambda *args: calls.append('hash')))
         store.path.write_bytes(b' ' * (5 * 1024 * 1024))
         await daemon.reload_config()
         assert 'size limit' in daemon.config_error and not calls
@@ -713,9 +714,9 @@ def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
         daemon = Daemon(store)
         published = []
         original = daemon.coordinator.reload
-        async def record(config):
-            published.append(dict(config.pinned))
-            await original(config)
+        async def record(prepared):
+            published.append(dict(prepared.config.pinned))
+            await original(prepared)
         daemon.coordinator.reload = record
         # Someone else adds a profile; the watcher has not seen it yet.
         config = store.read()
@@ -730,4 +731,151 @@ def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
         # The pin's own file is recognised and not parsed or published again.
         await daemon.reload_config()
         assert len(published) == 2 and not daemon.config_error
+    asyncio.run(check())
+
+
+def stored_actions(model):
+    from gillete.model import Action, MODEL_CONTROLS
+    return {(control, shifted): Action('disabled')
+            for control in MODEL_CONTROLS[model] for shifted in (False, True)}
+
+
+def attached_session(daemon, model, tmp_path):
+    """A real DeviceSession with an engine, as a running session has after preflight."""
+    from gillete.engine import Engine
+    from gillete.macros import KeyLedger, RecordingOutput
+    device = Device(model, 'Test', '2.4 GHz', 0xB4 if model == MODELS[0] else 0xE8, '/test', 'test-' + model)
+    session = DeviceSession(device, daemon.coordinator, tmp_path, daemon.pin)
+    session.engine = Engine(model, daemon.coordinator.config.select(model, daemon.coordinator.window),
+                            KeyLedger(RecordingOutput()), stored=stored_actions(model))
+    daemon.sessions[model] = session
+    return session
+
+
+def large_library(store, count=20, steps=1_000):
+    """count profiles, all reachable on both mice through rules, each with a long macro."""
+    from gillete.model import Action, Layers, Profile, Step
+    from gillete.profiles import Rule
+    config = store.read()
+    for index in range(1, count):
+        keys = tuple(Step('down' if n % 2 == 0 else 'up', key='KEY_A') for n in range(steps))
+        config.profiles[f'p{index}'] = Profile(f'p{index}', f'Profile {index}', Layers(normal={
+            'side_1': Action('macro', steps=keys)}))
+        config.rules.append(Rule(f'p{index}', app_class=f'app-{index}'))
+    store.save(config, expected_revision=config.revision)
+
+
+def external_pin(store, model, identifier):
+    config = store.read()
+    config.pinned[model] = identifier
+    store.save(config, expected_revision=config.revision)
+
+
+def test_pinning_the_v2_keeps_the_v3_turbo_when_its_profile_is_unchanged(tmp_path):
+    from gillete.model import Profile
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        engine, profile = turbo_engine(MODELS[1])
+        config = store.read()
+        config.profiles['default'] = profile
+        config.profiles['other'] = Profile('other', 'Other')
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        v2, _ = turbo_engine(MODELS[0])
+        await daemon.coordinator.attach('v2', v2)
+        await daemon.coordinator.attach('v3', engine)
+        await engine.press('side_1')
+        await engine.release('side_1')
+        await asyncio.sleep(0)
+        generation = engine.generation
+        assert engine.macros.jobs
+        await daemon.pin(MODELS[0], 'other')
+        assert daemon.coordinator.config.revision == 2 and v2.profile.id == 'other'
+        assert engine.macros.jobs and engine.generation == generation
+        await daemon.coordinator.detach('v2')
+        await daemon.coordinator.detach('v3')
+    asyncio.run(check())
+
+
+def test_pin_and_reload_with_a_large_library_do_no_structural_validation_on_the_loop(tmp_path, monkeypatch):
+    from gillete.profiles import Configuration
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        large_library(store, count=20, steps=1_000)
+        daemon = Daemon(store)
+        for model in MODELS:
+            session = attached_session(daemon, model, tmp_path)
+            await daemon.coordinator.attach(model, session.engine)
+        checked = []
+        for session in daemon.sessions.values():
+            original = session.validate_profiles
+            def spy(config, original=original, model=session.device.model):
+                checked.append(model)
+                return original(config)
+            session.validate_profiles = spy
+        on_loop = []
+        validate = Configuration.validate
+        def spy_validate(config):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                pass
+            return validate(config)
+        monkeypatch.setattr(Configuration, 'validate', spy_validate)
+        await daemon.pin(MODELS[0], 'p3')
+        assert sorted(checked) == sorted(MODELS)
+        # Another program edits the file (off the loop: it is not the daemon).
+        await asyncio.to_thread(external_pin, store, MODELS[1], 'p4')
+        checked.clear()
+        await daemon.reload_config()
+        assert sorted(checked) == sorted(MODELS) and not daemon.config_error
+        assert daemon.coordinator.config.pinned == {MODELS[0]: 'p3', MODELS[1]: 'p4'}
+        assert not on_loop
+        daemon.sessions.clear()
+        for model in MODELS:
+            await daemon.coordinator.detach(model)
+    asyncio.run(check())
+
+
+def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_pin(tmp_path):
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        large_library(store, count=20, steps=1_000)
+        daemon = Daemon(store)
+        for model in MODELS:
+            session = attached_session(daemon, model, tmp_path)
+            await daemon.coordinator.attach(model, session.engine)
+        loop = asyncio.get_running_loop()
+        gaps = []
+        async def ticker():
+            last = loop.time()
+            while True:
+                await asyncio.sleep(.001)
+                now = loop.time()
+                gaps.append(now - last)
+                last = now
+        timer = asyncio.create_task(ticker())
+        try:
+            await asyncio.sleep(.01)
+            pin = asyncio.create_task(daemon.pin(MODELS[0], 'p5'))
+            await asyncio.sleep(0)
+            assert not pin.done()
+            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
+            await pin
+            pin_stall = max(gaps)
+            gaps.clear()
+            await asyncio.to_thread(external_pin, store, MODELS[1], 'p6')
+            gaps.clear()
+            await daemon.reload_config()
+            await asyncio.sleep(.01)
+            reload_stall = max(gaps)
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+        assert daemon.coordinator.config.pinned == {MODELS[0]: 'p5', MODELS[1]: 'p6'}
+        assert pin_stall < .05 and reload_stall < .05, (pin_stall, reload_stall)
+        daemon.sessions.clear()
+        for model in MODELS:
+            await daemon.coordinator.detach(model)
     asyncio.run(check())

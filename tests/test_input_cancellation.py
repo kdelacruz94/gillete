@@ -18,7 +18,7 @@ from gillete.focus import ProfileCoordinator
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.hardware import Snapshot
 from gillete.model import Action, Layers, MODELS, Profile
-from gillete.profiles import Configuration, Rule, Window
+from gillete.profiles import Configuration, Rule, Window, prepare
 from gillete.onboard import Location
 from gillete.protocol import DeviceUnavailable, ProtocolError
 from gillete.reports import Frame
@@ -83,7 +83,7 @@ def test_buffered_press_never_runs_after_cancellation_until_release_and_fresh_pr
             elif boundary == 'profile':
                 config = deepcopy(coordinator.config)
                 config.pinned[MODELS[0]] = 'next'
-                await coordinator.reload(config)
+                await coordinator.reload(prepare(config))
             elif boundary == 'emergency':
                 await engine.cancel(preserve_pointer=False)
             elif boundary == 'focus_query':
