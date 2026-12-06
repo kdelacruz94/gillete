@@ -483,6 +483,24 @@ PYTHONPATH=src python -m gillete.cli example herdr
 python -m pytest -q
 ```
 
+The tests need Python 3.14, libxkbcommon 1.11 or newer with xkb-data
+(xkeyboard-config), GObject introspection for GLib and Gio, and cairo. On Arch,
+Gillete's dependencies plus python-pytest and ruff are enough. Elsewhere,
+install the pinned Python packages in a venv and run the suite and the linter:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pip install -e .
+python -m pytest -q
+ruff check
+```
+
+`tests/conftest.py` gives every test a temporary HOME and XDG directories,
+offscreen Qt, no session bus or compositor and no picture downloads, so the
+suite never touches the running service, your profiles or a mouse. CI
+(`.github/workflows/test.yml`) runs the same commands on a GitHub-hosted
+Ubuntu 26.04 runner for every push and pull request.
+
 The opt-in `.venv/bin/python tools/diagnose_fkeys.py --all-function-keys`
 opens a short-lived Wayland window and checks actual F13–F24 delivery through
 the engine and uinput. It requires focus, emits only into its own active window,
