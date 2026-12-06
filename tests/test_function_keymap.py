@@ -23,14 +23,22 @@ def test_real_library_removes_modified_f23_and_f24_aliases(format):
     with xkb.context() as context, xkb.keymap(context, names=names, format=format) as original, \
             xkb.keymap(context, text=result.text, format=format) as corrected, \
             xkb.state(original) as old, xkb.state(corrected) as new:
+        # xkeyboard-config releases differ in which of these aliases they define
+        # (Ubuntu 26.04's has the F23 one only); every one present is removed.
+        aliased = []
         for number, modifiers, old_symbol in ((23, ('Shift', 'Mod4'), 'XF86Assistant'),
                                               (24, ('Control', 'Mod4'), 'XF86TouchpadToggle')):
             code = getattr(ecodes, f'KEY_F{number}') + 8
+            plain = xkb.keysym_from_name(f'F{number}'.encode(), 0)
             for state, keymap in ((old, original), (new, corrected)):
                 xkb.state_update_mask(state, mask(xkb, keymap, *modifiers), 0, 0, 0, 0, 0)
-            assert xkb.state_key_get_one_sym(old, code) == xkb.keysym_from_name(old_symbol.encode(), 0)
-            assert xkb.state_key_get_one_sym(new, code) == xkb.keysym_from_name(f'F{number}'.encode(), 0)
+            before = xkb.state_key_get_one_sym(old, code)
+            assert before in (xkb.keysym_from_name(old_symbol.encode(), 0), plain)
+            if before != plain:
+                aliased.append(number)
+            assert xkb.state_key_get_one_sym(new, code) == plain
             assert not xkb.state_key_get_consumed_mods(new, code)
+        assert aliased, 'This xkeyboard-config defines neither alias, so nothing was removed'
         assert xkb.keymap_layout_get_name(corrected, 0).decode() == result.layout_names[0]
         assert result.layout_names[0].startswith(MARKER + ': ')
 

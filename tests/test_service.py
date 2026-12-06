@@ -17,7 +17,7 @@ from gillete.focus import ProfileCoordinator
 from gillete.hardware import Snapshot
 from gillete.model import MODELS
 from gillete.onboard import Location
-from gillete.profiles import Configuration, ProfileStore, Window
+from gillete.profiles import Configuration, ProfileStore, Window, prepare
 from gillete.protocol import ProtocolError
 from gillete.service import Daemon, request
 from gillete.stop_shortcut import StopShortcut
@@ -1007,6 +1007,12 @@ def large_library(store, count=20, steps=1_000):
     store.save(config, expected_revision=config.revision)
 
 
+def timed(work):
+    started = time.perf_counter()
+    work()
+    return time.perf_counter() - started
+
+
 def external_pin(store, model, identifier):
     config = store.read()
     config.pinned[model] = identifier
@@ -1084,6 +1090,10 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
         large_library(store, count=20, steps=1_000)
+        # Reading and preparing this library is the work that must stay off the
+        # loop. Timed on this machine, so a slower one gets a matching budget: a
+        # stall of half that means part of it is back on the loop.
+        budget = min(timed(lambda: prepare(store.read())) for _ in range(3)) / 2
         daemon = Daemon(store)
         for model in MODELS:
             session = attached_session(daemon, model, tmp_path)
@@ -1116,7 +1126,7 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
             timer.cancel()
             await asyncio.gather(timer, return_exceptions=True)
         assert daemon.coordinator.config.pinned == {MODELS[0]: 'p5', MODELS[1]: 'p6'}
-        assert pin_stall < .05 and reload_stall < .05, (pin_stall, reload_stall)
+        assert pin_stall < budget and reload_stall < budget, (pin_stall, reload_stall, budget)
         daemon.sessions.clear()
         for model in MODELS:
             await daemon.coordinator.detach(model)

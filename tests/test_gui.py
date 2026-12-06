@@ -1764,7 +1764,9 @@ def test_classic_save_after_an_outside_save_reloads_once_and_the_next_save_succe
 def wait_for_gui(app, predicate):
     import time
     from PySide6.QtTest import QTest
-    deadline = time.monotonic() + 3
+    # A hang guard, not a speed check: it returns as soon as the predicate holds.
+    # Shared CI runners can take seconds to schedule a worker thread.
+    deadline = time.monotonic() + 10
     while not predicate() and time.monotonic() < deadline:
         app.processEvents()
         QTest.qWait(1)
