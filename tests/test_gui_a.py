@@ -740,3 +740,125 @@ def test_stop_all_with_a_failing_reply_shows_the_error_not_success(app, isolated
         assert window.toast.message.text() == 'Stop all failed: Could not release a held key'
     finally:
         close(window)
+
+
+def shown(window):
+    window.show()
+    window.activateWindow()
+    assert QTest.qWaitForWindowActive(window)
+    return window
+
+
+def test_alt_l_opens_the_shown_tabs_button_list_and_enter_edits_a_button(app, isolated, monkeypatch):
+    opened = []
+
+    def answer(dialog):
+        opened.append(dialog.windowTitle())
+        return dialog.DialogCode.Rejected
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        shown(window)
+        for model, other in ((V2, V3), (V3, V2)):
+            window.show_tab(model)
+            tab = window.mice[model]
+            assert window.images.available(model) and not tab.customize.list.isVisible()
+            assert tab.customize.stage.accessibleDescription() == 'Mouse picture; press Alt+L for the button list'
+            assert tab.list_toggle.focusPolicy() & Qt.FocusPolicy.TabFocus
+            tab.list_toggle.setFocus()
+            QTest.keyClick(tab.list_toggle, Qt.Key.Key_L, Qt.KeyboardModifier.AltModifier)
+            listing = tab.customize.list
+            assert listing.isVisible() and listing.hasFocus()
+            assert not window.mice[other].customize.list.hasFocus()
+            listing.setCurrentItem(listing.rows['side_2'])
+            for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                QTest.keyClick(listing, key)
+                assert opened.pop().startswith('Side 2 · Standard · Everyday · ' + {V2: 'Naga V2', V3: 'Naga V3'}[model])
+                assert listing.current_control() == 'side_2'
+    finally:
+        close(window)
+
+
+def test_menu_key_and_shift_f10_on_a_list_row_open_its_menu(app, isolated):
+    from PySide6.QtCore import QTimer
+    menus = []
+
+    def read_and_close_menu():
+        menu = QApplication.activePopupWidget()
+        if menu is None:
+            QTimer.singleShot(10, read_and_close_menu)
+            return
+        menus.append([action.text() for action in menu.actions()])
+        menu.close()
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        shown(window)
+        tab = window.mice[V2]
+        tab.show_button_list()
+        listing = tab.customize.list
+        listing.setCurrentItem(listing.rows['side_4'])
+        for key, modifier in ((Qt.Key.Key_Menu, Qt.KeyboardModifier.NoModifier),
+                              (Qt.Key.Key_F10, Qt.KeyboardModifier.ShiftModifier)):
+            QTimer.singleShot(0, read_and_close_menu)
+            QTest.keyClick(listing, key, modifier)
+            assert 'Copy to Naga V3 Pro' in menus.pop()
+    finally:
+        close(window)
+
+
+def test_the_edited_row_stays_current_after_the_list_is_rebuilt(app, isolated, monkeypatch):
+    new = KEY('F7')
+
+    def answer(dialog):
+        dialog.action = new
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    try:
+        shown(window)
+        tab = window.mice[V2]
+        tab.show_button_list()
+        listing = tab.customize.list
+        listing.setCurrentItem(listing.rows['side_3'])
+        QTest.keyClick(listing, Qt.Key.Key_Return)
+        assert store.read().profiles['default'].overrides[V2].normal['side_3'] == new
+        assert listing.current_control() == 'side_3' and listing.rows['side_3'].text(1) == 'F7'
+    finally:
+        close(window)
+
+
+def test_focused_buttons_look_different(app, isolated):
+    from PySide6.QtWidgets import QPushButton
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        shown(window)
+        window.show_tab('profiles')
+        buttons = {b.text(): b for b in window.profiles_page.findChildren(QPushButton)}
+        window.show_tab(V2)
+        tab = window.mice[V2]
+        cases = {'link': buttons['+ New profile'], 'primary': buttons['Save rules'],
+                 'checked tab': window.tabs.buttons[V2], 'unchecked tab': window.tabs.buttons['profiles'],
+                 'segment': tab.customize.layer.buttons['std']}
+        window.show_tab('profiles')
+        for name, button in cases.items():
+            if name == 'segment':
+                window.show_tab(V2)
+            assert button.isVisible(), name
+            window.stop_button.setEnabled(True)
+            window.stop_button.setFocus()
+            app.processEvents()
+            plain = button.grab().toImage()
+            button.setFocus(Qt.FocusReason.TabFocusReason)
+            app.processEvents()
+            assert button.hasFocus(), name
+            assert button.grab().toImage() != plain, name
+        tab.show_button_list()
+        listing = tab.customize.list
+        window.stop_button.setFocus()
+        app.processEvents()
+        plain = listing.grab().toImage()
+        listing.setFocus()
+        app.processEvents()
+        assert listing.grab().toImage() != plain
+    finally:
+        close(window)

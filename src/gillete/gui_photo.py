@@ -40,6 +40,9 @@ class PhotoStage(QWidget):
         self.shifted = False
         self.selected = None
         self.hover = None
+        if not small:
+            self.setAccessibleName('Mouse picture')
+            self.setAccessibleDescription('Mouse picture; press Alt+L for the button list')
 
     def set_content(self, model, view, image, labels, options: Options, *, shifted=False, selected=None):
         self.model, self.view, self.image, self.labels = model, view, image, labels
