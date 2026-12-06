@@ -100,6 +100,20 @@ def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp
     assert json.loads(output.read_text()) == ['space name', '$(touch ignored)', '--']
 
 
+def test_desktop_launch_runs_gio_in_its_own_transient_scope(tmp_path, monkeypatch):
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/nonexistent/test-bus')
+    desktop = tmp_path / 'example.desktop'
+    monkeypatch.setattr(applications, 'desktop_application',
+                        lambda identifier: SimpleNamespace(get_filename=lambda: str(desktop)))
+    action = Action('launch', desktop_id='example.desktop')
+    assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--',
+                                      '/usr/bin/gio', 'launch', str(desktop))
+    monkeypatch.setattr(applications.shutil, 'which', lambda name: None)
+    assert launch_command(action) == ('/usr/bin/gio', 'launch', str(desktop))
+
+
 def test_argv_launch_spawns_directly_without_a_reachable_systemd_run(tmp_path, monkeypatch):
     action = Action('launch', argv=('/usr/bin/true', 'one'))
     runner = fake_systemd_run(tmp_path)
@@ -163,7 +177,10 @@ async def main():
 asyncio.run(main())
 '''
     env = {**os.environ, 'XDG_DATA_HOME': str(user), 'XDG_DATA_DIRS': str(system),
-           'XDG_CURRENT_DESKTOP': 'Hyprland', 'LC_ALL': 'C', 'LANGUAGE': 'C'}
+           'XDG_CURRENT_DESKTOP': 'Hyprland', 'LC_ALL': 'C', 'LANGUAGE': 'C',
+           # No reachable user bus, so the launch never creates a scope on the real service manager.
+           'XDG_RUNTIME_DIR': str(tmp_path / 'no-runtime')}
+    env.pop('DBUS_SESSION_BUS_ADDRESS', None)
     result = subprocess.run([sys.executable, '-c', program, str(tmp_path)], env=env, capture_output=True, timeout=5)
     assert result.returncode == 0, result.stderr.decode()
     assert json.loads(output.read_text()) == {'args': args, 'cwd': str(workdir)}

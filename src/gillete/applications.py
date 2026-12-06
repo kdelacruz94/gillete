@@ -59,16 +59,19 @@ def scope_runner():
 def launch_command(action):
     if action.kind != 'launch':
         raise ConfigurationError('Expected a program-launch action')
-    if not action.desktop_id:
-        # A transient scope of its own takes the program out of the daemon's
-        # cgroup, so the unit's process cleanup on stop or restart does not reach
-        # it. Without systemd-run the program is spawned directly, as before.
-        runner = scope_runner()
-        return (runner, '--user', '--scope', '--collect', '--', *action.argv) if runner else action.argv
-    app = desktop_application(action.desktop_id)
-    filename = app.get_filename()
-    if not filename or not Path(filename).is_absolute():
-        raise ConfigurationError('The installed application has no desktop file')
-    # GIO owns desktop Exec expansion, D-Bus activation, terminal launching and
-    # working-directory handling. We never parse an Exec line as a shell command.
-    return ('/usr/bin/gio', 'launch', filename)
+    if action.desktop_id:
+        app = desktop_application(action.desktop_id)
+        filename = app.get_filename()
+        if not filename or not Path(filename).is_absolute():
+            raise ConfigurationError('The installed application has no desktop file')
+        # GIO owns desktop Exec expansion, D-Bus activation, terminal launching and
+        # working-directory handling. We never parse an Exec line as a shell command.
+        command = ('/usr/bin/gio', 'launch', filename)
+    else:
+        command = action.argv
+    # A transient scope of its own takes the program (and, for gio, the
+    # application it starts) out of the daemon's cgroup, so the unit's process
+    # cleanup on stop or restart does not reach it. Without systemd-run the
+    # program is spawned directly, as before.
+    runner = scope_runner()
+    return (runner, '--user', '--scope', '--collect', '--', *command) if runner else command
