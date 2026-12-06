@@ -23,6 +23,7 @@ from .keyboard_map import KeyboardLost
 from .macros import KeyLedger
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
+from .profiles import PreparedConfig
 from .reports import decode
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
@@ -83,6 +84,13 @@ class DeviceSession:
         self.failure = None
         self.launch_waiters = set()
         self.needs_mode_check = False
+        # The PreparedConfig the full preflight (device checks and native
+        # macro verification) ran against, and the last one the device check
+        # accepted. Attachment and publication compare them by identity.
+        self.preflight = None
+        self.checked = None
+        # Profile switches this session's buttons admitted; the daemon owns them.
+        self.pins = set()
         from .control_trace import ControlTrace
         self.input_trace = ControlTrace() if trace_controls else None
 
@@ -206,6 +214,25 @@ class DeviceSession:
                           device_action_issues(profile, self.device.model, self.engine.stored, self.snapshot))
         if issues:
             raise ProtocolError('Device-action configuration needs attention: ' + '; '.join(issues))
+        if isinstance(config, PreparedConfig):
+            self.checked = config
+
+    async def verify_required_macros(self, prepared):
+        from .stored_native import required_ids, verify as verify_native_macros
+        required = required_ids(self.snapshot, reachable_profiles(prepared, self.device.model, self.engine.stored))
+        await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+
+    async def attach(self):
+        """Attach under the publication lock, after a preflight against the current configuration."""
+        async with self.coordinator.publication:
+            prepared = self.coordinator.prepared
+            if prepared is not self.preflight:
+                # A reload or pin published a new configuration while this
+                # session was setting up: check it before admitting input.
+                self.validate_profiles(prepared)
+                await self.verify_required_macros(prepared)
+                self.preflight = prepared
+            await self.coordinator.attach(self.device.identity, self.engine)
 
     def recover_previous_mode(self):
         # Only this app's mode leases are considered; no binding journal is
@@ -291,7 +318,10 @@ class DeviceSession:
             if not self.current_input(generation):
                 continue
             if kind == 'profile':
-                await self.pin_profile(self.device.model, target)
+                admitted = await self.pin_profile(self.device.model, target)
+                if isinstance(admitted, asyncio.Future):
+                    self.pins.add(admitted)
+                    admitted.add_done_callback(self.pins.discard)
             else:
                 await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target, generation=generation)
 
@@ -322,7 +352,8 @@ class DeviceSession:
                                  device_action=lambda target: self.enqueue('native', target),
                                  select_profile=lambda target: self.enqueue('profile', target),
                                  input_boundary=self.capture_pending)
-            self.validate_profiles(self.coordinator.prepared)
+            self.preflight = self.coordinator.prepared
+            self.validate_profiles(self.preflight)
             if not self.coordinator.available:
                 raise SessionInterrupted('Hyprland focus monitoring is unavailable')
             if self.stop_requested.is_set():
@@ -336,10 +367,7 @@ class DeviceSession:
             self.io.__enter__()
             if await self.hardware_call(self.io.device_serial) != self.snapshot.serial:
                 raise ProtocolError('Mouse identity changed after inspection')
-            from .stored_native import required_ids, verify as verify_native_macros
-            required = required_ids(self.snapshot, reachable_profiles(
-                self.coordinator.prepared, self.device.model, self.engine.stored))
-            await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+            await self.verify_required_macros(self.preflight)
             if self.stop_requested.is_set():
                 return
             self.open_inputs()
@@ -349,7 +377,7 @@ class DeviceSession:
                 return
             controls = Controls(self.io, self.snapshot, self.state)
             router = Router(self.engine, trace=self.input_trace)
-            await self.coordinator.attach(self.device.identity, self.engine)
+            await self.attach()
             attached = True
             if self.failure.done():
                 raise self.failure.result()
@@ -432,3 +460,8 @@ class DeviceSession:
                     self.cleanup_error('Input release failed', error)
             self.fds.clear()
             self.evdev.clear()
+            # Never cancel an admitted profile switch: wait for it to settle
+            # (bounded by the file-lock wait plus the save), after the mouse
+            # itself has been restored.
+            if self.pins:
+                await asyncio.gather(*self.pins, return_exceptions=True)

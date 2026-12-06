@@ -26,6 +26,10 @@ class ProfileCoordinator:
         self.focus_revision = 0
         self.move_revision = 0
         self.lock = asyncio.Lock()
+        # Held for a whole read-through-publication (a reload or a pin) and by
+        # a session while it attaches, so no session attaches against a
+        # configuration that is about to be replaced.
+        self.publication = asyncio.Lock()
 
     @property
     def config(self) -> Configuration:

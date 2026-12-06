@@ -879,3 +879,249 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
         for model in MODELS:
             await daemon.coordinator.detach(model)
     asyncio.run(check())
+
+
+def hold_profile_lock(store):
+    import fcntl
+    import os
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    holder = os.open(store.path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return holder
+
+
+def two_profile_store(tmp_path, *, button=False):
+    from gillete.model import Action, Layers, Profile
+    store = ProfileStore(tmp_path / 'profiles.json')
+    config = store.read()
+    if button:
+        config.profiles['default'] = Profile('default', 'Default', Layers(normal={
+            'side_1': Action('profile', target='other')}))
+    config.profiles['other'] = Profile('other', 'Other')
+    store.save(config, expected_revision=0)
+    return store
+
+
+def test_profile_button_pin_gives_up_on_a_held_file_lock_and_the_daemon_keeps_answering(tmp_path):
+    import os
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        session = attached_session(daemon, MODELS[0], tmp_path)
+        await daemon.coordinator.attach(MODELS[0], session.engine)
+        holder = hold_profile_lock(store)
+        try:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            task = await daemon.request_pin(MODELS[0], 'other')
+            await asyncio.sleep(.2)
+            assert not task.done() and daemon.pin_tasks == {task}
+            await asyncio.wait_for(daemon.command({'command': 'status'}), .1)
+            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
+            await asyncio.wait_for(task, 2.5)
+            assert loop.time() - started < 2.5
+        finally:
+            os.close(holder)
+        assert session.action_error.startswith('Could not switch profile: ')
+        assert 'another program' in session.action_error
+        assert daemon.coordinator.config.pinned == {} and store.read().pinned == {}
+        assert not session.stop_requested.is_set() and not daemon.pin_tasks
+        daemon.sessions.clear()
+        await daemon.coordinator.detach(MODELS[0])
+    asyncio.run(check())
+
+
+def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
+    """A real DeviceSession whose hardware is faked so run() reaches ready."""
+    import socket
+    import threading
+    import gillete.device_session as sessions
+    from gillete.driver_mode import ModeLease
+    from gillete.macros import RecordingOutput
+    device = Device(model, 'Test', '2.4 GHz', 0xB4, '/test', 'test')
+    snapshot = Snapshot(0xB4, model, 'test', 1, (1,), 1, set(CONTROL_IDS[model].values()),
+                        {Location(1, c, l): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
+                         for c in CONTROL_IDS[model].values() for l in (0, 1)},
+                        {'dpi': '01070807080000', 'stages': '01010101032003200000' + '00' * 28})
+    class IO:
+        product, mode, closed = 0xB4, bytes(2), False
+        def __enter__(self): return self
+        def __exit__(self): self.closed = True
+        def device_serial(self): return 'test'
+        def execute(self, command): return self.mode
+        def _exchange(self, command): self.mode = command.payload
+    class Output(RecordingOutput):
+        def __init__(self, suffix):
+            super().__init__()
+            self.keymap = SimpleNamespace(watch=self.watch)
+        async def watch(self): await asyncio.Future()
+        async def prepare_keyboard(self): pass
+        async def restore_keyboard(self): pass
+        def close(self): pass
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    class Lease(ModeLease):
+        def enter(self):
+            loop.call_soon_threadsafe(reached.set)
+            if gate is not None and not gate.wait(3):
+                raise RuntimeError('Test lease gate was not opened')
+            return super().enter()
+    io = IO()
+    monkeypatch.setattr(sessions, 'inspect', lambda *_: snapshot)
+    monkeypatch.setattr(sessions, 'transport', lambda *_: io)
+    monkeypatch.setattr(sessions, 'UInputOutput', Output)
+    monkeypatch.setattr(sessions, 'ModeLease', Lease)
+    monkeypatch.setattr(sessions, 'Controls', lambda *_args: SimpleNamespace())
+    state = tmp_path / 'state'
+    state.mkdir(exist_ok=True)
+    session = DeviceSession(device, daemon.coordinator, state, daemon.request_pin)
+    reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    reader.setblocking(False)
+    fd = reader.detach()
+    monkeypatch.setattr(session, 'open_inputs', lambda: session.fds.update({fd: '02'}))
+    daemon.sessions[model] = session
+    daemon.tasks[model] = asyncio.create_task(session.run())
+    return session, writer, reached
+
+
+async def until_ready(daemon, session, model=MODELS[0]):
+    async with asyncio.timeout(2):
+        while not session.ready:
+            assert not daemon.tasks[model].done(), session.error
+            await asyncio.sleep(.001)
+
+
+@pytest.mark.parametrize('file_lock', ['released', 'held'])
+def test_disable_during_an_admitted_pin_leaves_the_file_and_published_config_in_agreement(tmp_path, monkeypatch, file_lock):
+    import os
+    async def check():
+        store = two_profile_store(tmp_path, button=True)
+        daemon = Daemon(store)
+        daemon.coordinator.available = True
+        session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
+        daemon.requested.add(MODELS[0])
+        publications = []
+        original = daemon.coordinator.reload
+        async def record(prepared):
+            publications.append(daemon.publication_lock.locked())
+            await original(prepared)
+        daemon.coordinator.reload = record
+        holder = None
+        try:
+            await until_ready(daemon, session)
+            holder = hold_profile_lock(store)
+            writer.send(b'\0\0\x1e' + bytes(5))
+            writer.send(bytes(8))
+            async with asyncio.timeout(1):
+                while not daemon.pin_tasks:
+                    await asyncio.sleep(.001)
+            pin, = daemon.pin_tasks
+            disable = asyncio.create_task(daemon.command({'command': 'disable', 'model': MODELS[0]}))
+            await asyncio.sleep(.2)
+            assert not pin.done() and not disable.done()
+            if file_lock == 'released':
+                os.close(holder)
+                holder = None
+            await asyncio.wait_for(disable, 4)
+            assert pin.done() and daemon.tasks[MODELS[0]].done()
+        finally:
+            if holder is not None:
+                os.close(holder)
+            writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[MODELS[0]], *daemon.pin_tasks, return_exceptions=True)
+        on_disk = store.read().pinned.get(MODELS[0])
+        assert daemon.coordinator.config.pinned.get(MODELS[0]) == on_disk
+        assert on_disk == ('other' if file_lock == 'released' else None)
+        assert publications == ([True] if file_lock == 'released' else [])
+        if file_lock == 'held':
+            assert 'Could not switch profile' in session.action_error
+    asyncio.run(check())
+
+
+def test_session_attaching_during_a_pin_save_that_rejects_the_candidate_never_runs_it(tmp_path):
+    from gillete.model import Action, Layers, Profile
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = store.read()
+        # A shifted layer with no HyperShift trigger cannot run on a mouse
+        # whose stored actions resolve every button.
+        config.profiles['shifty'] = Profile('shifty', 'Shifty', Layers(shifted={'side_1': Action('keys', keys=('KEY_A',))}))
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        first = attached_session(daemon, MODELS[0], tmp_path)
+        first.failure = asyncio.get_running_loop().create_future()
+        await daemon.coordinator.attach(first.device.identity, first.engine)
+        late = None
+        saving, finish = asyncio.Event(), asyncio.Event()
+        original_save = store.save
+        def slow_save(*args, **kwargs):
+            asyncio.run_coroutine_threadsafe(mark(), loop).result()
+            asyncio.run_coroutine_threadsafe(finish.wait(), loop).result()
+            return original_save(*args, **kwargs)
+        async def mark(): saving.set()
+        loop = asyncio.get_running_loop()
+        store.save = slow_save
+        pin = asyncio.create_task(daemon.pin(MODELS[1], 'shifty'))
+        await asyncio.wait_for(saving.wait(), 1)
+        # A session reaches attachment while the save is in flight; its
+        # preflight ran against the configuration before the pin.
+        late = attached_session(daemon, MODELS[1], tmp_path)
+        late.failure = asyncio.get_running_loop().create_future()
+        await daemon.coordinator.attach(late.device.identity, late.engine)
+        finish.set()
+        await asyncio.wait_for(pin, 2)
+        candidate = daemon.coordinator.prepared
+        assert candidate.config.pinned == {MODELS[1]: 'shifty'} and store.read().pinned == {MODELS[1]: 'shifty'}
+        assert late.stop_requested.is_set() and 'Assign HyperShift' in str(late.failure.result())
+        assert late.device.identity not in daemon.coordinator.engines and late.engine.profile.id == 'default'
+        assert first.device.identity in daemon.coordinator.engines and first.checked is candidate
+        assert not first.stop_requested.is_set()
+        daemon.sessions.clear()
+        await daemon.coordinator.detach(first.device.identity)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('publication', ['reload', 'pin'])
+def test_session_preflighted_against_an_old_configuration_checks_the_new_one_before_input(tmp_path, monkeypatch, publication):
+    import threading
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        daemon.coordinator.available = True
+        gate = threading.Event()
+        session, writer, reached = running_session(monkeypatch, daemon, tmp_path, gate=gate)
+        checks = []
+        original = session.validate_profiles
+        def spy(config):
+            checks.append((config, session.ready, session.device.identity in daemon.coordinator.engines))
+            return original(config)
+        session.validate_profiles = spy
+        verified = []
+        original_verify = session.verify_required_macros
+        async def verify(prepared):
+            verified.append(prepared)
+            await original_verify(prepared)
+        session.verify_required_macros = verify
+        try:
+            await asyncio.wait_for(reached.wait(), 1)
+            old = session.preflight
+            assert old is daemon.coordinator.prepared
+            if publication == 'reload':
+                await asyncio.to_thread(external_pin, store, MODELS[0], 'other')
+                await daemon.reload_config()
+            else:
+                await daemon.pin(MODELS[0], 'other')
+            new = daemon.coordinator.prepared
+            assert new is not old and not daemon.config_error
+            gate.set()
+            await until_ready(daemon, session)
+            assert session.preflight is new and verified == [old, new]
+            assert (new, False, False) in checks
+            assert session.engine.profile.id == 'other'
+        finally:
+            gate.set()
+            writer.close()
+            session.stop_requested.set()
+            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+    asyncio.run(check())

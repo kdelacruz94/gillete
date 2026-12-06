@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -231,17 +232,32 @@ class ProfileStore:
         return parse_bytes(data, self.path)
 
     @contextmanager
-    def _lock(self):
+    def _lock(self, timeout: float | None = None):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Profiles are being saved by another program; try again") from None
+                        time.sleep(.05)
             yield
 
-    def save(self, config: Configuration, *, expected_revision: int) -> bytes:
-        """Write the configuration atomically and return the bytes written."""
+    def save(self, config: Configuration, *, expected_revision: int, lock_timeout: float | None = None) -> bytes:
+        """Write the configuration atomically and return the bytes written.
+
+        lock_timeout bounds the wait for another writer's file lock; None
+        waits as long as it takes.
+        """
         config.validate()
-        with self._lock():
+        with self._lock(lock_timeout):
             if self.read().revision != expected_revision:
                 raise ConflictError("Profiles changed elsewhere. Reload before saving.")
             data = config.json()

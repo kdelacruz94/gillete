@@ -24,6 +24,7 @@ from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
 from .macros import key_label
 from .model import ConfigurationError, MODELS
+from .protocol import ProtocolError
 from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 
 
@@ -34,6 +35,8 @@ DISABLE_REPLY_SECONDS = 10
 # An unchanged stat token skips reading the profile file, but the file is
 # still read and hashed this often in case a rewrite kept the same token.
 CONFIG_RECHECK_SECONDS = 10
+# A pin waits at most this long for another program's lock on the profile file.
+SAVE_LOCK_SECONDS = 2
 
 
 class DesktopNotReady(ValueError):
@@ -75,7 +78,9 @@ class Daemon:
         self.command_lock = asyncio.Lock()
         # Serializes every read-through-publication of the configuration
         # (file reloads and profile pins), so the later one is in effect.
-        self.publication_lock = asyncio.Lock()
+        # Sessions take the same lock to attach.
+        self.publication_lock = self.coordinator.publication
+        self.pin_tasks = set()
         self.config_token = None
         self.config_digest = digest
         self.config_checked_at = 0.0
@@ -84,6 +89,54 @@ class Daemon:
     def validate_config(self, config):
         for session in self.sessions.values():
             session.validate_profiles(config)
+
+    async def publish(self, prepared):
+        """Commit a validated candidate, on the loop, with the publication lock held.
+
+        A session whose device check has not seen this candidate (one that
+        reached preflight after validate_config ran) is checked now. One that
+        rejects it is stopped fail-closed, and detached first, so it never
+        runs the candidate; the other sessions do.
+        """
+        rejected = []
+        for model, session in list(self.sessions.items()):
+            if getattr(session, 'engine', None) is None or getattr(session, 'checked', None) is prepared:
+                continue
+            try:
+                session.validate_profiles(prepared)
+            except Exception as error:
+                rejected.append((session, error))
+        for session, error in rejected:
+            failure = ProtocolError('The new profile configuration cannot run on this mouse: '
+                                    + (str(error) or type(error).__name__))
+            fail = getattr(session, 'fail', None)
+            if fail is not None:
+                fail(failure)
+            else:
+                session.stop_requested.set()
+            identity = getattr(getattr(session, 'device', None), 'identity', None)
+            if identity in self.coordinator.engines:
+                await self.coordinator.detach(identity)
+        await self.coordinator.reload(prepared)
+
+    async def request_pin(self, model, identifier):
+        """A profile button: admit the pin as a task the daemon owns, and return it.
+
+        The session that pressed the button neither runs nor cancels it.
+        """
+        task = asyncio.create_task(self.button_pin(model, identifier))
+        self.pin_tasks.add(task)
+        task.add_done_callback(self.pin_tasks.discard)
+        return task
+
+    async def button_pin(self, model, identifier):
+        try:
+            await self.pin(model, identifier)
+        except Exception as error:
+            # The mouse keeps running its current profile.
+            session = self.sessions.get(model)
+            if session is not None:
+                session.action_error = 'Could not switch profile: ' + (str(error) or type(error).__name__)
 
     def prepare_pin(self, model, identifier):
         """Worker thread: read the profile file, apply the pin and prepare it."""
@@ -97,16 +150,31 @@ class Daemon:
         return prepare(config)
 
     async def pin(self, model, identifier):
+        # The publication lock is held until the save and the publication
+        # have settled, whether they succeeded or failed.
         async with self.publication_lock:
             prepared = await asyncio.to_thread(self.prepare_pin, model, identifier)
             # Only the device-dependent check runs on the loop.
             self.validate_config(prepared)
             config = prepared.config
-            encoded = await asyncio.to_thread(self.store.save, config, expected_revision=config.revision)
+            save = asyncio.create_task(asyncio.to_thread(
+                self.store.save, config, expected_revision=config.revision, lock_timeout=SAVE_LOCK_SECONDS))
+            try:
+                encoded = await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # A saved file is still published, so it and the running
+                # configuration agree.
+                try:
+                    encoded = await save
+                except Exception:
+                    raise asyncio.CancelledError from None
+                self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
+                await self.publish(prepared)
+                raise
             # The watcher re-reads the new file once and finds it is what was
             # just published, so it does not parse it again.
             self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
-            await self.coordinator.reload(prepared)
+            await self.publish(prepared)
 
     def status(self):
         now = time.monotonic()
@@ -332,8 +400,8 @@ class Daemon:
             if len(matches) != 1:
                 self.errors[model] = 'Connect exactly one transport for this mouse' if matches else 'Mouse not connected'
                 continue
-            session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(), self.pin,
-                                    trace_controls=self.trace_controls)
+            session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(),
+                                                              self.request_pin, trace_controls=self.trace_controls)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
 
@@ -380,7 +448,7 @@ class Daemon:
             # The file changed: publish it. Mice whose selected profile is
             # unchanged keep running it (the coordinator compares tokens).
             self.validate_config(prepared)
-            await self.coordinator.reload(prepared)
+            await self.publish(prepared)
             self.config_error = ''
         except Exception as error:
             # Any failure is a configuration error; the watch task never dies.
@@ -562,6 +630,8 @@ class Daemon:
             for session in self.sessions.values():
                 session.stop_requested.set()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+            # Admitted profile switches settle (bounded by the file-lock wait).
+            await asyncio.gather(*self.pin_tasks, return_exceptions=True)
             try:
                 await self.emergency.remove()
             except (OSError, ValueError, RuntimeError):
