@@ -287,6 +287,10 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         baseline is (model, layer, control, value before the edit) for an edit of one binding. If the
         profiles changed elsewhere but that binding did not, the edit is made again on the saved ones.
         """
+        if identifier not in self.config.profiles:
+            # A reload while the button editor was open removed this profile.
+            self.toast.show_message('That profile was removed outside the editor; the change was not saved.')
+            return False
         before = deepcopy(self.config.profiles[identifier])
         try:
             change(self.config.profiles[identifier])

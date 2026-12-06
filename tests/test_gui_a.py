@@ -1025,6 +1025,25 @@ def answer_edits(monkeypatch, *actions):
     monkeypatch.setattr(ActionDialog, 'exec', answer)
 
 
+def test_an_edit_whose_profile_was_removed_while_the_editor_was_open_is_not_saved(app, isolated, monkeypatch):
+    gaming = Profile('gaming', 'Gaming')
+    window, store, _ = open_window(isolated, config_with(everyday(), gaming))
+
+    def answer(dialog):
+        # Another editor deletes the profile, and this window reloads, while the dialog is open.
+        save_elsewhere(store, lambda c: c.profiles.pop('gaming'))
+        window.reload_from_disk()
+        dialog.action = KEY('A')
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    try:
+        assert window.edit_control(V2, 'side_1', False, 'gaming') is False
+        assert window.toast.message.text() == 'That profile was removed outside the editor; the change was not saved.'
+        assert 'gaming' not in store.read().profiles and window.config == store.read()
+    finally:
+        close(window)
+
+
 def test_edits_after_an_outside_save_to_another_button_keep_it_and_undo_keeps_it(app, isolated, monkeypatch):
     window, store, _ = open_window(isolated, config_with(everyday()))
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: pytest.fail('warned: ' + args[2]))
