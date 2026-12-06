@@ -497,9 +497,11 @@ class Daemon:
                 pass
 
     async def start_preferences(self):
+        # A rejected later edit leaves the last good configuration in effect,
+        # startup choices included; only no configuration at all waits.
         if (not self.startup_pending or self.shutdown.is_set() or self.suspended or not self.seat_active
                 or not self.sleep_monitor_ready or not self.coordinator.available
-                or self.coordinator.focus_pending or self.config_error):
+                or self.coordinator.focus_pending or self.coordinator.prepared is None):
             return
         for model in list(self.startup_pending):
             if self.clock() < self.startup_retry_at.get(model, 0):

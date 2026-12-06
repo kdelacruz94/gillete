@@ -1467,6 +1467,30 @@ def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(t
     asyncio.run(check())
 
 
+def test_a_rejected_profile_change_does_not_hold_back_the_saved_startup_mice(tmp_path, monkeypatch):
+    # The mice keep the last good configuration, and so do its startup choices.
+    installed = []
+    async def install(shortcut):
+        installed.append(shortcut.label)
+        shortcut.installed = True
+    monkeypatch.setattr(EmergencyShortcut, 'install', install)
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = Configuration()
+        config.startup_models = [MODELS[1]]
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        assert not daemon.config_error and daemon.startup_pending == {MODELS[1]}
+        store.path.write_text('{"version": 1, "profiles": [')
+        await daemon.reload_config()
+        assert daemon.config_error.startswith('Latest profile change was not applied')
+        daemon.sleep_monitor_ready = daemon.coordinator.available = True
+        await daemon.coordinator.focus_changed(Window('0x1', 'app'))
+        await daemon.start_preferences()
+        assert daemon.requested == {MODELS[1]} and not daemon.startup_pending and installed
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize('problem', ['invalid', 'corrupt'])
 def test_daemon_started_with_a_bad_profile_file_is_inert_until_the_file_is_fixed(tmp_path, monkeypatch, problem):
     installed = []
