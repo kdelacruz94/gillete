@@ -35,7 +35,7 @@ def prepare_review(device, snapshot, profile):
             or any(bytes.fromhex(entry['raw']) != snapshot.records.get(Location(entry['bank'], entry['control'], entry['layer']))
                    for entry in before['records'] if entry['bank'] == snapshot.bank)):
         raise ProtocolError('Mouse state changed since inspection; read the mouse again before native macro review')
-    preview = tx.validate(document)
+    preview = tx.validate_strict(document)
     if not preview.assets:
         raise ProtocolError('This profile has no native macro candidates; use the ordinary Save to Mouse preview')
     return document
@@ -60,7 +60,7 @@ def save_review(device, prepared, path):
 
 def restore_review(device, path):
     document = hardware.read_journal(path)
-    tx.validate(document)
+    tx.validate_recovery(document, path)
     if device.product_id != document['before']['product'] or device.model != MODELS[1]:
         raise ProtocolError('Selected device differs from the native macro recovery identity')
     require_idle(device.model, path=socket_path())

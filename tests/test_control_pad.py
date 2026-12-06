@@ -18,13 +18,18 @@ from test_control_validation import Clock, NONCE, complete_report
 
 
 @pytest.fixture(scope='module')
-def app():
-    application = QApplication.instance() or QApplication([])
-    yield application
-    application.closeAllWindows()
-    application.processEvents()
-    for window in application.topLevelWidgets(): shiboken6.delete(window)
-    shiboken6.delete(application)
+def app(app):
+    """The shared application, with the windows this module left behind deleted at its end.
+
+    Windows from earlier modules are left alone: deleting them can crash.
+    """
+    earlier = {shiboken6.getCppPointer(window)[0] for window in app.topLevelWidgets()}
+    yield app
+    app.closeAllWindows()
+    app.processEvents()
+    for window in app.topLevelWidgets():
+        if shiboken6.getCppPointer(window)[0] not in earlier:
+            shiboken6.delete(window)
 
 
 def create(tmp_path, monkeypatch, model=MODELS[0]):

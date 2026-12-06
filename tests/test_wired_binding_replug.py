@@ -8,9 +8,6 @@ from gillete import wired_binding_replug as replug
 from gillete.hardware import read_journal
 from gillete.onboard import durable_json
 from gillete.protocol import ProtocolError
-from test_wired_binding_probe import experiment
-from test_wired_backend import connected
-from test_wired_capture import environment
 
 
 def plan(experiment):

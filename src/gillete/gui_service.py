@@ -1,6 +1,8 @@
 """Native service controls; opening this panel never enables a mouse."""
 
 import asyncio
+from dataclasses import dataclass
+import subprocess
 import sys
 
 from PySide6.QtCore import QProcess, QTimer, Signal
@@ -8,18 +10,61 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBox
 
 from .gui_hardware import HardwareJob
 from .model import MODELS
+from .profiles import default_path
 from .service import request
 from .profile_selection import Selection, select as select_profile
+
+
+SERVICE_UNIT = 'gillete.service'
+
+
+def user_systemctl(*arguments):
+    """Run `systemctl --user`; returns (exit status, message), with status None if it could not run."""
+    try:
+        result = subprocess.run(['systemctl', '--user', *arguments], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, str(error)
+    return result.returncode, result.stderr.strip() or result.stdout.strip()
+
+
+@dataclass(frozen=True)
+class ServiceStart:
+    ok: bool
+    message: str
+
+
+STARTING = 'Starting service… Saved startup mouse choices will apply.'
+
+
+def start_service_process(path):
+    """Start the daemon for this profile file. Runs systemctl, so call it off the GUI thread.
+
+    On the default profile file the installed user unit runs the daemon, so
+    systemd restarts it after a crash and stops it in order at logout. An
+    alternate --config, or no installed unit, keeps the detached spawn.
+    """
+    if path.resolve() == default_path().resolve() and user_systemctl('cat', SERVICE_UNIT)[0] == 0:
+        status, message = user_systemctl('start', SERVICE_UNIT)
+        if status == 0:
+            return ServiceStart(True, STARTING)
+        return ServiceStart(False, f'Could not start {SERVICE_UNIT}'
+                            + (f' (systemctl exit status {status})' if status is not None else '')
+                            + (f': {message}' if message else '.'))
+    ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(path), 'daemon'])
+    return ServiceStart(True, STARTING) if ok else ServiceStart(False, 'Could not start the service.')
 
 
 class ServicePanel(QWidget):
     updated = Signal(object)
     command_finished = Signal(str, object)
+    command_failed = Signal(str, str)  # A request that raised or that the service refused.
 
     def __init__(self, store, parent=None):
         super().__init__(parent)
         self.store = store
         self.job = None
+        self.stop_jobs = []
         self.last = None
         self.last_error = ''
         self.pending = []
@@ -34,7 +79,7 @@ class ServicePanel(QWidget):
         self.start_button.clicked.connect(self.start_service)
         tools.addWidget(self.start_button)
         stop = QPushButton('Stop all software actions')
-        stop.clicked.connect(lambda: self.send('stop-actions'))
+        stop.clicked.connect(self.stop_actions)
         tools.addWidget(stop)
         quit_button = QPushButton('Stop background service')
         quit_button.clicked.connect(lambda: self.send('shutdown'))
@@ -67,8 +112,13 @@ class ServicePanel(QWidget):
         self.send('ensure-service')
 
     def spawn_service(self):
-        ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(self.store.path), 'daemon'])
-        self.info.setPlainText('Starting service… Saved startup mouse choices will apply.' if ok else 'Could not start the service.')
+        """Synchronous start, for callers already off the GUI thread; the panel's own path is ensure-service."""
+        self.service_started(start_service_process(self.store.path))
+
+    def service_started(self, result):
+        self.info.setPlainText(result.message)
+        if not result.ok:
+            self.command_failed.emit('ensure-service', result.message)
 
     def poll(self):
         self.send('status', quiet=True)
@@ -86,11 +136,12 @@ class ServicePanel(QWidget):
                                      model=model, profile=profile, config_path=self.store.path)
             except (FileNotFoundError, ConnectionRefusedError):
                 if command == 'ensure-service':
-                    return None
+                    # No daemon: start one here, on the job's thread, so systemctl never blocks the window.
+                    return start_service_process(self.store.path)
                 raise
         self.job = HardwareJob(lambda: asyncio.run(run()), self)
         self.job.succeeded.connect(lambda data: self.succeeded(command, data))
-        self.job.failed.connect(lambda error: self.failed(error, quiet))
+        self.job.failed.connect(lambda error: self.failed(error, quiet, command))
         self.job.finished.connect(self.finished)
         self.job.start()
 
@@ -102,8 +153,8 @@ class ServicePanel(QWidget):
             self.send(command, model, quiet, profile)
 
     def succeeded(self, command, data):
-        if command == 'ensure-service' and data is None:
-            self.spawn_service()
+        if command == 'ensure-service' and isinstance(data, ServiceStart):
+            self.service_started(data)
             return
         if command == 'pin' and isinstance(data, Selection):
             if data.status is not None:
@@ -123,7 +174,25 @@ class ServicePanel(QWidget):
         self.status(data)
         self.command_finished.emit(command, data)
 
-    def failed(self, error, quiet):
+    def stop_actions(self):
+        """Send stop-actions at once on its own request, never queued behind another one."""
+        job = HardwareJob(lambda: asyncio.run(request('stop-actions', config_path=self.store.path)), self)
+        job.succeeded.connect(self.stop_succeeded)
+        job.failed.connect(lambda error: self.failed(error, False, 'stop-actions'))
+        job.finished.connect(lambda: self.stop_finished(job))
+        self.stop_jobs.append(job)
+        job.start()
+
+    def stop_succeeded(self, data):
+        self.status(data)
+        self.command_finished.emit('stop-actions', data)
+
+    def stop_finished(self, job):
+        if job in self.stop_jobs:
+            self.stop_jobs.remove(job)
+        job.deleteLater()
+
+    def failed(self, error, quiet, command=''):
         self.last_error = error
         if quiet:
             self.last = None
@@ -135,6 +204,7 @@ class ServicePanel(QWidget):
             self.updated.emit(None)
         else:
             self.info.setPlainText(error)
+            self.command_failed.emit(command, error)
 
     def status(self, data):
         self.last = data
@@ -176,3 +246,5 @@ class ServicePanel(QWidget):
         self.pending.clear()
         if self.job is not None:
             self.job.wait()
+        for job in list(self.stop_jobs):
+            job.wait()

@@ -95,3 +95,74 @@ def test_default_mouse_drag_survives_focus_change_but_not_emergency_stop():
         assert output.events[-1] == ('key', ecodes.BTN_LEFT, 0)
         assert not engine.ledger.holders
     asyncio.run(check())
+
+
+def test_virtual_keyboard_targets_the_hyprland_instance_the_focus_watcher_selected(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gillete import device_session as sessions, keyboard_map, runtime
+    from gillete.device_session import DeviceSession
+    from gillete.focus import HyprlandWatcher, ProfileCoordinator
+    from gillete.profiles import Configuration
+
+    # A daemon started by systemd may lack the variable; the watcher finds the
+    # instance by its event socket and the keymap must follow that choice.
+    monkeypatch.delenv('HYPRLAND_INSTANCE_SIGNATURE', raising=False)
+    (tmp_path / 'hypr/watched').mkdir(parents=True)
+    (tmp_path / 'hypr/watched/.socket2.sock').touch()
+    coordinator = ProfileCoordinator(Configuration())
+    watcher = HyprlandWatcher(coordinator, runtime=tmp_path)
+    assert watcher.signature == '' and coordinator.signature == ''
+    watcher.socket_path()
+    assert watcher.signature == coordinator.signature == 'watched'
+
+    class Device:
+        def __init__(self, events, **kwargs): pass
+        def close(self): pass
+    class Process:
+        returncode = 0
+        async def communicate(self): return b'ok', b''
+    commands = []
+    async def run(*argv, **kwargs):
+        commands.append(argv)
+        return Process()
+    monkeypatch.setattr(runtime, 'UInput', Device)
+    monkeypatch.setattr(keyboard_map.asyncio, 'create_subprocess_exec', run)
+    output = runtime.UInputOutput('00e8', signature=coordinator.signature)
+    asyncio.run(output.keymap.hyprctl('-j', 'devices'))
+    assert commands == [('hyprctl', '-i', 'watched', '-j', 'devices')]
+
+    # A session hands the watcher's choice to the output it creates.
+    created = []
+    def created_output(suffix, signature=None):
+        created.append(signature)
+        raise RuntimeError('stop after output creation')
+    monkeypatch.setattr(sessions, 'UInputOutput', created_output)
+    monkeypatch.setattr(sessions, 'from_snapshot', lambda snapshot: ({}, None))
+    monkeypatch.setattr(DeviceSession, 'recover_previous_mode', lambda self: None)
+    monkeypatch.setattr(DeviceSession, 'inspect_mouse', lambda self: None)
+    monkeypatch.setattr(DeviceSession, 'validate_profiles', lambda self, config: None)
+    coordinator.available = True
+    session = DeviceSession(SimpleNamespace(model=MODELS[0], product_id=0xB4, identity='test'), coordinator, tmp_path, None)
+    asyncio.run(session.run())
+    assert created == ['watched'] and session.error == 'stop after output creation'
+
+
+def test_wheel_burst_mapped_to_dpi_skips_excess_commands_and_keeps_the_session(tmp_path):
+    from types import SimpleNamespace
+    from gillete.device_session import DeviceSession
+    from gillete.focus import ProfileCoordinator
+    from gillete.profiles import Configuration
+    async def check():
+        profile = Profile('default', 'Default', Layers(normal={'wheel_up': Action('dpi', target='up')}))
+        coordinator = ProfileCoordinator(Configuration(profiles={'default': profile}))
+        session = DeviceSession(SimpleNamespace(model=MODELS[0]), coordinator, tmp_path, None)
+        session.failure = asyncio.get_running_loop().create_future()
+        engine = Engine(MODELS[0], profile, KeyLedger(RecordingOutput()),
+                        dpi=lambda target: session.enqueue('dpi', target))
+        session.engine = engine
+        await Router(engine).feed(Frame('00:pointer', pulses=(('wheel_up', 40),)))
+        assert not session.stop_requested.is_set() and not session.failure.done()
+        assert session.action_error == 'Too many mouse commands at once; some were skipped'
+        assert session.control_queue.qsize() == session.control_queue.maxsize
+    asyncio.run(check())

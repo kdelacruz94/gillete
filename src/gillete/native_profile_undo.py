@@ -8,7 +8,7 @@ from .protocol import ProtocolError
 
 
 def restore_affected(io, document, path):
-    preview = tx.validate(document)
+    preview = tx.validate_recovery(document, path)
     document.pop('whole_snapshot_verification_note', None)
     document.update(original_state_restored=False, affected_assignments_restored=False,
                     unrelated_state_preserved=False, restoration_scope='affected-bindings', retained_macros=[])
@@ -52,7 +52,8 @@ def restore_affected(io, document, path):
     if changed:
         recovery_path = path.with_name('profile-binding-recovery.json')
         tx.ensure_recovery(recovery_path, expected)
-        Programmer(io, recovery_path, document['before']['serial'], set(document['before']['controls'])).restore()
+        Programmer(io, recovery_path, document['before']['serial'],
+                   set(document['before']['controls'])).restore(tx.binding_dependencies(document))
     restored = tx.probe.snapshot(tx.state.ReadBudget(io))
     if tx.probe.normalized(restored) != tx.probe.normalized(projected):
         raise ProtocolError('Affected mappings or unrelated current state changed during undo')

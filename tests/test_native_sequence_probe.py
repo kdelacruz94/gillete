@@ -1,5 +1,3 @@
-from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 from evdev import ecodes

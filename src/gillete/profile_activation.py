@@ -12,8 +12,15 @@ def reachable_profiles(config, model, stored):
     even if it does not match the current one. Hardware preflight must therefore
     cover those roots and every profile reachable from their button actions.
     Other structurally valid profiles can remain unfinished in the library.
+
+    A PreparedConfig was validated when it was prepared, off the event loop;
+    a bare Configuration is validated here.
     """
-    config.validate()
+    from .profiles import PreparedConfig
+    if isinstance(config, PreparedConfig):
+        config = config.config
+    else:
+        config.validate()
     if model not in MODEL_CONTROLS:
         raise ConfigurationError('Unknown mouse model')
     if model in config.pinned:

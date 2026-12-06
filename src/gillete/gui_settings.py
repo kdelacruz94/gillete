@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                               QLabel, QSpinBox, QTableWidget, QTableWidgetItem,
                               QVBoxLayout)
 
+from .mapping_view import MODEL_NAMES
 from .settings import (DPI_MAX, POLLING, SettingsDraft, Stages, decode_dpi,
                        decode_polling, describe, plan)
 
@@ -48,7 +49,7 @@ class SettingsDialog(QDialog):
         self.snapshot = snapshot
         self.draft = None
         self.syncing = False
-        self.setWindowTitle('Mouse DPI and polling rate')
+        self.setWindowTitle(f'{MODEL_NAMES.get(getattr(snapshot, "model", None), "Mouse")} DPI and polling rate')
         self.resize(670, 640)
         layout = QVBoxLayout(self)
         caption = QLabel('Edit current DPI, stored stages and receiver polling rate.\n'

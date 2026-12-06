@@ -11,40 +11,6 @@ from gillete.hardware import read_journal
 from gillete.hid import CONFIG_INTERFACE, ReadOnlyHID
 from gillete.onboard import durable_json
 from gillete.protocol import Command, ProtocolError
-from test_wired_probe import Mouse, fake_sysfs
-
-
-@pytest.fixture
-def environment(tmp_path, monkeypatch):
-    sysfs, device = fake_sysfs(tmp_path)
-    monkeypatch.setattr(wired, 'discover', lambda *_: [device])
-    mouse = Mouse()
-    monkeypatch.setattr(wired, 'WiredQueryHID', lambda _: mouse)
-    report_path = tmp_path / 'inspection.json'
-    report = wired.run(report_path, query=True, sysfs=sysfs)
-    assert report['status'] == 'read-only-state-verified'
-    monkeypatch.setattr(capture, 'discover', lambda: [device])
-    monkeypatch.setattr(wired, 'descriptors', lambda _: deepcopy(report['descriptors']))
-    directory = tmp_path / 'proposal'
-    capture.prepare(report_path, directory)
-    mouse.writes = []
-    mouse.lose_ack = False
-    def exchange(_io, command):
-        if command.operation < 0x80:
-            mouse.writes.append(command)
-            mouse.mode = command.payload
-            if mouse.lose_ack:
-                mouse.lose_ack = False
-                raise TimeoutError('Mode applied but reply lost')
-            return command.payload
-        if (command.category, command.operation) == (4, 0x85) and hasattr(mouse, 'dpi'):
-            return mouse.dpi
-        return Mouse._exchange(mouse, command)
-    monkeypatch.setattr(ReadOnlyHID, '_exchange', exchange)
-    monkeypatch.setattr(ReadOnlyHID, '__enter__', lambda io: io)
-    monkeypatch.setattr(ReadOnlyHID, '__exit__', lambda *_: None)
-    monkeypatch.setattr(capture, 'socket_path', lambda: tmp_path / 'absent.sock')
-    return sysfs, device, mouse, report, directory
 
 
 def test_read_only_preparation_and_stale_transport_do_not_enable_normal_wired_support(environment, monkeypatch):

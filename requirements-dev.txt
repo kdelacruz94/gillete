@@ -1,0 +1,9 @@
+# Test and lint tools for CI and local development, pinned to the versions the
+# suite was last run with. System libraries come from the OS: see the README
+# ("Diagnostics and tests") and .github/workflows/test.yml.
+evdev==2.0.0
+PySide6==6.12.1
+PyGObject==3.58.1
+pycairo==1.29.2
+pytest==9.2.0
+ruff==0.17.6

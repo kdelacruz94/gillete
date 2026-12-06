@@ -19,9 +19,9 @@ MODEL = MODELS[0]
 SESSION_PATH = '/org/freedesktop/login1/session/_33'
 
 
-def ended(daemon, *, error, retryable=False, seat_sensitive=True):
+def ended(daemon, *, error, retryable=False, seat_sensitive=True, retry_reason=''):
     daemon.requested.add(MODEL)
-    daemon.sessions[MODEL] = SimpleNamespace(ready=False, retryable=retryable, error=error,
+    daemon.sessions[MODEL] = SimpleNamespace(ready=False, retryable=retryable, error=error, retry_reason=retry_reason,
                                              seat_sensitive=seat_sensitive, stop_requested=asyncio.Event())
     done = asyncio.get_running_loop().create_future()
     done.set_result(None)
@@ -36,7 +36,7 @@ def ready_daemon(tmp_path, monkeypatch, created):
     class Session:
         ready, error = False, ''
 
-        def __init__(self, *_args, trace_controls=False):
+        def __init__(self, *_args, trace_controls=False, seat_active=None):
             self.stop_requested = asyncio.Event()
             created.append(self)
 
@@ -269,4 +269,96 @@ def test_a_button_held_during_a_restart_waits_and_retries(tmp_path):
             sessions.InputDevice = original
         assert retryable_session_error(caught.value)
         assert "held: BTN_LEFT" in str(caught.value) and "replug" in str(caught.value)
+    asyncio.run(check())
+
+
+LOST = 'Gillete function-key map was not retained by Hyprland'
+
+
+def supervised_mice(tmp_path, monkeypatch):
+    """A daemon whose supervisor builds real sessions on faked hardware."""
+    from test_service import compositor, fake_mouse
+    daemon = service.Daemon(ProfileStore(tmp_path / 'profiles.json'))
+    daemon.coordinator.available = daemon.sleep_monitor_ready = True
+    desktop = compositor(daemon, tmp_path)
+    mouse = fake_mouse(monkeypatch, daemon, tmp_path)
+    monkeypatch.setattr(service, 'discover', lambda: [mouse.device])
+    daemon.session_factory = mouse.factory
+    daemon.requested.add(MODEL)
+    return daemon, desktop, mouse
+
+
+async def stop_all(daemon, mouse):
+    for session, writer in mouse.made:
+        session.stop_requested.set()
+        writer.close()
+    await asyncio.gather(*daemon.tasks.values(), return_exceptions=True)
+
+
+def test_keymap_lost_with_the_session_active_keeps_the_mouse_and_rebuilds_it(tmp_path, monkeypatch):
+    from test_service import until
+    async def check():
+        daemon, desktop, mouse = supervised_mice(tmp_path, monkeypatch)
+        try:
+            await daemon.supervise_once()
+            first, _ = mouse.made[0]
+            await until(lambda: first.ready)
+            # A Hyprland config reload drops the virtual keymap and every bind.
+            desktop.bindings.clear()
+            first.output.lost.set_exception(KeyboardLost(LOST))
+            await asyncio.wait_for(daemon.tasks[MODEL], 2)
+            assert first.retryable and first.retry_reason == 'keymap'
+            await daemon.supervise_once()
+            state = daemon.status()['devices'][MODEL]
+            assert state['requested'] and LOST in state['error'] and state['retry_in_ms'] > 0
+            assert desktop.base() and daemon.status()['emergency_shortcut']  # Put back on the retry.
+            await daemon.supervise_once()
+            assert len(mouse.made) == 1  # Not before the backoff.
+            daemon.retry_at[MODEL] = 0  # The backoff elapsed.
+            await daemon.supervise_once()
+            assert len(mouse.made) == 2
+            second, _ = mouse.made[1]
+            await until(lambda: second.ready)
+        finally:
+            await stop_all(daemon, mouse)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('spacing, dropped', [(30, True), (41, False)])
+def test_the_fourth_keymap_retry_within_two_minutes_drops_the_mouse(tmp_path, monkeypatch, spacing, dropped):
+    from test_service import compositor
+    async def check():
+        daemon = ready_daemon(tmp_path, monkeypatch, [])
+        compositor(daemon, tmp_path)
+        now = [0.0]
+        daemon.clock = lambda: now[0]
+        for attempt in range(4):
+            now[0] = attempt * spacing  # 0, 30, 60, 90 s, or 0, 41, 82, 123 s
+            ended(daemon, error=LOST, retryable=True, seat_sensitive=True, retry_reason='keymap')
+            await daemon.supervise_once()
+            last = attempt == 3
+            assert daemon.status()['devices'][MODEL]['requested'] is not (dropped and last)
+        assert daemon.errors[MODEL] == (LOST + ' (repeated 4 times in 2 minutes)' if dropped else LOST)
+    asyncio.run(check())
+
+
+def test_a_keymap_loss_followed_by_an_unverified_cleanup_is_not_retried(tmp_path, monkeypatch):
+    from test_service import until
+    async def check():
+        daemon, _, mouse = supervised_mice(tmp_path, monkeypatch)
+        async def unverified(_self):
+            raise RuntimeError('Keymap file could not be retired')
+        monkeypatch.setattr(mouse.Output, 'restore_keyboard', unverified)
+        try:
+            await daemon.supervise_once()
+            session, _ = mouse.made[0]
+            await until(lambda: session.ready)
+            session.output.lost.set_exception(KeyboardLost(LOST))
+            await asyncio.wait_for(daemon.tasks[MODEL], 2)
+            assert not session.retryable and not session.retry_reason
+            await daemon.supervise_once()
+            state = daemon.status()['devices'][MODEL]
+            assert not state['requested'] and 'Keyboard map cleanup failed' in state['error']
+        finally:
+            await stop_all(daemon, mouse)
     asyncio.run(check())

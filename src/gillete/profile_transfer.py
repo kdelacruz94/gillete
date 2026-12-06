@@ -3,11 +3,21 @@
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import json
+import shlex
 from uuid import uuid4
 
-from .model import ConfigurationError, MODELS, Profile, object_fields
+from .mapping_view import MODEL_NAMES
+from .model import Action, ConfigurationError, MODELS, Profile, object_fields
 from .onboard import durable_json
 from .profiles import Configuration, ProfileStore, Rule
+from .shortcuts import describe
+
+# Imported actions of these kinds type keys, scroll, run macros, launch
+# programs or change mouse settings, so an import saves them disabled unless
+# the user enables them.
+INPUT_KINDS = frozenset({'keys', 'turbo', 'macro', 'scroll', 'launch', 'dpi', 'device'})
+SETTINGS_KINDS = frozenset({'dpi', 'device'})
+SYSTEM_KEYS = frozenset({'KEY_POWER', 'KEY_SLEEP', 'KEY_SUSPEND', 'KEY_SYSRQ', 'KEY_WAKEUP'})
 
 
 def references(profile):
@@ -131,6 +141,51 @@ def read_bundle(path):
         raise ConfigurationError('Profile file is nested too deeply') from error
 
 
+@dataclass(frozen=True)
+class ImportedAction:
+    """One imported button action that emits input or changes mouse settings."""
+    profile: str  # Imported profile name.
+    layer: str
+    control: str
+    label: str
+    highlighted: bool
+    location: tuple  # (profile ID, section, model or None, 'normal' or 'shifted', control).
+
+
+def highlighted(action):
+    return action.kind in {'launch', 'macro'} or (action.kind in {'keys', 'turbo'} and bool(SYSTEM_KEYS & set(action.keys)))
+
+
+def action_label(action):
+    text = describe(action)
+    if action.kind == 'launch' and not action.desktop_id:
+        text = 'Launch ' + shlex.join(action.argv)
+    return text + (' (changes mouse settings)' if action.kind in SETTINGS_KINDS else '')
+
+
+def layer_sections(profile):
+    """Every layer of a profile with its location and display name."""
+    yield ('common', None), 'Both mice', profile.common
+    for model, layers in profile.overrides.items():
+        yield ('overrides', model), MODEL_NAMES.get(model, model), layers
+    for model, layers in profile.standalone.items():
+        yield ('standalone', model), MODEL_NAMES.get(model, model) + ' without Gillete', layers
+
+
+def imported_actions(profiles):
+    """List input-emitting actions of the imported profiles, highlighted rows first."""
+    found = []
+    for profile in profiles:
+        for (section, model), name, layers in layer_sections(profile):
+            for layer in ('normal', 'shifted'):
+                for control, action in getattr(layers, layer).items():
+                    if action.kind in INPUT_KINDS:
+                        found.append(ImportedAction(profile.name, name + (' · HyperShift' if layer == 'shifted' else ''),
+                                                    control, action_label(action),
+                                                    highlighted(action), (profile.id, section, model, layer, control)))
+    return tuple(sorted(found, key=lambda entry: not entry.highlighted))
+
+
 @dataclass
 class ImportPlan:
     base: Configuration
@@ -138,10 +193,18 @@ class ImportPlan:
     profiles: tuple[tuple[str, str, str], ...]  # Original name, imported name, new ID.
     rules: tuple[Rule, ...]
     existing_links: tuple[str, ...]
+    actions: tuple[ImportedAction, ...] = ()
 
-    def configuration(self, *, activate_rules=False):
+    def configuration(self, *, activate_rules=False, allow_actions=False):
+        """The configuration to save; imported input actions stay disabled unless allowed."""
         result = deepcopy(self.base)
         result.rules.extend(replace(rule, enabled=rule.enabled and activate_rules) for rule in self.rules)
+        if not allow_actions:
+            for entry in self.actions:
+                identifier, section, model, layer, control = entry.location
+                profile = result.profiles[identifier]
+                layers = profile.common if section == 'common' else getattr(profile, section)[model]
+                getattr(layers, layer)[control] = Action('disabled')
         result.validate()
         return result
 
@@ -171,6 +234,8 @@ def plan_import(config, bundle):
         choices.append((profile.name, name, rewritten.id))
     plan = ImportPlan(result, identifiers[bundle.root], tuple(choices),
                       tuple(replace(rule, profile=identifiers[rule.profile]) for rule in bundle.rules),
-                      tuple(config.profiles[identifier].name for identifier in sorted(external)))
-    plan.configuration()  # Validate the complete proposed save before review.
+                      tuple(config.profiles[identifier].name for identifier in sorted(external)),
+                      imported_actions(result.profiles[identifier] for _, _, identifier in choices))
+    for allow_actions in (False, True):  # Validate both proposed saves before review.
+        plan.configuration(allow_actions=allow_actions)
     return plan

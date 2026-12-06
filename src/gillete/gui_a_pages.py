@@ -39,6 +39,14 @@ def page_layout(widget, title):
     return layout
 
 
+def in_use_marker(profile, using):
+    """A profile row's text and tooltip, with a dot for each mouse using it now."""
+    models = [m for m in MODELS if using.get(m) == profile.id]
+    dots = ' '.join('● ' + SHORT_MODEL[m][-2:] for m in models)
+    return (profile.name + (f'    {dots}' if dots else ''),
+            'In use now on ' + ', '.join(MODEL_NAMES[m] for m in models) if models else '')
+
+
 def used_when(config, identifier):
     rules = [rule for rule in config.rules if rule.profile == identifier and rule.enabled]
     defaults = [SHORT_MODEL[m] for m in MODELS if config.defaults[m] == identifier]
@@ -78,6 +86,7 @@ class RulesTable(QTableWidget):
     def add_rule(self, rule=None, profile=None):
         config = self.page.window.config
         row = self.rowCount()
+        self.blockSignals(True)  # No change notices for a half-built row.
         self.insertRow(row)
         choice = QComboBox()
         for item in config.profiles.values():
@@ -97,12 +106,17 @@ class RulesTable(QTableWidget):
         enabled.setAccessibleName('Use this window rule')
         enabled.setChecked(rule.enabled if rule else True)
         self.setCellWidget(row, 6, enabled)
+        self.blockSignals(False)
+        for signal in (choice.currentIndexChanged, mouse.currentIndexChanged, enabled.toggled):
+            signal.connect(lambda *_: self.page.update_dirty())
+        self.page.update_dirty()
         return row
 
     def load(self, rules):
         self.setRowCount(0)
         for rule in rules:
             self.add_rule(rule)
+        self.page.update_dirty()
 
     def show_only(self, identifier):
         for row in range(self.rowCount()):
@@ -129,6 +143,7 @@ class ProfilesPage(QWidget):
         super().__init__()
         self.window = window
         self.selected = None
+        self.loaded_rules = list(window.config.rules)  # The rules the table was last loaded with or saved.
         self.map_model = MODELS[0]
         self.map_shifted = False
         outer = QHBoxLayout(self)
@@ -170,6 +185,7 @@ class ProfilesPage(QWidget):
         rules_layout.addWidget(text('Used when the focused window matches one of its rules. When rules from two '
                                     'profiles match, the higher priority wins.', muted=True, small=True, wrap=True))
         self.rules = RulesTable(self)
+        self.rules.itemChanged.connect(lambda _item: self.update_dirty())
         rules_layout.addWidget(self.rules)
         self.no_rules = text('No window rules for this profile.', muted=True, small=True)
         rules_layout.addWidget(self.no_rules)
@@ -181,6 +197,11 @@ class ProfilesPage(QWidget):
         tools.addWidget(push('Remove rule', self.remove_rule, link=True, small=True))
         tools.addWidget(push('Preview…', self.preview_rules, link=True, small=True))
         tools.addStretch(1)
+        self.unsaved = text('Unsaved', small=True)
+        self.unsaved.setProperty('hsline', True)
+        self.unsaved.setToolTip('The window rules have changes that are not saved yet.')
+        self.unsaved.hide()
+        tools.addWidget(self.unsaved)
         tools.addWidget(push('Save rules', self.save_rules, primary=True, small=True))
         rules_layout.addLayout(tools)
         fallback = QHBoxLayout()
@@ -249,11 +270,10 @@ class ProfilesPage(QWidget):
         self.list.blockSignals(True)
         self.list.clear()
         for profile in config.profiles.values():
-            dots = ' '.join('● ' + SHORT_MODEL[m][-2:] for m in MODELS if using.get(m) == profile.id)
-            item = QListWidgetItem(profile.name + (f'    {dots}' if dots else ''))
+            label, tooltip = in_use_marker(profile, using)
+            item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, profile.id)
-            item.setToolTip('In use now on ' + ', '.join(MODEL_NAMES[m] for m in MODELS if using.get(m) == profile.id)
-                            if dots else '')
+            item.setToolTip(tooltip)
             self.list.addItem(item)
             if profile.id == self.selected:
                 self.list.setCurrentItem(item)
@@ -268,6 +288,20 @@ class ProfilesPage(QWidget):
             combo.blockSignals(False)
         self.refresh_rule_profiles()
         self.show_profile()
+
+    def update_in_use(self):
+        """Mark the profiles the mice use now, changing only the rows' text and tooltips."""
+        using, profiles = self.window.in_use(), self.window.config.profiles
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            profile = profiles.get(item.data(Qt.ItemDataRole.UserRole))
+            if profile is None:
+                continue
+            label, tooltip = in_use_marker(profile, using)
+            if item.text() != label:
+                item.setText(label)
+            if item.toolTip() != tooltip:
+                item.setToolTip(tooltip)
 
     def refresh_rule_profiles(self):
         # Keep unsaved rule edits while profile names change.
@@ -297,6 +331,7 @@ class ProfilesPage(QWidget):
         self.no_rules.setVisible(not self.rules.visible_rows())
         self.map_title.setText(f'What {profile.name} does')
         self.refresh_map()
+        self.update_dirty()
 
     # ---- map ---------------------------------------------------------------------------------
     def set_map_model(self, model):
@@ -403,7 +438,8 @@ class ProfilesPage(QWidget):
             preview = ImportPreview(plan, self)
             if preview.exec() != QDialog.DialogCode.Accepted:
                 return
-            config = plan.configuration(activate_rules=preview.activate.isChecked())
+            config = plan.configuration(activate_rules=preview.activate.isChecked(),
+                                        allow_actions=preview.allow_actions.isChecked())
             imported = config.rules[len(self.window.config.rules):]
             self.window.config = config
             if not self.window.save_config():
@@ -436,19 +472,36 @@ class ProfilesPage(QWidget):
             self.rules.removeRow(row)
             self.show_profile()
 
-    def save_rules(self):
-        config = self.window.config
-        old = config.rules
+    def draft_rules(self):
+        """The rule table as rules, or None while a row is not valid."""
         try:
-            config.rules = self.rules.rules()
-            if not self.window.save_config():
-                config.rules = old
-                return
-            self.window.toast.show_message('Window rules saved.')
-            self.window.refresh()
+            return self.rules.rules()
+        except ValueError:
+            return None
+
+    def rules_dirty(self):
+        """Whether the rule table differs from the saved rules; a draft that is not valid counts as a change."""
+        draft = self.draft_rules()
+        return draft is None or draft != self.loaded_rules
+
+    def update_dirty(self):
+        self.unsaved.setVisible(self.rules_dirty())
+
+    def save_rules(self):
+        """Save the rule table; False when it was not saved."""
+        try:
+            draft = self.rules.rules()
         except ValueError as error:
-            config.rules = old
             QMessageBox.warning(self, 'Invalid rule', str(error))
+            return False
+        # The draft stays in the table and loaded_rules stays as loaded until a save succeeds,
+        # so a conflict can still tell the draft from the rules it started from.
+        self.window.config.rules = draft
+        if not self.window.save_config(rules=True):
+            return False
+        self.window.toast.show_message('Window rules saved.')
+        self.window.refresh()
+        return True
 
     def preview_rules(self):
         from copy import deepcopy

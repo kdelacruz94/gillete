@@ -4,7 +4,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from copy import deepcopy
 import pytest
 import shiboken6
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QMessageBox
 
 from gillete.gui import ActionDialog, MainWindow
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile, Step
@@ -24,14 +24,18 @@ from types import SimpleNamespace
 
 
 @pytest.fixture(scope='module')
-def app():
-    application = QApplication.instance() or QApplication([])
-    yield application
-    application.closeAllWindows()
-    application.processEvents()
-    for window in application.topLevelWidgets():
-        shiboken6.delete(window)
-    shiboken6.delete(application)
+def app(app):
+    """The shared application, with the windows this module left behind deleted at its end.
+
+    Windows from earlier modules are left alone: deleting them can crash.
+    """
+    earlier = {shiboken6.getCppPointer(window)[0] for window in app.topLevelWidgets()}
+    yield app
+    app.closeAllWindows()
+    app.processEvents()
+    for window in app.topLevelWidgets():
+        if shiboken6.getCppPointer(window)[0] not in earlier:
+            shiboken6.delete(window)
 
 
 def test_scroll_and_dpi_editors_preserve_assignments(app):
@@ -42,6 +46,22 @@ def test_scroll_and_dpi_editors_preserve_assignments(app):
         assert dialog.action.kind == action.kind
         assert dialog.action.target == action.target
         assert dialog.action.axis == action.axis and dialog.action.value == action.value
+        dialog.close()
+        shiboken6.delete(dialog)
+
+
+def test_action_dialog_opens_for_imported_keys_action_that_carried_argv(app):
+    from gillete.profile_transfer import parse_bundle
+    profile = {'id': 'imported', 'name': 'Imported',
+               'common': {'normal': {'side_1': {'kind': 'keys', 'keys': ['KEY_A'], 'argv': [7]}}}}
+    bundle = parse_bundle({'version': 2, 'root': 'imported', 'profiles': [profile]})
+    action = bundle.profiles['imported'].common.normal['side_1']
+    dialog = ActionDialog(action, {})
+    try:
+        assert dialog.argv.text() == ''
+        dialog.save()
+        assert dialog.result() == dialog.DialogCode.Accepted and dialog.action == Action('keys', keys=('KEY_A',))
+    finally:
         dialog.close()
         shiboken6.delete(dialog)
 
@@ -821,6 +841,82 @@ def test_service_panel_distinguishes_backoff_waiting_and_actionable_failure(app,
         shiboken6.delete(panel)
 
 
+def fake_systemctl(tmp_path, monkeypatch, start_status=0):
+    """A systemctl on PATH that knows gillete.service and records each call."""
+    import json
+    import sys
+    tools = tmp_path / 'bin'
+    tools.mkdir(parents=True)
+    script = tools / 'systemctl'
+    script.write_text(f'#!{sys.executable}\n'
+                      'import json, sys\n'
+                      f'with open({str(tmp_path / "systemctl.log")!r}, "a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                      f'if sys.argv[2] == "start" and {start_status}:\n'
+                      '    sys.stderr.write("Job for gillete.service failed.\\n")\n'
+                      f'    raise SystemExit({start_status})\n')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}{os.pathsep}{os.environ["PATH"]}')
+    return lambda: [json.loads(line) for line in (tmp_path / 'systemctl.log').read_text().splitlines()] \
+        if (tmp_path / 'systemctl.log').exists() else []
+
+
+def detached_spawns(monkeypatch):
+    import gillete.gui_service as module
+    spawned = []
+    monkeypatch.setattr(module, 'QProcess', SimpleNamespace(
+        startDetached=lambda program, arguments: spawned.append((program, arguments)) or (True, 1)))
+    return spawned
+
+
+def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file(app, tmp_path, monkeypatch):
+    from gillete.gui_service import ServicePanel
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    spawned = detached_spawns(monkeypatch)
+    for start_status in (0, 1):
+        calls = fake_systemctl(tmp_path / str(start_status), monkeypatch, start_status)
+        panel = ServicePanel(ProfileStore())
+        panel.timer.stop()
+        try:
+            panel.spawn_service()
+            assert calls() == [['--user', 'cat', 'gillete.service'], ['--user', 'start', 'gillete.service']]
+            text = panel.info.toPlainText()
+            if start_status:
+                assert 'Could not start gillete.service' in text and 'exit status 1' in text and 'failed' in text
+            else:
+                assert text.startswith('Starting service')
+        finally:
+            shiboken6.delete(panel)
+    assert spawned == []
+
+
+def test_service_start_keeps_the_detached_spawn_for_an_alternate_profile_file_or_no_unit(app, tmp_path, monkeypatch):
+    import sys
+    from gillete.gui_service import ServicePanel
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    calls = fake_systemctl(tmp_path, monkeypatch)
+    spawned = detached_spawns(monkeypatch)
+    alternate = tmp_path / 'other/profiles.json'
+    panel = ServicePanel(ProfileStore(alternate))
+    panel.timer.stop()
+    try:
+        panel.spawn_service()
+        assert calls() == []
+        assert spawned == [(sys.executable, ['-m', 'gillete.cli', '--config', str(alternate), 'daemon'])]
+        assert panel.info.toPlainText().startswith('Starting service')
+    finally:
+        shiboken6.delete(panel)
+    # The default profile file without an installed unit also keeps the detached spawn.
+    (tmp_path / 'bin/systemctl').write_text(f'#!{sys.executable}\nraise SystemExit(1)\n')
+    default = ProfileStore()
+    panel = ServicePanel(default)
+    panel.timer.stop()
+    try:
+        panel.spawn_service()
+        assert spawned[-1] == (sys.executable, ['-m', 'gillete.cli', '--config', str(default.path), 'daemon'])
+    finally:
+        shiboken6.delete(panel)
+
+
 def test_diagnostics_refresh_service_updates_and_disconnection_never_open_hardware(app, tmp_path, monkeypatch):
     from gillete import gui_diagnostics, hid
     from gillete.devices import Device
@@ -1023,7 +1119,7 @@ def test_software_control_displays_active_and_pending_emergency_shortcuts(app, t
     from gillete.service import Daemon
     store = ProfileStore(tmp_path / 'profiles.json')
     daemon = Daemon(store)
-    daemon.emergency.installed = True
+    daemon.emergency.installed = daemon.coordinator.emergency_ready = True
     daemon.coordinator.config.emergency_shortcut = 'Super+F8'
     panel = ServicePanel(store)
     try:
@@ -1560,6 +1656,38 @@ def test_gui_import_reviews_before_save_and_retains_unsaved_rule_rows(transfer_e
     assert not warnings
 
 
+@pytest.mark.parametrize('allow', [False, True])
+def test_gui_import_saves_imported_input_actions_disabled_unless_enabled(transfer_editor, tmp_path, monkeypatch, allow):
+    from PySide6.QtWidgets import QFileDialog
+    from gillete.gui_profile_transfer import ALLOW_ACTIONS, ImportPreview
+    from gillete.profile_transfer import write_export
+    from test_profile_transfer import NINE, risky_document
+    window, store, warnings = transfer_editor
+    path = tmp_path / 'risky.json'
+    document = risky_document()
+    write_export(path, document)
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
+    def review(dialog):
+        assert dialog.allow_actions.text() == ALLOW_ACTIONS and not dialog.allow_actions.isChecked()
+        assert dialog.actions.rowCount() == 9 and 'Check first' in dialog.actions.item(0, 3).text()
+        assert '9 imported button actions will be saved disabled' in dialog.actions_caption.text()
+        dialog.allow_actions.setChecked(allow)
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ImportPreview, 'exec', review)
+    window.import_profile()
+    saved = store.read()
+    imported = next(p for p in saved.profiles.values() if p.name == 'Risky')
+    original = Profile.parse(document['profiles'][0])
+    actions = {c: imported.common.normal[c] for c in NINE[:8]} | {'side_8': imported.overrides[MODELS[1]].normal['side_8']}
+    expected = {c: original.common.normal[c] for c in NINE[:8]} | {'side_8': original.overrides[MODELS[1]].normal['side_8']}
+    if allow:
+        assert actions == expected
+    else:
+        assert all(action == Action('disabled') for action in actions.values())
+    assert saved.profiles['default'].common.normal['side_1'] == Action('profile', target='default')
+    assert not warnings
+
+
 @pytest.mark.parametrize('operation', ['duplicate', 'import'])
 def test_failed_transfer_rolls_back_profiles_rules_and_selection(transfer_editor, tmp_path, monkeypatch, operation):
     from PySide6.QtWidgets import QFileDialog
@@ -1603,8 +1731,34 @@ def test_cancelled_import_and_stale_preview_leave_disk_unchanged(transfer_editor
     window.import_profile()
     saved = store.read()
     assert len(saved.profiles) == 1 and saved.profiles['default'].name == 'Renamed elsewhere'
-    assert window.config.json() == before and window.rules.rowCount() == 1
-    assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+    # The window shows the profiles saved elsewhere, not the stale ones it had before the import.
+    assert window.config.json() == saved.json() and window.rules.rowCount() == 1
+    assert window.current().name == 'Renamed elsewhere'
+    assert len(warnings) == 1 and 'changed elsewhere and were reloaded' in warnings[0]
+
+
+def test_classic_save_after_an_outside_save_reloads_once_and_the_next_save_succeeds(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    window, store = profile_editor(tmp_path, Profile('default', 'Default'))
+    window.service.timer.stop()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('Mine', True))
+    try:
+        changed = store.read()
+        changed.profiles['other'] = Profile('other', 'Other')
+        store.save(changed, expected_revision=changed.revision)
+        window.rename()
+        assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
+        assert window.config == store.read() and window.current().name == 'Default'
+        assert window.profile.findData('other') >= 0
+        window.rename()
+        saved = store.read()
+        assert len(warnings) == 1 and saved.profiles['default'].name == 'Mine' and 'other' in saved.profiles
+        assert window.config == saved
+    finally:
+        window.service.shutdown_ui()
+        shiboken6.delete(window)
 
 
 def wait_for_gui(app, predicate):

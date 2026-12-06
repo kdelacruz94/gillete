@@ -2,37 +2,7 @@ import pytest
 
 from gillete import wired_binding_probe as probe
 from gillete.hardware import read_journal
-from gillete.hid import ReadOnlyHID
 from gillete.protocol import Command, ProtocolError
-from test_wired_backend import connected
-from test_wired_capture import environment
-
-
-@pytest.fixture
-def experiment(connected,monkeypatch):
-    device,mouse,_,directory=connected
-    functions={0:bytes.fromhex('0201001e000000'),1:bytes.fromhex('0201001f000000')}
-    low=ReadOnlyHID._exchange
-    mouse.lose_binding_ack=False
-    def exchange(io,command):
-        if (command.category,command.operation)==(2,0x8C) and command.payload[1]==0x4B:
-            return command.payload[:2]+b'\0'+functions[command.payload[2]]
-        if (command.category,command.operation)==(2,0x0C):
-            mouse.writes.append(command)
-            functions[command.payload[2]]=command.payload[3:]
-            if mouse.lose_binding_ack:
-                mouse.lose_binding_ack=False
-                raise TimeoutError('Binding applied but reply lost')
-            return command.payload
-        return low(io,command)
-    monkeypatch.setattr(ReadOnlyHID,'_exchange',exchange)
-    monkeypatch.setattr(probe,'socket_path',lambda:directory/'absent.sock')
-    directory=directory.parent/'binding-proposal'
-    probe.prepare(directory)
-    prepared=read_journal(directory/'prepared.json')
-    root=directory/'run';root.mkdir()
-    io=probe.TestHID('/dev/hidraw-test',prepared,root/'binding.json')
-    return device,mouse,functions,prepared,root,io
 
 
 def test_first_wired_binding_change_observation_and_exact_restoration(experiment):

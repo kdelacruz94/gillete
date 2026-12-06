@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from dataclasses import asdict
-import json
 from pathlib import Path
 import signal
 import sys

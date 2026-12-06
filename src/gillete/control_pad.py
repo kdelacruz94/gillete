@@ -8,7 +8,7 @@ import time
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
-from .control_validation import ALTERNATE, LABELS, Trial, recipe, title_for, validate_packet
+from .control_validation import LABELS, Trial, recipe, title_for, validate_packet
 from .hardware import read_journal
 from .model import MODELS
 from .onboard import durable_json

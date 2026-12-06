@@ -50,7 +50,7 @@ def scan(directory, identity, *, stopped=lambda: False):
             raise ProtocolError('Malformed native save identity; storage cleanup is blocked')
         if (before.get('product'), before.get('serial')) != (identity['product'], identity['serial']):
             continue
-        preview = tx.validate(document)
+        preview = tx.validate_recovery(document, path)
         if document.get('status') not in FINISHED:
             raise ProtocolError('Finish or recover the interrupted native save before cleanup: ' + name)
         records.append({'path': name, 'profile': document['profile']['name'],

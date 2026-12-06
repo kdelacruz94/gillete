@@ -12,6 +12,10 @@ class ConfigurationError(ValueError):
     pass
 
 
+# The profiles.json schema version this build writes. Files with a lower
+# version stay readable; bump it whenever a stored field is added, renamed or
+# removed (tests/test_profiles.py snapshots the allowed field names).
+SCHEMA_VERSION = 1
 MODELS = ("naga_v2_hyperspeed", "naga_v3_pro")
 COMMON_CONTROLS = (
     "left_click", "right_click", "wheel_click", "wheel_up", "wheel_down",
@@ -27,6 +31,31 @@ CONTROLS = frozenset(c for controls in MODEL_CONTROLS.values() for c in controls
 ACTION_KINDS = frozenset({"passthrough", "disabled", "keys", "macro", "turbo",
                           "hypershift", "profile", "launch", "scroll", "dpi", "device"})
 STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', 'scroll', 'dpi', 'device'})
+# Fields that only some kinds use. Parsing resets them to their defaults for
+# every other kind, before any recursive parsing, so stray values in older or
+# imported files are dropped instead of persisted or walked.
+ACTION_FIELD_KINDS = {
+    "target": frozenset({"profile", "dpi", "device"}),
+    "argv": frozenset({"launch"}),
+    "desktop_id": frozenset({"launch"}),
+    "axis": frozenset({"scroll"}),
+    "value": frozenset({"scroll"}),
+    "steps": frozenset({"macro"}),
+}
+STEP_FIELD_KINDS = {
+    "key": frozenset({"down", "up"}),
+    "milliseconds": frozenset({"wait"}),
+    "axis": frozenset({"relative"}),
+    "value": frozenset({"relative"}),
+}
+
+
+def drop_unused(fields: dict, users: dict[str, frozenset[str]]) -> dict:
+    """Remove fields the object's kind does not use, so they take their defaults."""
+    kind = fields.get("kind")
+    if not isinstance(kind, str):
+        return fields
+    return {name: value for name, value in fields.items() if name not in users or kind in users[name]}
 
 
 def integer(value: Any, name: str, minimum: int, maximum: int) -> int:
@@ -52,6 +81,7 @@ def object_fields(data: Any, allowed: set[str], context: str) -> dict:
 
 @dataclass(frozen=True)
 class Step:
+    FIELDS = frozenset({"kind", "key", "milliseconds", "axis", "value"})
     kind: str
     key: str = ""
     milliseconds: int = 0
@@ -72,7 +102,7 @@ class Step:
 
     @classmethod
     def parse(cls, data: Any) -> Step:
-        fields = object_fields(data, {"kind", "key", "milliseconds", "axis", "value"}, "step")
+        fields = drop_unused(object_fields(data, cls.FIELDS, "step"), STEP_FIELD_KINDS)
         try:
             return cls(**fields)
         except TypeError as e:
@@ -156,6 +186,9 @@ class Action:
     @classmethod
     def parse(cls, data: Any) -> Action:
         fields = dict(object_fields(data, set(cls.__dataclass_fields__), "action"))
+        kind = fields.get("kind", "passthrough")
+        if isinstance(kind, str) and kind in ACTION_KINDS:
+            fields = drop_unused({"kind": kind, **fields}, ACTION_FIELD_KINDS)
         for name in ("keys", "steps", "argv"):
             values = fields.get(name, [])
             if not isinstance(values, list):
@@ -182,12 +215,13 @@ def bindings(data: Any) -> dict[str, Action]:
 
 @dataclass
 class Layers:
+    FIELDS = frozenset({"normal", "shifted"})
     normal: dict[str, Action] = field(default_factory=dict)
     shifted: dict[str, Action] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, data: Any) -> Layers:
-        fields = object_fields(data, {"normal", "shifted"}, "layers")
+        fields = object_fields(data, cls.FIELDS, "layers")
         return cls(bindings(fields.get("normal", {})), bindings(fields.get("shifted", {})))
 
     def json(self) -> dict:
@@ -197,6 +231,7 @@ class Layers:
 
 @dataclass
 class Profile:
+    FIELDS = frozenset({"id", "name", "common", "overrides", "standalone"})
     id: str
     name: str
     common: Layers = field(default_factory=Layers)
@@ -230,7 +265,7 @@ class Profile:
 
     @classmethod
     def parse(cls, data: Any) -> Profile:
-        fields = object_fields(data, {"id", "name", "common", "overrides", "standalone"}, "profile")
+        fields = object_fields(data, cls.FIELDS, "profile")
         overrides = fields.get("overrides", {})
         standalone = fields.get('standalone', {})
         if not isinstance(overrides, dict) or not isinstance(standalone, dict):

@@ -6,30 +6,67 @@ import os
 from pathlib import Path
 
 from .engine import Engine
-from .profiles import Configuration, Window
+from .profiles import Configuration, PreparedConfig, Window, prepare
 
 
 class ProfileCoordinator:
-    def __init__(self, config: Configuration):
-        config.validate()
-        self.config = config
+    def __init__(self, config: Configuration | PreparedConfig | None):
+        # None: the daemon started without a usable configuration. Focus is
+        # still tracked; nothing attaches until a configuration is published.
+        self.prepared = (config if config is None or isinstance(config, PreparedConfig)
+                         else prepare(config))
         self.window = Window()
         self.engines: dict[str, Engine] = {}
+        # (profile id, profile token) each engine runs. An unchanged pair
+        # means the engine keeps its profile and nothing is cancelled.
+        self.selected: dict[str, tuple[str, str | None]] = {}
         self.available = False
         self.focus_pending = False
+        # The Hyprland instance the focus watcher connected to; sessions configure it.
+        self.signature = ""
+        # Every focus or title event bumps focus_revision. move_revision is
+        # the focus_revision of the latest focus move (or loss of monitoring).
+        # A query result is discarded only when a move happened after it was
+        # requested; title events alone must not starve a real focus change.
         self.focus_revision = 0
+        self.move_revision = 0
         self.lock = asyncio.Lock()
+        # Held for a whole read-through-publication (a reload or a pin) and by
+        # a session while it attaches, so no session attaches against a
+        # configuration that is about to be replaced.
+        self.publication = asyncio.Lock()
+        # Input is admitted only while the emergency stop is confirmed bound.
+        # The daemon owns that check; a coordinator on its own has no
+        # shortcut, so it admits input. confirm_emergency, when set, is
+        # awaited by each session immediately before its readers start.
+        self.emergency_ready = True
+        self.confirm_emergency = None
+
+    @property
+    def config(self) -> Configuration | None:
+        return None if self.prepared is None else self.prepared.config
+
+    def selection(self, model: str, window: Window, prepared: PreparedConfig | None = None) -> tuple[str, str | None]:
+        prepared = prepared or self.prepared
+        identifier = prepared.config.decision(model, window).profile_id
+        return identifier, prepared.token(identifier)
+
+    async def switch(self, identity: str, engine: Engine, choice: tuple[str, str | None],
+                     prepared: PreparedConfig | None = None):
+        await engine.change_profile((prepared or self.prepared).config.profiles[choice[0]])
+        self.selected[identity] = choice
 
     async def attach(self, identity: str, engine: Engine):
         async with self.lock:
             if identity in self.engines:
                 raise ValueError("A mouse with this identity is already attached")
-            await engine.change_profile(self.config.select(engine.model, self.window))
+            await self.switch(identity, engine, self.selection(engine.model, self.window))
             self.engines[identity] = engine
 
     async def detach(self, identity: str):
         async with self.lock:
             engine = self.engines.pop(identity, None)
+            self.selected.pop(identity, None)
             if engine:
                 await engine.disconnect()
 
@@ -39,6 +76,7 @@ class ProfileCoordinator:
         # event reader keeps consuming changes while hyprctl is outstanding.
         self.focus_revision += 1
         if moved:
+            self.move_revision = self.focus_revision
             self.focus_pending = True
         async with self.lock:
             if moved:
@@ -47,24 +85,26 @@ class ProfileCoordinator:
 
     async def focus_changed(self, window: Window, *, revision=None):
         async with self.lock:
-            if revision is not None and revision != self.focus_revision:
+            if revision is not None and revision < self.move_revision:
                 return False
             moved = self.window.address != window.address or self.window.app_class != window.app_class
             boundary = moved or self.focus_pending
             if boundary:
                 self.focus_pending = True
-            for engine in self.engines.values():
-                desired = self.config.select(engine.model, window)
-                if desired.json() != engine.profile.json():
+            for identity, engine in list(self.engines.items()):
+                choice = self.selection(engine.model, window)
+                if choice != self.selected.get(identity):
                     self.focus_pending = True
-                    await engine.change_profile(desired)
+                    await self.switch(identity, engine, choice)
                 elif boundary:
                     # A pin controls selection, not permission to keep a game
                     # turbo running after the user leaves its window.
                     await engine.cancel()
-            # Cancellation yields. A newer event may have invalidated this
-            # result while another engine was releasing its outputs.
-            if revision is not None and revision != self.focus_revision:
+            # Cancellation yields. A focus move may have invalidated this
+            # result while another engine was releasing its outputs. A title
+            # event alone still publishes the window; the watcher queries
+            # again for the newer title.
+            if revision is not None and revision < self.move_revision:
                 return False
             self.window = window
             self.available = True
@@ -73,21 +113,37 @@ class ProfileCoordinator:
 
     async def unavailable(self):
         self.focus_revision += 1
+        self.move_revision = self.focus_revision
         self.available = False
         self.focus_pending = True
         async with self.lock:
             self.window = Window()
-            for engine in self.engines.values():
-                await engine.change_profile(self.config.select(engine.model, self.window))
+            for identity, engine in list(self.engines.items()):
+                await self.switch(identity, engine, self.selection(engine.model, self.window))
 
-    async def reload(self, config: Configuration):
-        config.validate()
+    async def reload(self, prepared: PreparedConfig) -> dict[str, Exception]:
+        """Publish a configuration prepared (and validated) off the loop.
+
+        A mouse whose selected profile token is unchanged keeps running it,
+        even across a new configuration revision, so nothing is cancelled.
+        The configuration is published only after every engine has switched.
+        An engine that fails to switch keeps its old profile and is returned
+        (identity -> error); the caller stops its session. The others run the
+        new configuration.
+        """
+        if not isinstance(prepared, PreparedConfig):
+            raise TypeError('ProfileCoordinator.reload needs a PreparedConfig')
+        failures = {}
         async with self.lock:
-            self.config = config
-            for engine in self.engines.values():
-                desired = config.select(engine.model, self.window)
-                if desired.json() != engine.profile.json():
-                    await engine.change_profile(desired)
+            for identity, engine in list(self.engines.items()):
+                choice = self.selection(engine.model, self.window, prepared)
+                if choice != self.selected.get(identity):
+                    try:
+                        await self.switch(identity, engine, choice, prepared)
+                    except Exception as error:
+                        failures[identity] = error
+            self.prepared = prepared
+        return failures
 
 
 async def query_window(signature: str) -> Window:
@@ -159,12 +215,19 @@ class HyprlandWatcher:
         if self.signature and "/" not in self.signature and self.signature not in {".", ".."}:
             path = self.runtime / "hypr" / self.signature / ".socket2.sock"
             if path.exists():
-                return path
+                return self.selected(path)
         candidates = list((self.runtime / "hypr").glob("*/.socket2.sock"))
         if len(candidates) != 1:
             raise RuntimeError("No unambiguous Hyprland event socket")
         self.signature = candidates[0].parent.name
-        return candidates[0]
+        return self.selected(candidates[0])
+
+    def selected(self, path):
+        # Publish the choice so virtual keyboards follow the instance focus comes
+        # from, even when the daemon's environment lacks or misnames it.
+        if self.coordinator is not None:
+            self.coordinator.signature = self.signature
+        return path
 
     async def run(self):
         try:
@@ -193,6 +256,8 @@ class HyprlandWatcher:
         Active-window events cancel before querying. Title notifications still
         refresh matching without canceling an otherwise unchanged profile.
         An Event coalesces refresh work; revisions prevent stale publication.
+        A result made stale only by title events still publishes the window
+        identity and asks for one more query to pick up the newer title.
         """
         refresh = asyncio.Event()
         refresh.set()  # Subscribe before the initial query.
@@ -227,6 +292,8 @@ class HyprlandWatcher:
                 window = await query_window(self.signature)
                 if await self.coordinator.focus_changed(window, revision=revision):
                     self.last_error = ''
+                    if revision != self.coordinator.focus_revision:
+                        refresh.set()
 
         jobs = [asyncio.create_task(events()), asyncio.create_task(queries())]
         try:

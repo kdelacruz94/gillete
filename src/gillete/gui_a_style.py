@@ -4,7 +4,7 @@ from PySide6.QtGui import QColor, QPalette
 
 BG, SURFACE, SURFACE2, BORDER = '#1d1e21', '#26282c', '#2d3034', '#3a3d42'
 TEXT, MUTED, ACCENT, HYPERSHIFT = '#e8e8e8', '#a0a4aa', '#7fb3ff', '#e0a84a'
-FROM_MOUSE, ALT = '#8a8e94', '#7d8187'
+FROM_MOUSE, ALT, ERROR = '#8a8e94', '#7d8187', '#ff6b6b'
 
 
 def color(value, alpha=None):
@@ -51,6 +51,7 @@ QFrame#subtabs {{ border-bottom: 1px solid {BORDER}; }}
 QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px; }}
 QFrame#banner {{ background: rgba(224,168,74,0.08); border-left: 3px solid {HYPERSHIFT}; }}
 QFrame#banner[info="true"] {{ background: rgba(127,179,255,0.08); border-left: 3px solid {ACCENT}; }}
+QFrame#banner[error="true"] {{ background: rgba(255,107,107,0.10); border-left: 3px solid {ERROR}; }}
 QFrame#toast {{ background: #33363b; border: 1px solid #4a4e55; border-radius: 6px; }}
 QFrame#pic {{ border: 2px solid transparent; border-radius: 8px; }}
 QFrame#pic[hs="true"] {{ border-color: {HYPERSHIFT}; }}
@@ -59,16 +60,27 @@ QPushButton:hover {{ border-color: #55595f; }}
 QPushButton:disabled {{ color: #6b6f75; }}
 QPushButton[primary="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: #111; font-weight: 600; }}
 QPushButton[small="true"] {{ padding: 2px 8px; font-size: 12px; }}
-QPushButton[link="true"] {{ background: transparent; border: 0; padding: 0; color: {ACCENT}; text-align: left; }}
-QPushButton[link="true"]:hover {{ text-decoration: underline; }}
-QPushButton[tab="true"] {{ background: transparent; border: 0; border-radius: 4px; padding: 6px 14px; color: {MUTED}; }}
+QPushButton[link="true"] {{ background: transparent; border: 2px solid transparent; border-radius: 3px; padding: 0;
+    color: {ACCENT}; text-align: left; }}
+QPushButton[link="true"]:hover {{ text-decoration: underline; border-color: transparent; }}
+QPushButton[tab="true"] {{ background: transparent; border: 2px solid transparent; border-radius: 4px; padding: 4px 12px;
+    color: {MUTED}; }}
+QPushButton[tab="true"]:hover {{ border-color: transparent; }}
 QPushButton[tab="true"]:checked {{ background: {SURFACE2}; color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
 QPushButton[seg="true"] {{ background: transparent; border: 1px solid {BORDER}; border-radius: 0; padding: 5px 16px; color: {MUTED}; }}
 QPushButton[seg="true"]:checked {{ background: {SURFACE2}; color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
 QPushButton[seg="true"][hs="true"]:checked {{ color: {HYPERSHIFT}; border-bottom: 2px solid {HYPERSHIFT}; }}
+QPushButton:focus {{ border: 2px solid {ACCENT}; padding: 4px 11px; }}
+QPushButton[small="true"]:focus {{ padding: 1px 7px; }}
+QPushButton[primary="true"]:focus {{ border-color: {TEXT}; }}
+QPushButton[link="true"]:focus {{ border-color: {ACCENT}; padding: 0; }}
+QPushButton[tab="true"]:focus {{ border: 2px solid {ACCENT}; padding: 4px 12px; }}
+QPushButton[seg="true"]:focus {{ border: 2px solid {ACCENT}; padding: 4px 15px; }}
 QToolButton[thumb="true"] {{ background: transparent; border: 1px solid {BORDER}; border-radius: 4px; padding: 4px 8px; }}
 QToolButton[thumb="true"]:checked {{ border-color: {ACCENT}; }}
 QPushButton[chip="true"] {{ background: transparent; padding: 3px 8px; font-size: 12px; }}
+QPushButton[chip="true"]:focus {{ padding: 2px 7px; }}
+QToolButton[thumb="true"]:focus {{ border: 2px solid {ACCENT}; padding: 3px 7px; }}
 QComboBox, QLineEdit, QSpinBox, QTextEdit {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 4px; padding: 3px 6px; }}
 QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled {{ color: #6b6f75; }}
 QComboBox QAbstractItemView {{ background: {SURFACE}; selection-background-color: {SURFACE2}; }}
@@ -77,7 +89,9 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 QCheckBox::indicator:disabled {{ border-color: {BORDER}; }}
 QTableWidget, QTreeWidget, QListWidget {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 4px;
     gridline-color: #2c2e32; }}
+QTableWidget:focus, QTreeWidget:focus, QListWidget:focus {{ border: 2px solid {ACCENT}; }}
 QListWidget#plist {{ background: transparent; border: 0; }}
+QListWidget#plist:focus {{ border: 2px solid {ACCENT}; }}
 QListWidget#plist::item {{ padding: 7px 8px; border-radius: 4px; }}
 QListWidget#plist::item:selected {{ background: {SURFACE2}; color: {TEXT}; border-left: 2px solid {ACCENT}; }}
 QHeaderView::section {{ background: {SURFACE}; color: {MUTED}; border: 0; border-bottom: 1px solid {BORDER}; padding: 4px 8px; }}

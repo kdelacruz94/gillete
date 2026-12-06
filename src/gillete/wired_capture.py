@@ -12,7 +12,6 @@ from .devices import discover
 from .driver_mode import ModeLease
 from .hardware import read_journal
 from .wired_transport import ModeCaptureHID, read_state
-from .model import MODELS
 from .onboard import durable_json
 from .protocol import ProtocolError
 from .service import socket_path

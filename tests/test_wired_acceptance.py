@@ -19,7 +19,6 @@ from gillete.profiles import ProfileStore
 from gillete.protocol import Command, ProtocolError
 from gillete.reports import decode_wired
 from gillete.wired_probe import WiredQueryHID
-from test_wired_capture import environment
 
 
 TRACE = json.loads((Path(__file__).parent / 'fixtures/naga_v3_wired_controls.json').read_text())

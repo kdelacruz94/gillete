@@ -1,13 +1,14 @@
 import asyncio
+import gc
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from gillete import applications
 from gillete.applications import launch_command
 from gillete.compile_onboard import SoftwareOnly, encode_action
 from gillete.device_session import DeviceSession
@@ -34,7 +35,9 @@ def test_desktop_action_roundtrip_and_software_only_status():
             Action('disabled', desktop_id=identifier)
 
 
-def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failure(tmp_path):
+def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failure(tmp_path, monkeypatch):
+    # Today's direct spawn; the scoped launch is covered below with a fake systemd-run.
+    monkeypatch.setattr(applications, 'scope_runner', lambda: None)
     async def check():
         script = tmp_path / 'record.py'
         script.write_text('import json,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n')
@@ -63,6 +66,119 @@ def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failu
         await asyncio.gather(*session.launch_waiters)
         assert 'status 7' in session.action_error and not session.error
     asyncio.run(check())
+
+
+def test_a_launched_program_outlives_the_daemon_loop_in_its_own_session_with_umask_022(tmp_path, monkeypatch):
+    # asyncio kills a child it still tracks when its loop closes, so a clean
+    # daemon stop would end the program; the unit's UMask=0077 must not leak.
+    from gillete import device_session
+    monkeypatch.setattr(applications, 'scope_runner', lambda: None)
+    started = []
+    def recorded(argv):
+        process = applications.start_detached(argv)
+        started.append(process)
+        return process
+    monkeypatch.setattr(device_session, 'start_detached', recorded)
+    script = tmp_path / 'linger.py'
+    script.write_text('import os, sys, time\nfrom pathlib import Path\n'
+                      'mask = os.umask(0)\nPath(sys.argv[1]).write_text(oct(mask))\ntime.sleep(60)\n')
+    report = tmp_path / 'umask'
+
+    async def launch():
+        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launch(Action('launch', argv=(sys.executable, str(script), str(report))))
+        assert not session.action_error
+        deadline = asyncio.get_running_loop().time() + 10
+        while not report.exists() or not report.read_text():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(.02)
+
+    previous = os.umask(0o077)
+    try:
+        asyncio.run(launch())
+    finally:
+        os.umask(previous)
+    gc.collect()  # An asyncio subprocess transport kills its child when collected.
+    (process,) = started
+    try:
+        assert process.poll() is None, 'The program ended with the loop that launched it'
+        assert os.getsid(process.pid) == process.pid != os.getsid(0)
+        assert report.read_text() == '0o22'
+    finally:
+        process.kill()
+        process.wait()
+
+
+def fake_systemd_run(tmp_path):
+    """A systemd-run that records its arguments, then runs the command after --."""
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    runner = tools / 'systemd-run'
+    runner.write_text(f'#!{sys.executable}\n'
+                      'import json, os, sys\nfrom pathlib import Path\n'
+                      f'Path({str(tmp_path / "systemd-run.json")!r}).write_text(json.dumps(sys.argv[1:]))\n'
+                      'command = sys.argv[sys.argv.index("--") + 1:]\nos.execvp(command[0], command)\n')
+    runner.chmod(0o755)
+    return runner
+
+
+def reachable_manager(tmp_path, monkeypatch):
+    """A runtime directory holding the user service manager's private socket path."""
+    runtime = tmp_path / 'runtime'
+    (runtime / 'systemd').mkdir(parents=True)
+    (runtime / 'systemd/private').touch()
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+    return runtime
+
+
+def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp_path, monkeypatch):
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    reachable_manager(tmp_path, monkeypatch)
+    script = tmp_path / 'record.py'
+    script.write_text('import json,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n')
+    output = tmp_path / 'argv.json'
+    action = Action('launch', argv=(sys.executable, str(script), str(output), 'space name', '$(touch ignored)', '--'))
+    assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--', *action.argv)
+    async def check():
+        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launch(action)
+        await asyncio.gather(*session.launch_waiters)
+        assert not session.action_error
+    asyncio.run(check())
+    assert json.loads((tmp_path / 'systemd-run.json').read_text()) == ['--user', '--scope', '--collect', '--', *action.argv]
+    assert json.loads(output.read_text()) == ['space name', '$(touch ignored)', '--']
+
+
+def test_desktop_launch_runs_gio_in_its_own_transient_scope(tmp_path, monkeypatch):
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    reachable_manager(tmp_path, monkeypatch)
+    desktop = tmp_path / 'example.desktop'
+    monkeypatch.setattr(applications, 'desktop_application',
+                        lambda identifier: SimpleNamespace(get_filename=lambda: str(desktop)))
+    action = Action('launch', desktop_id='example.desktop')
+    assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--',
+                                      '/usr/bin/gio', 'launch', str(desktop))
+    monkeypatch.setattr(applications.shutil, 'which', lambda name: None)
+    assert launch_command(action) == ('/usr/bin/gio', 'launch', str(desktop))
+
+
+def test_argv_launch_spawns_directly_without_a_reachable_systemd_run(tmp_path, monkeypatch):
+    action = Action('launch', argv=('/usr/bin/true', 'one'))
+    runner = fake_systemd_run(tmp_path)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'runtime'))
+    monkeypatch.setenv('PATH', f'{runner.parent}{os.pathsep}{os.environ["PATH"]}')
+    assert launch_command(action) == action.argv  # No service manager for this runtime directory.
+    # A session bus the manager is not on (dbus-run-session) does not reach it either.
+    (tmp_path / 'runtime').mkdir()
+    (tmp_path / 'runtime/bus').touch()
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', f'unix:path={tmp_path / "runtime/bus"}')
+    assert launch_command(action) == action.argv
+    reachable_manager(tmp_path, monkeypatch)
+    assert launch_command(action)[:5] == (str(runner), '--user', '--scope', '--collect', '--')
+    monkeypatch.setattr(applications.shutil, 'which', lambda name: None)
+    assert launch_command(action) == action.argv
 
 
 def test_system_desktop_registry_precedence_and_real_launch(tmp_path):
@@ -114,7 +230,10 @@ async def main():
 asyncio.run(main())
 '''
     env = {**os.environ, 'XDG_DATA_HOME': str(user), 'XDG_DATA_DIRS': str(system),
-           'XDG_CURRENT_DESKTOP': 'Hyprland', 'LC_ALL': 'C', 'LANGUAGE': 'C'}
+           'XDG_CURRENT_DESKTOP': 'Hyprland', 'LC_ALL': 'C', 'LANGUAGE': 'C',
+           # No reachable user bus, so the launch never creates a scope on the real service manager.
+           'XDG_RUNTIME_DIR': str(tmp_path / 'no-runtime')}
+    env.pop('DBUS_SESSION_BUS_ADDRESS', None)
     result = subprocess.run([sys.executable, '-c', program, str(tmp_path)], env=env, capture_output=True, timeout=5)
     assert result.returncode == 0, result.stderr.decode()
     assert json.loads(output.read_text()) == {'args': args, 'cwd': str(workdir)}

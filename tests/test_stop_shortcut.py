@@ -37,6 +37,15 @@ def test_invalid_or_injected_shortcuts_cannot_enter_saved_configuration(value):
     with pytest.raises(ValueError): Configuration.parse(data)
 
 
+def chords(desktop):
+    return sorted((binding['key'], binding['modmask']) for binding in desktop.bindings)
+
+
+def bound(shortcut):
+    """The configured chord and every modifier superset Gillete binds for it."""
+    return sorted((chord.key, chord.mask) for chord in (shortcut.shortcut, *shortcut.shortcut.variants))
+
+
 class Desktop:
     """Inert bind registry at the compositor IPC boundary, not a desktop."""
     def __init__(self, shortcut, *, backend='lua'):
@@ -52,11 +61,15 @@ class Desktop:
             return 'unknown request'
         if (args[0] == 'eval' and args[1].startswith('hl.bind(')
                 or args[:2] == ('keyword', 'bind')):
-            chord = self.shortcut.shortcut
             if self.backend == 'lua':
+                chord = StopShortcut.parse(json.JSONDecoder().raw_decode(args[1], len('hl.bind('))[0])
                 assert args[1].startswith('hl.bind(' + json.dumps(chord.lua) + ', ')
             else:
-                assert args[2] == chord.legacy + ', exec, ' + self.shortcut.command
+                mods, key, rest = args[2].split(', ', 2)
+                chord = StopShortcut.parse('+'.join((*mods.split(), key)))
+                assert rest == 'exec, ' + self.shortcut.command
+            # Only the configured chord and its modifier supersets are ever bound.
+            assert chord == self.shortcut.shortcut or chord in self.shortcut.shortcut.variants
             self.bindings.append({'key': chord.key, 'keycode': 0, 'modmask': chord.mask,
                 'dispatcher': 'HL.Dispatcher(exec_cmd)' if self.backend == 'lua' else 'exec',
                 'arg': '100' if self.backend == 'lua' else self.shortcut.command,
@@ -161,7 +174,7 @@ def test_new_preference_recovers_exact_old_receipt_after_interruption(tmp_path, 
         desktop.shortcut = new
         new.hyprctl = desktop
         await new.install()
-        assert len(desktop.bindings) == 1 and desktop.bindings[0]['key'] == 'F8'
+        assert chords(desktop) == bound(new)  # The old chord's variants went with it.
         assert json.loads(new.receipt.read_text())['shortcut'] == 'Super+F8'
         await new.remove()
         assert not desktop.bindings
@@ -207,13 +220,13 @@ def test_changed_old_binding_is_preserved_when_installing_a_different_preference
         old.hyprctl = desktop
         await old.install()
         desktop.bindings[0]['arg'] = 'user replacement'
-        before = deepcopy(desktop.bindings)
+        before = deepcopy(desktop.bindings[:1])
         new = EmergencyShortcut(old.focus, old.receipt, shortcut='Super+F8')
         desktop.shortcut = new
         new.hyprctl = desktop
         await new.install()
         await new.remove()
-        assert desktop.bindings == before
+        assert desktop.bindings == before  # Gillete's own variants of the old chord are gone.
     asyncio.run(check())
 
 
@@ -244,7 +257,7 @@ def test_uncertain_install_is_journaled_before_the_command_and_recoverable(tmp_p
             desktop.shortcut = new
             new.hyprctl = desktop
             await new.install()
-            assert len(desktop.bindings) == 1 and new.installed
+            assert chords(desktop) == bound(new) and new.installed
             await new.remove()
         assert not desktop.bindings and not old.receipt.exists()
     asyncio.run(check())

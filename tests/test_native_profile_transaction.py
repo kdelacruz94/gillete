@@ -4,7 +4,7 @@ import pytest
 
 from gillete import native_profile_transaction as tx
 from gillete.model import Action, Layers, Profile, Step
-from gillete.protocol import ProtocolError
+from gillete.protocol import DeviceUnavailable, ProtocolError
 from test_native_macro_probe import Mouse
 
 
@@ -39,7 +39,7 @@ def test_multiple_asset_profile_save_leaves_verified_bindings_and_explicit_undo(
 def test_lost_ack_never_repeats_upload_and_rollback_preserves_unknown_partial_objects(tmp_path, write):
     mouse, prepared = setup(tmp_path)
     mouse.fail_write = write
-    with pytest.raises(Exception): tx.apply(mouse, prepared, mouse.journal)
+    with pytest.raises(DeviceUnavailable, match='ACK lost'): tx.apply(mouse, prepared, mouse.journal)
     result = json.loads(mouse.journal.read_text())
     assert result['status'] in ('failed-restored', 'recovery-required')
     allocations = [int.from_bytes(c.payload[:2], 'big') for c in mouse.writes if c.category == 6 and c.operation == 8]
@@ -133,3 +133,183 @@ def test_oversized_receipt_cannot_replace_readable_originals_or_submit_setters(t
     original = mouse.journal.read_bytes()
     with pytest.raises(ProtocolError, match='readable size limit'): tx.durable_json(mouse.journal, prepared)
     assert mouse.journal.read_bytes() == original
+
+
+# Recovery after a code upgrade (W-17).
+
+def later_release(monkeypatch):
+    """Simulate a later compiler: other macro names and other plain encodings."""
+    from gillete import native_macro_plan
+    real_metadata, real_encode = native_macro_plan.metadata, native_macro_plan.encode_action
+    monkeypatch.setattr(native_macro_plan, 'metadata',
+                        lambda compiled, guid, name: real_metadata(compiled, guid, 'Later ' + name))
+    monkeypatch.setattr(native_macro_plan, 'encode_action',
+                        lambda action, model: (raw := real_encode(action, model))[:6] + bytes((raw[6] ^ 1,)))
+
+
+def earlier_receipt(tmp_path, name='native-earlier'):
+    mouse = Mouse()
+    mouse.firmware = b'\1\1'
+    mouse, prepared = setup(tmp_path, mouse)
+    mouse.journal = tmp_path / name / 'profile.json'
+    return mouse, prepared, tx.apply(mouse, prepared, mouse.journal)
+
+
+@pytest.mark.parametrize('scoped', [True, False])
+def test_earlier_receipt_undoes_and_reviews_storage_after_a_compiler_change(tmp_path, monkeypatch, scoped):
+    from gillete import native_cleanup as cleanup
+    mouse, _, saved = earlier_receipt(tmp_path)
+    later_release(monkeypatch)
+    with pytest.raises(ProtocolError, match='differ from their compiled source'):
+        tx.validate_strict(json.loads(mouse.journal.read_text()))
+    reviewed = cleanup.prepare(mouse, tmp_path)
+    assert {row['name'] for row in reviewed['rows']} == {'Native game macro 1', 'Native game macro 2'}
+    result = tx.undo(mouse, mouse.journal, preserve_unrelated=scoped)
+    assert result['original_state_restored'] and not mouse.macros
+    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(saved['before'])
+
+
+def test_storage_review_and_selection_of_an_earlier_receipt_show_names_and_sizes(tmp_path, monkeypatch):
+    from gillete import native_cleanup as cleanup
+    from test_native_cleanup import library, row
+    mouse, _ = library(tmp_path)
+    later_release(monkeypatch)
+    prepared = cleanup.prepare(mouse, tmp_path)
+    assert row(prepared, 2)['name'] == 'Native game macro 2' and row(prepared, 2)['asset']['estimated_bytes'] == 512
+    selected = cleanup.proposal(prepared, [2], acknowledge_undo=True)['rows'][0]
+    assert selected['name'] == 'Native game macro 2' and selected['asset']['estimated_bytes'] == 512
+    assert cleanup.apply(mouse, prepared, [2], mouse.journal, tmp_path, acknowledge_undo=True)['deleted_ids'] == [2]
+
+
+def _binding(document, layer):
+    return next(b for b in document['artifacts']['bindings'] if b['layer'] == layer)
+
+
+def _reference_unassigned_bank(document, identifier):
+    entry = next(e for e in document['before']['all_records'] if (e['bank'], e['layer']) == (5, 1))
+    entry['raw'] = entry['raw'][:6] + bytes((3, 3, 0, identifier, 1, 0, 0)).hex()
+
+
+def _reused(document):
+    return next(a for a in document['artifacts']['assets'] if a.get('reused'))
+
+
+def _corrupt_child(document, path):
+    child = path.with_name('profile-binding-recovery.json')
+    stored = json.loads(child.read_text())
+    stored['entries'][0]['before'] = '02020004000000'
+    tx.durable_json(child, stored)
+
+
+RULES = {
+    'bank 2 binding': (False, lambda d, p: d['artifacts']['bindings'][0].update(bank=2), 'outside bank 1'),
+    'duplicate location': (False, lambda d, p: d['artifacts']['bindings'].append(dict(d['artifacts']['bindings'][0])),
+                           'Duplicate stored binding'),
+    'missing companion layer': (False, lambda d, p: d['artifacts']['bindings'].remove(_binding(d, 1)), 'companion pairs'),
+    'control outside the inventory': (False, lambda d, p: d['artifacts']['bindings'][0].update(control=0x99),
+                                      'control inventory'),
+    'wrong function length': (False, lambda d, p: d['artifacts']['bindings'][0].update(function='020200'),
+                              'binding function'),
+    'duplicate asset id': (False, lambda d, p: d['artifacts']['assets'].append(dict(d['artifacts']['assets'][0])),
+                           'duplicate stored macro ID'),
+    'upload id in catalog_before': (False, lambda d, p: d['catalog_before'].update(ids=[d['artifacts']['assets'][0]['identifier']]),
+                                    'already in the catalog'),
+    'upload id reserved by a reference': (False, lambda d, p: _reference_unassigned_bank(d, d['artifacts']['assets'][0]['identifier']),
+                                          'reserved by an existing reference'),
+    'reused fingerprint mismatch': (True, lambda d, p: next(e for e in d['library_before'] if e['id'] == _reused(d)['identifier'])
+                                    .update(sha256='00' * 32), 'recorded library fingerprint'),
+    'incomplete dependency set': (True, lambda d, p: d['library_before'].remove(next(e for e in d['library_before']
+                                                                                     if e['id'] != _reused(d)['identifier'])),
+                                  'Incomplete existing macro dependencies'),
+    'mismatching child': (True, _corrupt_child, 'Binding recovery differs'),
+}
+
+
+@pytest.mark.parametrize('rule', RULES)
+def test_recovery_decoder_rejects_a_receipt_crafted_to_break_each_rule(tmp_path, rule):
+    from copy import deepcopy
+    from test_native_macro_reuse import first_save, second_save
+    reuse, mutate, message = RULES[rule]
+    if reuse:
+        mouse, _ = first_save(tmp_path)
+        prepared, path = second_save(mouse, tmp_path, changed=True)
+        document = tx.apply(mouse, prepared, path)
+    else:
+        mouse, prepared = setup(tmp_path)
+        path, document = mouse.journal, tx.apply(mouse, prepared, mouse.journal)
+    tx.validate_recovery(document, path)
+    crafted = deepcopy(document)
+    mutate(crafted, path)
+    with pytest.raises(ProtocolError, match=message):
+        tx.validate_recovery(crafted, path)
+
+
+def test_parent_without_child_validates_and_an_undone_receipt_still_reviews(tmp_path):
+    from copy import deepcopy
+    from gillete import native_cleanup as cleanup, native_history
+    mouse, prepared = setup(tmp_path / 'armed')
+    armed = dict(deepcopy(prepared), status='armed')
+    path = tmp_path / 'armed/native-armed/profile.json'
+    tx.durable_json(path, armed)  # A save armed this parent; its child is not yet written.
+    assert not path.with_name('profile-binding-recovery.json').exists()
+    assert len(tx.validate_recovery(armed, path).uploads) == 2
+    mouse, _, saved = earlier_receipt(tmp_path / 'saved')
+    tx.undo(mouse, mouse.journal)
+    child = json.loads(mouse.journal.with_name('profile-binding-recovery.json').read_text())
+    assert child['status'] == 'restored-readback-verified'
+    receipts, owners = native_history.scan(tmp_path / 'saved', saved['before'])
+    assert receipts['records'][0]['path'] == 'native-earlier/profile.json' and set(owners) == {1, 2}
+    assert cleanup.prepare(mouse, tmp_path / 'saved')['history'] == receipts['stamp']
+
+
+def test_gui_restore_preview_and_restore_review_accept_an_earlier_receipt_but_save_stays_strict(app, tmp_path, monkeypatch):
+    import shiboken6
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from gillete import gui_hardware, native_profile_review as review
+    from gillete.devices import Device
+    from gillete.model import MODELS
+    mouse, prepared, _ = earlier_receipt(tmp_path)
+    later_release(monkeypatch)
+    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
+    panel = gui_hardware.HardwarePanel(lambda: Profile('default', 'Default'))
+    try:
+        panel.devices.clear()
+        panel.devices.addItem('Test receiver', Device(MODELS[1], 'Test', '2.4 GHz', 0xE8, '/test', ''))
+        monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(mouse.journal), 'JSON'))
+        questions = []
+        monkeypatch.setattr(QMessageBox, 'question',
+                            lambda *args: questions.append(args[2]) or QMessageBox.StandardButton.Cancel)
+        panel.restore_mouse()
+        assert questions and 'original button layers' in questions[0]
+    finally:
+        panel.close()
+        shiboken6.delete(panel)
+    monkeypatch.setattr(review, 'socket_path', lambda: tmp_path / 'not-running')
+    monkeypatch.setattr(review, '_transport', lambda _: mouse)
+    device = SimpleNamespace(product_id=0xE8, model=MODELS[1])
+    with pytest.raises(ProtocolError, match='differ from their compiled source'):
+        review.save_review(device, prepared, tmp_path / 'native-again/profile.json')
+    assert review.restore_review(device, mouse.journal)['original_state_restored'] and not mouse.macros
+    strict = []
+    monkeypatch.setattr(review.tx, 'validate_strict', lambda document: strict.append(document) or SimpleNamespace(assets=()))
+    monkeypatch.setattr(review.tx, 'prepare', lambda io, profile: prepared)
+    from gillete.hardware import Snapshot
+    from gillete.onboard import Location
+    before = prepared['before']
+    snapshot = Snapshot(0xE8, MODELS[1], before['serial'], 1, (1,), 1, set(before['controls']),
+                        {Location(e['bank'], e['control'], e['layer']): bytes.fromhex(e['raw'])
+                         for e in before['records'] if e['bank'] == 1}, before['settings'], {'firmware': before['firmware']})
+    with pytest.raises(ProtocolError, match='no native macro candidates'):
+        review.prepare_review(device, snapshot, Profile.parse(prepared['profile']))
+    assert strict == [prepared]
+
+
+def test_apply_still_rejects_artifacts_that_differ_from_their_compiled_source(tmp_path):
+    mouse, prepared = setup(tmp_path)
+    binding = _binding(prepared, 0)
+    binding['function'] = '02020004000000' if binding['function'] != '02020004000000' else '02020005000000'
+    tx.validate_recovery(prepared)  # Structurally sound: only recompilation can tell.
+    with pytest.raises(ProtocolError, match='differ from their compiled source'):
+        tx.apply(mouse, prepared, mouse.journal)
+    assert not mouse.writes and not mouse.journal.exists()

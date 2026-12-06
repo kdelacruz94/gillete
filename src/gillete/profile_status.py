@@ -1,10 +1,79 @@
-"""One plain line saying whether a profile is active on a mouse now, and why."""
+"""Plain lines saying what Gillete is doing with each mouse now, and why."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .profiles import Window
+
+TRANSPORT = {'2.4 GHz': '2.4 GHz receiver', 'USB wired': 'USB-C cable'}
+NOT_CONNECTED = 'Not connected'
+CONNECT_HINT = 'Check that the receiver is plugged in and the switch underneath is on 2.4 GHz.'
+
+
+class MouseState(NamedTuple):
+    """What Gillete does with one mouse: level is active, paused, off or error."""
+    level: str
+    headline: str
+    detail: str
+
+
+def route(status, model):
+    """The route (product, usb_path, transport) of the mouse's running session, if any."""
+    state = ((status or {}).get('devices') or {}).get(model) or {}
+    value = state.get('transport')
+    return value if isinstance(value, dict) else None
+
+
+def connection(status, model, discovered) -> str:
+    """How the mouse is connected: the session's route if it has one, else the discovered devices."""
+    current = route(status, model)
+    if current is not None:
+        transport = str(current.get('transport') or '')
+    else:
+        devices = [device for device in discovered if device.model == model]
+        if not devices:
+            return NOT_CONNECTED
+        transport = devices[0].transport
+    return TRANSPORT.get(transport, transport)
+
+
+def retrying(state) -> str:
+    milliseconds = state.get('retry_in_ms') or 0
+    return f' (retrying in {(milliseconds + 999) // 1000} s)' if milliseconds > 0 else ''
+
+
+def mouse_state(status, model, discovered=()) -> MouseState:
+    """One honest summary of a mouse for the tab, banner, Status card, top bar and tray.
+
+    Gillete is named as the mouse's owner only while its session is active.
+    """
+    if status is None:
+        return MouseState('off', 'Background service isn’t running', 'Start it in Settings to remap this mouse.')
+    state = status['devices'][model]
+    problem = status.get('configuration_error') or ''
+    error = state.get('error') or ''
+    unplugged = connection(status, model, discovered) == NOT_CONNECTED
+    if state.get('active'):
+        if problem:
+            return MouseState('error', 'Profile file problem: ' + problem,
+                              'Gillete keeps remapping this mouse with the profiles it loaded before.')
+        failed = state.get('action_error') or ''
+        return MouseState('active', 'Remapped by Gillete', 'Last action failed: ' + failed if failed else '')
+    if problem:
+        return MouseState('error', 'Stopped: ' + problem, 'Gillete can’t use the profile file until it is fixed.')
+    if error and state.get('requested'):
+        return MouseState('error', 'Not working: ' + error + retrying(state),
+                          f'{NOT_CONNECTED}. {CONNECT_HINT}' if unplugged else '')
+    if error:
+        return MouseState('error', 'Stopped: ' + error, 'Take it over again once the problem is fixed.')
+    if state.get('requested'):
+        return MouseState('paused', 'Waiting for this mouse',
+                          f'{NOT_CONNECTED}. {CONNECT_HINT}' if unplugged else 'Gillete starts remapping it as soon as it is ready.')
+    if model in status.get('startup_pending', []):
+        return MouseState('paused', 'Waiting for the desktop', 'Gillete starts this mouse once the desktop is ready.')
+    return MouseState('off', 'Gillete isn’t controlling this mouse', 'Take it over on the Status tab to remap it.')
 
 
 @dataclass(frozen=True)
@@ -44,8 +113,7 @@ def active_line(config, model, picked, status) -> ActiveLine:
         return ActiveLine(text, 'unpin' if pinned else None, None)
     state = status['devices'][model]
     if not state.get('active'):
-        text = ('Not active now · waiting for this mouse' if state.get('requested') else
-                'Not active now · Gillete isn’t controlling this mouse')
+        text = 'Not active now · ' + mouse_state(status, model).headline
         return ActiveLine(text, 'unpin' if pinned else 'pin' if picked != pinned else None, None)
     active = state.get('profile')
     why, short = reason(config, model, state, focused(status))

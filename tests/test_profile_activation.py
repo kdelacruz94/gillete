@@ -141,7 +141,7 @@ def test_startup_allows_unused_draft_before_output_setup_without_mouse_ownership
         session = DeviceSession(SimpleNamespace(model=model, product_id=product), coordinator, tmp_path, None)
         observed = []
         class Output:
-            def __init__(self, suffix): observed.append('created')
+            def __init__(self, suffix, signature=None): observed.append('created')
             async def prepare_keyboard(self):
                 observed.append('prepared')
                 session.stop_requested.set()
@@ -165,6 +165,7 @@ async def attach(daemon, tmp_path):
     daemon.sessions[MODELS[0]] = session
     daemon.requested.add(MODELS[0])
     await daemon.coordinator.attach(MODELS[0], session.engine)
+    daemon.coordinator.emergency_ready = True  # As after enable bound the stop chord.
     session.ready = True
     return session
 
@@ -191,7 +192,7 @@ def test_importing_inactive_draft_keeps_current_profile_and_running_action(tmp_p
             source.profiles['draft'] = unfinished()
             source.rules = [Rule('draft', app_class='code')]
             bundle = parse_bundle(export_document(source, 'draft'))
-            imported = plan_import(store.read(), bundle).configuration()
+            imported = plan_import(store.read(), bundle).configuration(allow_actions=True)
             store.save(imported, expected_revision=imported.revision)
             await daemon.reload_config()
             assert not daemon.config_error and not session.stop_requested.is_set()
@@ -330,7 +331,8 @@ def test_reload_rejects_newly_reachable_draft_before_engine_selection(tmp_path, 
             assert 'Unfinished draft' in daemon.config_error
             assert session.engine.profile.id == 'default'
             assert daemon.coordinator.config.json() == before
-            assert session.stop_requested.is_set() and not daemon.requested
+            # A rejected change keeps the mouse on its last good configuration.
+            assert not session.stop_requested.is_set() and daemon.requested == {MODELS[0]}
         finally:
             await daemon.coordinator.detach(MODELS[0])
     asyncio.run(check())

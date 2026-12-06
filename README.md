@@ -14,30 +14,115 @@ The V3 cable passed all 50 normal/HyperShift software pairs; the main app suppor
 reads and software remapping on the tested firmware1.1/hid-generic layout.
 Keep your input-remapper configuration for rollback.
 
-## Run the editor
+## Install and run
 
-Requires Python 3.11+, PySide6, python-evdev, python-gobject, libxkbcommon1.11+
-and GLib 2.84+
-(already present on the target CachyOS machine). From this checkout:
+Gillete is installed as an Arch package built locally with `tools/build_arch.py`
+(see [Build](#build-and-check-a-release)) and installed with `pacman -U`. The
+package provides `/usr/bin/gillete`, the **Gillete** desktop launcher, the user
+unit `gillete.service`, and a udev rule that gives the active desktop user access
+to the hidraw nodes of only the three supported Naga USB product IDs. Installing
+enables nothing. It depends on PySide6, python-evdev, python-gobject, Hyprland,
+libxkbcommon 1.11+, xkeyboard-config and GLib 2.84+, and on the exact Python minor
+version it was built with: pacman refuses a Python minor upgrade until Gillete is
+rebuilt against the new interpreter.
+
+Upgrades, rollback, backups, a Python minor upgrade and troubleshooting are
+covered in the [operations runbook](docs/operations.md).
+
+Open the editor with `gillete gui` or the launcher. `gillete --version` names the
+running build as version, package release and commit (`0.1.0-4 (<commit>)`); a
+run from a checkout reports `(dev)`. `gillete control status` reports the same
+build for the background service, with its process ID and start time.
+
+**Start with desktop** (Settings, under **Startup and the stop-all shortcut**)
+writes an XDG autostart entry that opens Gillete in the tray at login and starts
+the background service (`gillete gui --background --start-service`). The window
+starts the service on request (**Start background service** in Settings or the
+tray menu, or that autostart entry). With the default profile file and the
+packaged `gillete.service` installed, it runs `systemctl --user start
+gillete.service`, so systemd restarts the service after a crash and stops it in
+order at logout; a failed start is reported in Settings under **Background
+service**. With `--config` pointing at another file, or without the unit, the
+window starts a separate `gillete daemon` process for that file instead.
+Programs that a button starts from a command line run in their own transient
+systemd scope, outside the service's control group.
+
+### Software input needs the `input` group
+
+Reading mouse settings and saving to mouse memory use the hidraw nodes the
+packaged udev rule opens. Software control (remapping, macros, turbo and program
+launches) and macro recording also read `/dev/input/event*` and write
+`/dev/uinput`, which that rule does not cover: your user must be a member of the
+`input` group. That membership is broad. It gives read and write access to every
+keyboard and mouse event device on the system, so any program you run can read
+all keystrokes and inject input, not only Gillete and not only for the Nagas.
+Check it with:
+
+```bash
+id -nG    # the list must include input
+```
+
+or open a mouse tab's **Status** page, whose **Connection checks** show read and
+write access for each node. To join the group, run `sudo usermod -aG input $USER`
+and log in again.
+
+### Run from a checkout
+
+Requires Python 3.11+ with the same libraries. From the repository root:
 
 ```bash
 PYTHONPATH=src python -m gillete.cli gui
 ```
 
-The development build is also installed on the target machine as `gillete gui`
-and the **Gillete** desktop launcher, using a Python 3.14 environment with the
-system PySide6/evdev packages. A scoped udev rule grants the active desktop user
-access to only the three supported Naga USB product IDs.
+Only one editor runs per profile file: if the installed editor is already open
+for the same file, this brings that window forward instead. Quit it first (tray
+menu, **Quit editor**) to run the checkout's code.
 
-The editor window is "layout A": the two mice as tabs, a photo view to customize
-buttons, and Profiles, Macros and Settings pages. The older classic editor is
-still available:
+### The window
+
+The default window is "layout A". Its top bar holds one tab per mouse (**Naga V2
+HyperSpeed**, **Naga V3 Pro**), then **Profiles**, **Macros** and **Settings**,
+the service state and **Stop all**, which stops every running macro and repeat.
+
+- A mouse tab has four pages. **Customize** shows the mouse's photo (or a button
+  list); click a button to edit its Normal or HyperShift action in the profile
+  chosen at the top. **Performance** reads the mouse and opens **Edit DPI and
+  polling**. **Mouse memory** shows what is stored on the mouse, with **Save to
+  Mouse**, restore from a recovery journal, a Linux profile created from a read,
+  and the native macro tools. **Status** shows the connection, who controls the
+  mouse (**Take it over**, **Hand back to input-remapper…**) and the read-only
+  connection checks.
+- **Profiles** lists profiles (new, rename, duplicate, import, export, delete) and
+  the program rules: app class, window title, program, mouse, priority and an
+  **On** column, with **+ From a running program…**, **Preview…** and **Save rules**.
+- **Macros** lists every macro assignment and opens it for editing.
+- **Settings** holds **Startup and the stop-all shortcut** (Start with desktop,
+  the mice to enable when the service starts, the emergency stop) and **Background
+  service** (start and stop the service, enable or disable each mouse, its messages).
+
+Much of the guide below was written for the classic window. Where its labels
+differ, the same controls are here in layout A:
+
+- the **Software control** tab: Settings, **Background service** (also the tray menu and **Stop all**);
+- the **Startup** tab: Settings, **Startup and the stop-all shortcut**;
+- **Devices & diagnostics**: a mouse tab, **Status**;
+- **Mouse memory & settings**: a mouse tab, **Mouse memory**, with DPI and polling under **Performance**;
+- **Program profiles**, its **Enabled** toggle, **Preview rules…** and **Choose
+  running application…**: **Profiles**, the **On** column, **Preview…** and
+  **+ From a running program…**;
+- the mapping table's cells: a mouse tab, **Customize**;
+- **Show V3-only assignments**: not needed, open the **Naga V3 Pro** tab.
+
+**Standalone mappings…** exists only in the classic window. To use it, choose
+**Quit editor** in the tray menu (closing the window only hides it), then run:
 
 ```bash
 gillete gui --layout classic   # or GILLETE_LAYOUT=classic
 ```
 
-It shows Razer's product photos, which are not part of this repository. They are
+Run `gillete gui` again afterwards for layout A.
+
+Layout A shows Razer's product photos, which are not part of this repository. They are
 downloaded once from Razer's site and cropped into `$XDG_CACHE_HOME/gillete/devices`
 (or `~/.cache/gillete/devices`); `GILLETE_DEVICE_IMAGES=/some/dir` points at a
 folder of already processed pictures instead. Without them, the window shows a
@@ -226,8 +311,7 @@ for Hyprland/UWSM, opening the tray and starting the service at the next login.
 It preserves a conflicting existing entry instead of overwriting it. Plain
 Hyprland sessions need an XDG autostart manager, or may launch
 `gillete gui --background --start-service` from their own session startup.
-Neither desktop startup nor mouse startup choices have been enabled during
-development; enable them only at the agreed migration. Desktop launch arguments
+Desktop launch arguments
 follow the [Desktop Entry Exec rules](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html).
 
 On Hyprland, Gillete compiles a complete keymap for its uniquely named virtual
@@ -401,6 +485,24 @@ PYTHONPATH=src python -m gillete.cli validate
 PYTHONPATH=src python -m gillete.cli example herdr
 python -m pytest -q
 ```
+
+The tests need Python 3.14, libxkbcommon 1.11 or newer with xkb-data
+(xkeyboard-config), GObject introspection for GLib and Gio, and cairo. On Arch,
+Gillete's dependencies plus python-pytest and ruff are enough. Elsewhere,
+install the pinned Python packages in a venv and run the suite and the linter:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pip install -e .
+python -m pytest -q
+ruff check
+```
+
+`tests/conftest.py` gives every test a temporary HOME and XDG directories,
+offscreen Qt, no session bus or compositor and no picture downloads, so the
+suite never touches the running service, your profiles or a mouse. CI
+(`.github/workflows/test.yml`) runs the same commands on a GitHub-hosted
+Ubuntu 26.04 runner for every push and pull request.
 
 The opt-in `.venv/bin/python tools/diagnose_fkeys.py --all-function-keys`
 opens a short-lived Wayland window and checks actual F13–F24 delivery through
@@ -740,19 +842,30 @@ Use `gillete recover --product 00e8 /path/to/journal.json` for an explicit
 identity-checked recovery after an interrupted binding, mode or supported
 device-setting transaction. Retain the journal until recovery is verified.
 
-Build and check distributable artifacts with:
+### Build and check a release
+
+From a clean checkout:
 
 ```bash
 python tools/build_arch.py
 python tools/check_package.py
 ```
 
-The builder requires `uv` and `makepkg`, isolates Python build dependencies,
-and creates a wheel, source archive and Arch package under `dist/`. The package
-has passed staged launcher/GUI checks and the wheel has passed a separate
-environment installation. The checks do not install anything on the host.
-The development launcher remains the installed version during acceptance.
-No service or input-remapper migration is automatically enabled by packaging.
+The builder requires git, uv, pacman and makepkg. It refuses a working tree with
+uncommitted or untracked files and builds only the committed tree, with the
+hash-pinned build tools in `requirements-build.txt` and `SOURCE_DATE_EPOCH` set
+from the commit. It writes the source archive, wheel and Arch package to `dist/`,
+plus `dist/build-manifest.json` with the commit, each file's name and SHA-256,
+the build date and this host's installed version of every runtime dependency.
+`check_package.py` refuses a manifest from another commit or `pkgrel`, or a
+file that was replaced after the build, then runs the whole test suite from the
+built source archive and smoke-tests the package and the wheel. The version is written only in
+`pyproject.toml`; a new package release of the same version raises `pkgrel` in
+`PKGBUILD`. The package's Python dependency is bounded to the build interpreter's
+minor version, so rebuild after a Python minor upgrade (see the
+[operations runbook](docs/operations.md)). The checks do not install
+anything on the host. No service or input-remapper migration is automatically
+enabled by packaging.
 
 See the [approved specification](docs/specification.md),
 [feasibility and hardware evidence](docs/feasibility.md), and

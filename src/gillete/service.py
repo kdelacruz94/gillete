@@ -6,8 +6,11 @@ can exit while this process keeps serving profiles and cancellable actions.
 
 import asyncio
 from dataclasses import asdict
+import datetime
 import fcntl
+import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -15,16 +18,46 @@ import socket
 import struct
 import time
 
-from .device_session import DeviceSession
+from . import build_identity
+from .device_session import DeviceSession, SessionInterrupted, recover_device_mode
 from .devices import discover
 from .diagnostics import transport_identity
-from .emergency import EmergencyShortcut
+from .emergency import BindCollision, EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
-from .model import MODELS
+from .macros import key_label
+from .model import ConfigurationError, MODELS
+from .protocol import ProtocolError
+from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 
 
 SEAT_GRACE_SECONDS = 15
+MODE_RECOVERY_BACKOFF = 30
+# How long a disable request waits for the session's cleanup before replying.
+# The cleanup itself keeps running under the supervisor.
+DISABLE_REPLY_SECONDS = 10
+# An unchanged stat token skips reading the profile file, but the file is
+# still read and hashed this often in case a rewrite kept the same token.
+CONFIG_RECHECK_SECONDS = 10
+# A pin waits at most this long for another program's lock on the profile file.
+SAVE_LOCK_SECONDS = 2
+# While any mouse session exists the emergency chord is re-read this often (a
+# Hyprland config reload clears every bind). A failed reinstall is retried
+# after 1, 2, 4 and 8 seconds, then at the check interval.
+EMERGENCY_CHECK_SECONDS = 10
+EMERGENCY_RETRY_SECONDS = 1
+# A startup enable whose shortcut install timed out or failed (not a bind
+# collision) is attempted this many times, 2 then 4 seconds apart.
+STARTUP_ATTEMPTS = 3
+STARTUP_RETRY_SECONDS = 2
+# A virtual keymap Hyprland dropped with the desktop session active is
+# retried; this many such retries within the window drop the mouse.
+KEYMAP_RETRY_LIMIT = 4
+KEYMAP_RETRY_SECONDS = 120
+
+
+# Never log window titles, classes or launch argv.
+logger = logging.getLogger(__name__)
 
 
 class DesktopNotReady(ValueError):
@@ -40,15 +73,33 @@ class Daemon:
         self.store = store
         self.session_factory = session_factory
         self.trace_controls = trace_controls
-        self.coordinator = ProfileCoordinator(store.read())
+        # An unreadable or invalid file does not stop the service: it starts
+        # inert (status and focus work; enable and pin are refused) until the
+        # first valid publication applies the saved chord and startup choices.
+        prepared, digest, failure = None, None, None
+        try:
+            data, digest = self.read_profile_file()
+            prepared = parse_prepared(data, store.path) if data is not None else prepare(Configuration())
+        except Exception as error:
+            failure = error
+        self.coordinator = ProfileCoordinator(prepared)
         self.focus = HyprlandWatcher(self.coordinator)
-        self.emergency = EmergencyShortcut(self.focus, shortcut=self.coordinator.config.emergency_shortcut)
+        self.emergency = None
         self.requested = set()
-        self.startup_pending = set(self.coordinator.config.startup_models)
+        self.startup_pending = set()
+        if prepared is not None:
+            self.apply_startup(prepared)
         self.sessions = {}
         self.tasks = {}
         self.errors = {}
         self.retry_at = {}
+        # Leftover driver-mode recovery per discovered device, keyed by (model,
+        # product, USB path): the journal-directory state last scanned, lease
+        # names already checked, and the last failure with its retry time.
+        self.mode_recovery = {}
+        self.keymap_retries = {}  # model -> clock times of its recent keymap retries
+        self.startup_attempts = {}  # model -> failed startup enables so far
+        self.startup_retry_at = {}  # model -> clock time of its next startup attempt
         self.suspended = False
         self.sleep_monitor_ready = False
         # The desktop session can go inactive without a suspend (a console
@@ -60,14 +111,107 @@ class Daemon:
         self.seat_changed_at = None
         self.seat_query = None
         self.shutdown = asyncio.Event()
-        self.config_error = ''
+        self.config_error = ('' if failure is None else
+                             'Profile file could not be loaded: ' + (str(failure) or type(failure).__name__))
         self.command_lock = asyncio.Lock()
+        self.started_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+        # Shortcut ownership: enable's install, the admission and periodic
+        # checks and shutdown's removal never interleave on the compositor.
+        # A separate lock, so a session confirming its shortcut never waits
+        # behind a disable that is waiting for that session.
+        self.emergency_lock = asyncio.Lock()
+        self.emergency_error = ''
+        self.emergency_interval = EMERGENCY_CHECK_SECONDS
+        self.emergency_retry = EMERGENCY_RETRY_SECONDS
+        self.coordinator.emergency_ready = False
+        self.coordinator.confirm_emergency = self.confirm_emergency
+        # Serializes every read-through-publication of the configuration
+        # (file reloads and profile pins), so the later one is in effect.
+        # Sessions take the same lock to attach.
+        self.publication_lock = self.coordinator.publication
+        self.pin_tasks = set()
+        self.config_token = None
+        self.config_digest = digest
+        self.config_checked_at = 0.0
+        self.clock = time.monotonic
+
+    def apply_startup(self, prepared):
+        """The saved emergency chord and startup choices, as at a normal start."""
+        config = prepared.config
+        self.emergency = EmergencyShortcut(self.focus, shortcut=config.emergency_shortcut)
+        self.startup_pending = set(config.startup_models)
+
+    def refuse_without_configuration(self):
+        if self.coordinator.prepared is None:
+            raise ValueError(self.config_error or 'No profile configuration is loaded')
 
     def validate_config(self, config):
         for session in self.sessions.values():
             session.validate_profiles(config)
 
-    async def pin(self, model, identifier):
+    async def publish(self, prepared):
+        """Commit a validated candidate, on the loop, with the publication lock held.
+
+        A session whose device check has not seen this candidate (one that
+        reached preflight after validate_config ran) is checked now. One that
+        rejects it is stopped fail-closed, and detached first, so it never
+        runs the candidate; the other sessions do.
+        """
+        rejected = []
+        for session in list(self.sessions.values()):
+            if getattr(session, 'engine', None) is None or getattr(session, 'checked', None) is prepared:
+                continue
+            try:
+                session.validate_profiles(prepared)
+            except Exception as error:
+                rejected.append((session, error))
+        for session, error in rejected:
+            await self.stop_session(session, getattr(getattr(session, 'device', None), 'identity', None),
+                                    'The new profile configuration cannot run on this mouse: ', error)
+        failures = await self.coordinator.reload(prepared)
+        # A mouse that could not switch (for example an output release
+        # error) is stopped fail-closed; the other keeps the new configuration.
+        for identity, error in failures.items():
+            session = next((s for s in self.sessions.values()
+                            if getattr(getattr(s, 'device', None), 'identity', None) == identity), None)
+            await self.stop_session(session, identity, 'Could not apply the new profile configuration: ', error)
+
+    async def stop_session(self, session, identity, reason, error):
+        """Stop one mouse fail-closed with the error, and detach its engine."""
+        if session is not None:
+            failure = ProtocolError(reason + (str(error) or type(error).__name__))
+            fail = getattr(session, 'fail', None)
+            if fail is not None:
+                fail(failure)
+            else:
+                session.stop_requested.set()
+        if identity in self.coordinator.engines:
+            try:
+                await self.coordinator.detach(identity)
+            except Exception:
+                pass  # The session's teardown closes its virtual device.
+
+    async def request_pin(self, model, identifier):
+        """A profile button: admit the pin as a task the daemon owns, and return it.
+
+        The session that pressed the button neither runs nor cancels it.
+        """
+        task = asyncio.create_task(self.button_pin(model, identifier))
+        self.pin_tasks.add(task)
+        task.add_done_callback(self.pin_tasks.discard)
+        return task
+
+    async def button_pin(self, model, identifier):
+        try:
+            await self.pin(model, identifier)
+        except Exception as error:
+            # The mouse keeps running its current profile.
+            session = self.sessions.get(model)
+            if session is not None:
+                session.action_error = 'Could not switch profile: ' + (str(error) or type(error).__name__)
+
+    def prepare_pin(self, model, identifier):
+        """Worker thread: read the profile file, apply the pin and prepare it."""
         config = self.store.read()
         if identifier is None:
             config.pinned.pop(model, None)
@@ -75,51 +219,207 @@ class Daemon:
             if identifier not in config.profiles:
                 raise ValueError('Unknown profile')
             config.pinned[model] = identifier
-        self.validate_config(config)
-        self.store.save(config, expected_revision=config.revision)
-        await self.coordinator.reload(config)
+        return prepare(config)
+
+    async def pin(self, model, identifier):
+        self.refuse_without_configuration()
+        # The publication lock is held until the save and the publication
+        # have settled, whether they succeeded or failed.
+        async with self.publication_lock:
+            prepared = await asyncio.to_thread(self.prepare_pin, model, identifier)
+            # Only the device-dependent check runs on the loop.
+            self.validate_config(prepared)
+            config = prepared.config
+            save = asyncio.create_task(asyncio.to_thread(
+                self.store.save, config, expected_revision=config.revision, lock_timeout=SAVE_LOCK_SECONDS))
+            try:
+                encoded = await asyncio.shield(save)
+            except asyncio.CancelledError:
+                # A saved file is still published, so it and the running
+                # configuration agree.
+                try:
+                    encoded = await save
+                except Exception:
+                    raise asyncio.CancelledError from None
+                self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
+                await self.publish(prepared)
+                raise
+            # The watcher re-reads the new file once and finds it is what was
+            # just published, so it does not parse it again.
+            self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
+            await self.publish(prepared)
 
     def status(self):
         now = time.monotonic()
+        config, emergency = self.coordinator.config, self.emergency is not None
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
         return {'running': True, 'config_path': str(self.store.path.resolve()),
+                'build': build_identity(), 'pid': os.getpid(), 'started_at': self.started_at,
                 'startup_pending': sorted(self.startup_pending),
                 'focus_available': self.coordinator.available,
                 'focus_pending': self.coordinator.focus_pending,
                 'focus': asdict(self.coordinator.window), 'focus_error': self.focus.last_error,
                 'suspended': self.suspended, 'suspend_monitor': self.sleep_monitor_ready,
                 'session_active': self.seat_active, 'session_monitor': self.seat_monitor_ready,
-                'emergency_shortcut': self.emergency.label if self.emergency.installed else None,
-                'emergency_shortcut_configured': self.emergency.label,
-                'emergency_shortcut_saved': self.coordinator.config.emergency_shortcut,
-                'emergency_shortcut_restart_required': self.emergency.label != self.coordinator.config.emergency_shortcut,
+                # Without a loaded configuration the chord is unknown: the
+                # configured and saved entries are left out.
+                # Claimed only while the base chord is confirmed bound.
+                'emergency_shortcut': (self.emergency.label if emergency and self.emergency.installed
+                                       and self.coordinator.emergency_ready else None),
+                'emergency_error': self.emergency_error,
+                'emergency_skipped': list(self.emergency.skipped) if emergency else [],
+                **({'emergency_shortcut_configured': self.emergency.label} if emergency else {}),
+                **({'emergency_shortcut_saved': config.emergency_shortcut} if config else {}),
+                'emergency_shortcut_restart_required': bool(emergency and config
+                                                            and self.emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
+                'owned_leases': sorted(str(s.lease.path) for s in self.sessions.values() if getattr(s, 'lease', None)),
                 'devices': {model: {'requested': model in self.requested,
                                     'active': bool(self.sessions.get(model) and self.sessions[model].ready),
                                     'profile': self.sessions[model].engine.profile.id if self.sessions.get(model) and self.sessions[model].engine else None,
                                     'error': self.errors.get(model, ''),
+                                    'mode_recovery_error': next((r['error'] for k, r in self.mode_recovery.items()
+                                                                 if k[0] == model and r.get('error')), ''),
                                     'transport': routes.get(model),
                                     'retry_in_ms': (int(max(0, self.retry_at.get(model, 0) - now) * 1000)
                                                     if model in self.requested and model not in self.sessions else 0),
                                     'action_error': getattr(self.sessions.get(model), 'action_error', ''),
                                     'active_macros': sum(not job.done() for job in self.sessions[model].engine.macros.jobs.values()) if self.sessions.get(model) and self.sessions[model].engine else 0,
-                                    'mode': 'pinned' if model in self.coordinator.config.pinned else 'automatic',
+                                    'mode': (None if config is None else
+                                             'pinned' if model in config.pinned else 'automatic'),
                                     **({'input_trace': self.sessions[model].input_trace.document(self.sessions[model].engine)}
                                        if self.trace_controls and model in self.sessions
                                        and self.sessions[model].engine is not None
                                        and self.sessions[model].input_trace is not None else {})} for model in MODELS}}
 
-    async def command(self, data):
-        # Serialize enable/disable and shortcut ownership across local clients.
-        async with self.command_lock:
-            return await self._command(data)
-
-    async def _command(self, data):
+    def check_request(self, data):
         if not isinstance(data, dict) or set(data) - {'command', 'model', 'profile', 'config_path'}:
             raise ValueError('Invalid service request')
         if data.get('config_path') is not None and data['config_path'] != str(self.store.path.resolve()):
             raise ValueError('A service using a different profile file is already running; stop it before switching configurations')
+
+    async def command(self, data):
+        self.check_request(data)
+        command = data.get('command')
+        # Status and the emergency stop must answer while an enable or
+        # disable is waiting on a slow mouse, so they never queue for it.
+        if command == 'status':
+            return self.status()
+        if command == 'shutdown':
+            self.startup_pending.clear()
+            self.shutdown.set()
+            return self.status()
+        if command == 'stop-actions':
+            if self.shutdown.is_set():
+                raise ValueError('The service is shutting down')
+            await self.stop_actions()
+            return self.status()
+        # Serialize enable/disable and shortcut ownership across local clients.
+        async with self.command_lock:
+            return await self._command(data)
+
+    async def stop_actions(self):
+        """Cancel every engine's generated output, even if one of them fails."""
+        self.startup_pending.clear()
+        failures = await self.release_engines('Stop all failed: ')
+        if failures:
+            raise RuntimeError('Stop all could not release ' + '; '.join(
+                f'{model}: {reason}' for model, reason in failures))
+
+    async def release_engines(self, label):
+        """Cancel every engine's output; a session that cannot release is stopped.
+
+        Returns the (model, reason) failures.
+        """
+        failures = []
+        async with self.coordinator.lock:
+            for engine in list(self.coordinator.engines.values()):
+                try:
+                    await engine.cancel(preserve_pointer=False)
+                except Exception as error:
+                    failures.append((engine.model, str(error) or type(error).__name__))
+                    continue
+                # Never report success while the ledger still holds a key.
+                if held := sorted({code for codes in engine.ledger.owners.values() for code in codes}):
+                    failures.append((engine.model, 'Still holding ' + ', '.join(map(key_label, held))))
+        for model, reason in failures:
+            # Closing the session's virtual device makes the kernel release
+            # whatever this engine could not.
+            session = self.sessions.get(model)
+            if session is not None:
+                session.action_error = label + reason
+                session.stop_requested.set()
+        return failures
+
+    async def emergency_lost(self, error):
+        """The stop chord is not confirmed bound: admit no input, release held output."""
+        self.coordinator.emergency_ready = False
+        if error is not None:
+            self.emergency_error = str(error) or type(error).__name__
+        await self.release_engines('Emergency shortcut missing; release failed: ')
+
+    def emergency_confirmed(self):
+        self.coordinator.emergency_ready = True
+        self.emergency_error = ''
+
+    async def install_emergency(self):
+        """Enable: install the chord (and its variants) under shortcut ownership."""
+        async with self.emergency_lock:
+            try:
+                await self.emergency.install()
+            except Exception as error:
+                await self.emergency_lost(error)
+                raise
+            self.emergency_confirmed()
+
+    async def check_emergency(self):
+        """Verify the base chord is bound; reinstall it, with install's collision checks, if not."""
+        async with self.emergency_lock:
+            try:
+                if self.emergency is None:
+                    raise RuntimeError('No emergency shortcut is configured')
+                if not await self.emergency.verify():
+                    # Fence running input before the compositor round trips.
+                    await self.emergency_lost(None)
+                    await self.emergency.install()
+            except Exception as error:
+                await self.emergency_lost(error)
+                raise
+            self.emergency_confirmed()
+
+    async def confirm_emergency(self):
+        """Session admission: readers start only once the chord is confirmed bound."""
+        try:
+            await self.check_emergency()
+        except BindCollision:
+            raise  # Another program's bind holds the chord: permanent, not retried.
+        except Exception as error:
+            raise SessionInterrupted('Emergency shortcut is not installed: '
+                                     + (str(error) or type(error).__name__)) from error
+
+    async def watch_emergency(self):
+        """Re-read the stop chord while any session exists, starting ones included.
+
+        A Hyprland config reload clears every bind but can leave the keymap,
+        and so each session, healthy. A failed reinstall retries with backoff.
+        """
+        failures = 0
+        while True:
+            await asyncio.sleep(self.emergency_interval if not failures else
+                                min(self.emergency_interval, self.emergency_retry * 2 ** (failures - 1)))
+            if not self.sessions or self.emergency is None or self.shutdown.is_set():
+                failures = 0
+                continue
+            try:
+                await self.check_emergency()
+            except Exception:
+                failures += 1
+            else:
+                failures = 0
+
+    async def _command(self, data):
+        self.check_request(data)
         command, model = data.get('command'), data.get('model')
         if command == 'status':
             return self.status()
@@ -127,6 +427,8 @@ class Daemon:
             raise ValueError('The service is shutting down')
         if command in {'enable', 'disable', 'pin', 'select-profile'} and model not in MODELS:
             raise ValueError('Unknown mouse model')
+        if command in {'enable', 'pin', 'select-profile'}:
+            self.refuse_without_configuration()
         if command == 'enable':
             self.startup_pending.discard(model)
             if (not self.sleep_monitor_ready or not self.coordinator.available
@@ -134,7 +436,7 @@ class Daemon:
                 raise DesktopNotReady('Focus and suspend monitoring must be available with current focus details before enabling a mouse')
             # A shutdown during the compositor request must finish ownership
             # verification so cleanup can remove any shortcut that was created.
-            installation = asyncio.create_task(self.emergency.install())
+            installation = asyncio.create_task(self.install_emergency())
             try:
                 await asyncio.shield(installation)
             except asyncio.CancelledError:
@@ -151,7 +453,12 @@ class Daemon:
             self.requested.discard(model)
             if model in self.sessions:
                 self.sessions[model].stop_requested.set()
-                await self.tasks[model]
+                try:
+                    # Bound the reply, not the cleanup: the supervisor still
+                    # collects the session once it has restored the mouse.
+                    await asyncio.wait_for(asyncio.shield(self.tasks[model]), DISABLE_REPLY_SECONDS)
+                except TimeoutError:
+                    raise RuntimeError('Mouse is still shutting down') from None
         elif command in {'pin', 'select-profile'}:
             if command == 'pin' and not isinstance(data.get('profile'), str):
                 raise ValueError('Choose a profile or the legacy automatic selector')
@@ -159,10 +466,7 @@ class Daemon:
             if command == 'pin' and identifier == 'automatic': identifier = None
             await self.pin(model, identifier)
         elif command == 'stop-actions':
-            self.startup_pending.clear()
-            async with self.coordinator.lock:
-                for engine in self.coordinator.engines.values():
-                    await engine.cancel(preserve_pointer=False)
+            await self.stop_actions()
         elif command == 'shutdown':
             self.startup_pending.clear()
             self.shutdown.set()
@@ -193,17 +497,22 @@ class Daemon:
                 pass
 
     async def start_preferences(self):
+        # A rejected later edit leaves the last good configuration in effect,
+        # startup choices included; only no configuration at all waits.
         if (not self.startup_pending or self.shutdown.is_set() or self.suspended or not self.seat_active
                 or not self.sleep_monitor_ready or not self.coordinator.available
-                or self.coordinator.focus_pending or self.config_error):
+                or self.coordinator.focus_pending or self.coordinator.prepared is None):
             return
         for model in list(self.startup_pending):
+            if self.clock() < self.startup_retry_at.get(model, 0):
+                continue
             async with self.command_lock:
                 # A user's Disable / Stop action may have arrived while waiting.
                 if model not in self.startup_pending or self.shutdown.is_set():
                     continue
                 try:
                     await self._command({'command': 'enable', 'model': model})
+                    self.startup_attempts.pop(model, None)
                 except DesktopNotReady:
                     # Focus or suspend state moved while the shortcut was being
                     # installed (common in the first seconds after login). That
@@ -212,7 +521,19 @@ class Daemon:
                     self.startup_pending.add(model)
                     return
                 except (OSError, ValueError, RuntimeError) as error:
-                    self.errors[model] = 'Startup: ' + str(error)
+                    attempts = self.startup_attempts.get(model, 0) + 1
+                    if (isinstance(error, (TimeoutError, RuntimeError)) and not isinstance(error, BindCollision)
+                            and attempts < STARTUP_ATTEMPTS):
+                        # The compositor may still be starting just after login.
+                        self.startup_attempts[model] = attempts
+                        self.startup_retry_at[model] = self.clock() + STARTUP_RETRY_SECONDS * 2 ** (attempts - 1)
+                        logger.warning('%s: startup enable failed, retrying', model, exc_info=True)
+                        self.startup_pending.add(model)
+                        self.errors[model] = f'Startup: {str(error) or type(error).__name__}; retrying'
+                        continue
+                    self.startup_attempts.pop(model, None)
+                    self.errors[model] = 'Startup: ' + (str(error) or type(error).__name__)
+                    logger.exception('%s: startup enable failed', model)
 
     async def supervise(self):
         while not self.shutdown.is_set():
@@ -234,18 +555,41 @@ class Daemon:
                 except Exception as error:
                     # An exception escaping run() has no verified cleanup outcome.
                     session.error, session.retryable = str(error) or type(error).__name__, False
+                    logger.error('%s: session escaped its cleanup', model, exc_info=error)
                 if session.error:
                     self.errors[model] = session.error
-                    if (not session.retryable and getattr(session, 'seat_sensitive', False)
+                    if session.retryable and getattr(session, 'retry_reason', '') == 'keymap':
+                        if self.keymap_retry_exhausted(model):
+                            session.retryable = False
+                            self.errors[model] += (f' (repeated {KEYMAP_RETRY_LIMIT} times in '
+                                                   f'{KEYMAP_RETRY_SECONDS // 60} minutes)')
+                            self.requested.discard(model)
+                        else:
+                            # A Hyprland reload also clears the binds: put the
+                            # stop chord back now (the rebuilt session confirms
+                            # it again before reading input).
+                            await self.recheck_emergency()
+                    elif (not session.retryable and getattr(session, 'seat_sensitive', False)
                             and await self.seat_interrupted()):
                         self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
                     elif not session.retryable:
                         self.requested.discard(model)
+                    if model not in self.requested:
+                        logger.info('%s: session dropped: %s', model, self.errors[model])
+                    elif session.retryable:
+                        logger.info('%s: session will retry in 5 s: %s', model, self.errors[model])
+                    else:
+                        logger.info('%s: session paused: %s', model, self.errors[model])
+                else:
+                    logger.info('%s: session stopped', model)
                 self.retry_at[model] = time.monotonic() + 5
         devices = discover()
+        await self.recover_modes(devices)
         if not self.coordinator.available:
             for session in self.sessions.values():
                 session.stop_requested.set()
+        if self.coordinator.prepared is None:
+            return  # No configuration loaded: no session can start.
         for model in list(self.requested):
             if model not in self.sessions and not self.seat_active:
                 self.errors.setdefault(model, 'Waiting for the desktop session to become active')
@@ -258,24 +602,134 @@ class Daemon:
             if len(matches) != 1:
                 self.errors[model] = 'Connect exactly one transport for this mouse' if matches else 'Mouse not connected'
                 continue
-            session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(), self.pin,
-                                    trace_controls=self.trace_controls)
+            session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(),
+                                                              self.request_pin, trace_controls=self.trace_controls,
+                                                              seat_active=lambda: self.seat_active)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
+            logger.info('%s: session starting', model)
+
+    def keymap_retry_exhausted(self, model):
+        """Record a keymap retry; True on the limit-th within the window."""
+        now = self.clock()
+        recent = [at for at in self.keymap_retries.get(model, ()) if now - at < KEYMAP_RETRY_SECONDS]
+        recent.append(now)
+        self.keymap_retries[model] = recent
+        return len(recent) >= KEYMAP_RETRY_LIMIT
+
+    async def recheck_emergency(self):
+        if self.emergency is None:
+            return
+        try:
+            await self.check_emergency()
+        except Exception:
+            pass  # Reported as emergency_error; admission and the watch retry it.
+
+    def read_profile_file(self):
+        """Worker thread: the capped bytes and their SHA-256, or None if missing."""
+        try:
+            data = read_capped_bytes(self.store.path, self.store.MAX_BYTES)
+        except FileNotFoundError:
+            return None, 'missing'
+        return data, hashlib.sha256(data).hexdigest()
+
+    async def read_changed_config(self):
+        """The PreparedConfig if the profile file changed since it was last read, else None."""
+        now = self.clock()
+        try:
+            stat = self.store.path.stat()
+            token = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            token = 'missing'
+        if token == self.config_token and now - self.config_checked_at < CONFIG_RECHECK_SECONDS:
+            return None
+        # Record the attempt first: a file that cannot be read or parsed is
+        # not retried until it changes or the next forced check.
+        self.config_token, self.config_checked_at = token, now
+        if token != 'missing' and stat.st_size > self.store.MAX_BYTES:
+            raise ConfigurationError('Configuration exceeds size limit')
+        data, digest = await asyncio.to_thread(self.read_profile_file)
+        if digest == self.config_digest:
+            return None
+        self.config_digest = digest
+        if data is None:
+            return await asyncio.to_thread(prepare, Configuration())
+        return await asyncio.to_thread(parse_prepared, data, self.store.path)
+
+    async def recover_modes(self, devices):
+        """Return mice with no live session to normal mode after a crash.
+
+        Runs off the event loop through the transport a session would open, so
+        the usual rediscovery, identity checks and hidraw lock apply. Leases a
+        live session holds are skipped, and so is every mouse of a model that
+        has a session (an enable in flight included). A device is rescanned only
+        after the journal directory or the set of held leases changes; a failure
+        is recorded for that device and retried after MODE_RECOVERY_BACKOFF seconds.
+        """
+        if self.shutdown.is_set() or self.suspended or not self.seat_active:
+            return
+        state = journal_directory()
+        owned = {str(s.lease.path) for s in self.sessions.values() if getattr(s, 'lease', None)}
+        try:
+            changed = (state.stat().st_mtime_ns, frozenset(owned))
+        except OSError:
+            changed = (None, frozenset(owned))  # No journal directory yet, so no lease to recover.
+        keys = set()
+        for device in devices:
+            key = (device.model, getattr(device, 'product_id', None), getattr(device, 'usb_path', None))
+            keys.add(key)
+            record = self.mode_recovery.setdefault(key, {'examined': set()})
+            if (key[1] is None or device.model in self.sessions or record.get('scanned') == changed
+                    or time.monotonic() < record.get('retry_at', 0)):
+                continue
+            try:
+                examined = await asyncio.to_thread(recover_device_mode, device, state, owned | record['examined'])
+            except Exception as error:
+                record['error'] = 'Driver-mode recovery failed: ' + (str(error) or type(error).__name__)
+                record['retry_at'] = time.monotonic() + MODE_RECOVERY_BACKOFF
+                self.errors.setdefault(device.model, record['error'])
+                continue
+            record['examined'].update(examined)  # Never reopen the mouse for another serial's lease.
+            record['scanned'] = changed
+            self.clear_mode_error(record, device.model)
+        for key in set(self.mode_recovery) - keys:
+            # A replugged mouse is checked again from scratch.
+            self.clear_mode_error(self.mode_recovery.pop(key), key[0])
+
+    def clear_mode_error(self, record, model):
+        message = record.pop('error', None)
+        if message is not None and self.errors.get(model) == message:
+            self.errors.pop(model)
 
     async def reload_config(self):
+        async with self.publication_lock:
+            await self._reload_config()
+
+    async def _reload_config(self):
         try:
-            config = self.store.read()
-            if config.json() != self.coordinator.config.json():
-                self.validate_config(config)
-                await self.coordinator.reload(config)
+            prepared = await self.read_changed_config()
+            if prepared is None:
+                return
+            # The file changed: publish it. Mice whose selected profile is
+            # unchanged keep running it (the coordinator compares tokens).
+            try:
+                self.validate_config(prepared)
+            except Exception:
+                # The rejection depends on the running mice, not only on the
+                # file: check the same file again at the next forced recheck.
+                self.config_digest = None
+                raise
+            inert = self.coordinator.prepared is None
+            await self.publish(prepared)
+            if inert:
+                self.apply_startup(prepared)
             self.config_error = ''
-        except (OSError, ValueError) as error:
-            self.config_error = str(error)
-            self.startup_pending.clear()
-            self.requested.clear()
-            for session in self.sessions.values():
-                session.stop_requested.set()
+        except Exception as error:
+            # A rejected change stops nothing: the mice keep the last good
+            # configuration until a valid file is published. Any failure is
+            # reported this way, so the watch task never dies.
+            self.config_error = 'Latest profile change was not applied: ' + (str(error) or type(error).__name__)
+            logger.exception('Latest profile change was not applied')
 
     async def watch_config(self):
         while not self.shutdown.is_set():
@@ -407,22 +861,35 @@ class Daemon:
         if path.parent.stat().st_uid != os.getuid() or path.parent.stat().st_mode & 0o077:
             raise PermissionError('Service socket directory must be owned by you with mode 0700')
         lock_fd = os.open(path.parent / 'service.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        # Only the process that owns the lock may tear anything down: the
+        # emergency receipt and socket path are shared with a running service.
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            raise RuntimeError('A Gillete service is already running for this user; stop it first') from None
+        except BaseException:
+            os.close(lock_fd)
+            raise
         jobs = []
         server = None
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             path.unlink(missing_ok=True)
             server = await asyncio.start_unix_server(self.client, str(path), limit=16385)
             os.chmod(path, 0o600)
             jobs = [asyncio.create_task(self.focus.run()), asyncio.create_task(self.watch_sleep()),
                     asyncio.create_task(self.watch_seat()),
                     asyncio.create_task(self.watch_config()), asyncio.create_task(self.supervise()),
+                    asyncio.create_task(self.watch_emergency()),
                     asyncio.create_task(self.shutdown.wait())]
             for sig in (signal.SIGINT, signal.SIGTERM):
                 asyncio.get_running_loop().add_signal_handler(sig, self.shutdown.set)
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for job in done:
                 job.result()
+        except Exception:
+            logger.exception('Service stopped by an error')
+            raise
         finally:
             self.shutdown.set()
             if server:
@@ -440,10 +907,14 @@ class Daemon:
             for session in self.sessions.values():
                 session.stop_requested.set()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+            # Admitted profile switches settle (bounded by the file-lock wait).
+            await asyncio.gather(*self.pin_tasks, return_exceptions=True)
             try:
-                await self.emergency.remove()
+                if self.emergency is not None:
+                    async with self.emergency_lock:
+                        await self.emergency.remove()
             except (OSError, ValueError, RuntimeError):
-                pass
+                logger.warning('Emergency shortcut could not be removed at shutdown', exc_info=True)
             if server:
                 path.unlink(missing_ok=True)
             os.close(lock_fd)

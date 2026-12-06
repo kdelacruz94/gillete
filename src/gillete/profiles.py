@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fcntl
 from fnmatch import fnmatchcase
+import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
+from types import MappingProxyType
 from typing import Any
 
-from .model import ConfigurationError, MODELS, Profile, integer, object_fields
+from .model import ConfigurationError, MODELS, Profile, SCHEMA_VERSION, integer, object_fields
 from .stop_shortcut import DEFAULT as DEFAULT_STOP, StopShortcut
 
 
@@ -70,6 +74,8 @@ class ProfileDecision:
 
 @dataclass
 class Configuration:
+    FIELDS = frozenset({"version", "revision", "profiles", "defaults", "pinned", "rules",
+                        "startup_models", "emergency_shortcut"})
     profiles: dict[str, Profile] = field(default_factory=lambda: {"default": Profile("default", "Default")})
     defaults: dict[str, str] = field(default_factory=lambda: {m: "default" for m in MODELS})
     pinned: dict[str, str] = field(default_factory=dict)
@@ -119,7 +125,7 @@ class Configuration:
     def json(self) -> dict:
         from dataclasses import asdict
         self.validate()
-        return {"version": 1, "revision": self.revision,
+        return {"version": SCHEMA_VERSION, "revision": self.revision,
                 "profiles": [p.json() for p in self.profiles.values()],
                 "defaults": self.defaults, "pinned": self.pinned,
                 "rules": [asdict(r) for r in self.rules], "startup_models": self.startup_models,
@@ -127,8 +133,13 @@ class Configuration:
 
     @classmethod
     def parse(cls, data: Any) -> Configuration:
-        fields = object_fields(data, {"version", "revision", "profiles", "defaults", "pinned", "rules", "startup_models", "emergency_shortcut"}, "configuration")
-        if type(fields.get("version")) is not int or fields["version"] != 1:
+        # The version decides which fields are allowed, so check it first: a
+        # newer file must say so instead of failing on its new fields.
+        if isinstance(data, dict) and type(data.get("version")) is int and data["version"] > SCHEMA_VERSION:
+            raise ConfigurationError(f"This profile file was written by a newer Gillete (version {data['version']}); "
+                                     f"this build reads version {SCHEMA_VERSION}")
+        fields = object_fields(data, cls.FIELDS, "configuration")
+        if type(fields.get("version")) is not int or not 1 <= fields["version"] <= SCHEMA_VERSION:
             raise ConfigurationError("Unsupported configuration version")
         profiles, rules = fields.get("profiles"), fields.get("rules", [])
         if not isinstance(profiles, list) or not isinstance(rules, list):
@@ -153,40 +164,107 @@ class ConflictError(ConfigurationError):
     pass
 
 
+def profile_token(profile: Profile) -> str:
+    """SHA-256 of a profile's canonical JSON: equal tokens mean equal profiles."""
+    canonical = json.dumps(profile.json(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class PreparedConfig:
+    """A structurally validated configuration and a token for each profile.
+
+    Built off the event loop by prepare(). Its existence is the structural
+    validation result: whoever publishes or checks it on the loop does only
+    the device-dependent work, and compares tokens instead of serialising
+    profiles.
+    """
+    config: Configuration
+    tokens: Mapping[str, str]
+
+    def token(self, identifier: str) -> str | None:
+        return self.tokens.get(identifier)
+
+
+def prepare(config: Configuration, *, validated: bool = False) -> PreparedConfig:
+    """Validate (unless Configuration.parse just did) and fingerprint a configuration."""
+    if not validated:
+        config.validate()
+    return PreparedConfig(config, MappingProxyType(
+        {identifier: profile_token(profile) for identifier, profile in config.profiles.items()}))
+
+
+def parse_prepared(data: bytes, source: Path | str = "profile file") -> PreparedConfig:
+    return prepare(parse_bytes(data, source), validated=True)
+
+
 def default_path() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "gillete/profiles.json"
 
 
+MAX_BYTES = 4 * 1024 * 1024
+
+
+def read_capped_bytes(path: Path, limit: int = MAX_BYTES) -> bytes:
+    """Read a profile file, refusing an oversized one before reading it all."""
+    with Path(path).open("rb") as file:
+        if os.fstat(file.fileno()).st_size > limit:
+            raise ConfigurationError("Configuration exceeds size limit")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ConfigurationError("Configuration exceeds size limit")
+    return data
+
+
+def parse_bytes(data: bytes, source: Path | str = "profile file") -> Configuration:
+    try:
+        return Configuration.parse(json.loads(data))
+    except RecursionError as e:
+        raise ConfigurationError("Profile file is nested too deeply") from e
+    except (TypeError, ValueError, KeyError) as e:
+        raise ConfigurationError(f"Cannot load {source}: {e}") from e
+
+
 class ProfileStore:
-    MAX_BYTES = 4 * 1024 * 1024
+    MAX_BYTES = MAX_BYTES
 
     def __init__(self, path: Path | None = None):
         self.path = path if path is not None else default_path()
 
     def read(self) -> Configuration:
         try:
-            with self.path.open("rb") as file:
-                data = file.read(self.MAX_BYTES + 1)
+            data = read_capped_bytes(self.path, self.MAX_BYTES)
         except FileNotFoundError:
             return Configuration()
-        if len(data) > self.MAX_BYTES:
-            raise ConfigurationError("Configuration exceeds size limit")
-        try:
-            return Configuration.parse(json.loads(data))
-        except (TypeError, ValueError, KeyError) as e:
-            raise ConfigurationError(f"Cannot load {self.path}: {e}") from e
+        return parse_bytes(data, self.path)
 
     @contextmanager
-    def _lock(self):
+    def _lock(self, timeout: float | None = None):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Profiles are being saved by another program; try again") from None
+                        time.sleep(.05)
             yield
 
-    def save(self, config: Configuration, *, expected_revision: int) -> None:
+    def save(self, config: Configuration, *, expected_revision: int, lock_timeout: float | None = None) -> bytes:
+        """Write the configuration atomically and return the bytes written.
+
+        lock_timeout bounds the wait for another writer's file lock; None
+        waits as long as it takes.
+        """
         config.validate()
-        with self._lock():
+        with self._lock(lock_timeout):
             if self.read().revision != expected_revision:
                 raise ConflictError("Profiles changed elsewhere. Reload before saving.")
             data = config.json()
@@ -209,3 +287,4 @@ class ProfileStore:
             finally:
                 Path(name).unlink(missing_ok=True)
             config.revision = data["revision"]
+            return encoded

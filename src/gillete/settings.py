@@ -154,9 +154,10 @@ def describe(name, value, product):
 
 
 class SettingsTransaction:
-    def __init__(self, io, journal: Path, serial, active_profile, mode=0):
+    def __init__(self, io, journal: Path, serial, active_profile, mode=0, owner=None):
+        # owner="service" marks a daemon receipt, so it can be pruned once finished.
         self.io, self.path, self.serial = io, journal, serial
-        self.active_profile, self.mode = active_profile, mode
+        self.active_profile, self.mode, self.owner = active_profile, mode, owner
 
     def guard(self):
         if self.io.product not in DPI_MAX or not self.serial or self.io.device_serial() != self.serial:
@@ -186,8 +187,10 @@ class SettingsTransaction:
             raise ProtocolError('Device settings readback mismatch')
 
     def record(self, document, status):
+        from .journals import finished
         document['status'] = status
         durable_json(self.path, document)
+        finished(self.path, document)
 
     def apply(self, proposed: SettingsPlan):
         if not proposed.changes:
@@ -205,7 +208,8 @@ class SettingsTransaction:
                     'serial': self.serial, 'active_profile': self.active_profile,
                     'power_cycle_verified': False, 'status': 'prepared',
                     'before': {k: v.hex() for k, v in proposed.before.items()},
-                    'after': {k: v.hex() for k, v in proposed.after.items()}}
+                    'after': {k: v.hex() for k, v in proposed.after.items()},
+                    **({'owner': self.owner} if self.owner else {})}
         durable_json(self.path, document)
         try:
             selected = set(proposed.changes)

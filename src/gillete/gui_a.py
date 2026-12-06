@@ -15,9 +15,10 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
-from .device_images import DeviceImages
-from .gui import ActionDialog
-from .gui_a_mouse import MouseTab, OTHER, TRANSPORT
+from . import gui_diagnostics
+from .device_images import DeviceImages, downloads_enabled
+from .gui import RELOADED, ActionDialog, settle_rules
+from .gui_a_mouse import MouseTab, OTHER
 from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
 from .gui_a_parts import Choice, Toast, push, text
 from .gui_a_style import SHEET, palette
@@ -28,17 +29,22 @@ from .gui_service import ServicePanel
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
-from .hypershift import resolve_action
-from .mapping_labels import action_text, copy_control as copy_layers, label, set_at, set_override
+from .hypershift import availability, resolve_action
+from .mapping_labels import action_text, copy_control as copy_layers, explicit, label, set_at, set_override
 from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
 from .photo_layout import NAMES, SHORT_MODEL
 from .profile_from_mouse import MouseProfileDraft
-from .profiles import ProfileStore
+from .profile_status import connection as connection_line, mouse_state, route
+from .profiles import ConflictError, ProfileStore
 from .stored_actions import from_snapshot
 
 TABS = ((MODELS[0], MODEL_NAMES[MODELS[0]]), (MODELS[1], MODEL_NAMES[MODELS[1]]),
         ('profiles', 'Profiles'), ('macros', 'Macros'), ('settings', 'Settings'))
+DISCOVERY_MS = 10_000
+LEVEL_WORDS = {'active': 'on', 'paused': 'waiting', 'off': 'off', 'error': 'error'}
+COMMAND_NAMES = {'enable': 'Taking over the mouse', 'disable': 'Handing back the mouse', 'pin': 'Choosing the profile',
+                 'stop-actions': 'Stop all', 'shutdown': 'Stopping the service', 'ensure-service': 'Starting the service'}
 
 
 class LayoutAWindow(TrayMenu, QMainWindow):
@@ -49,6 +55,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.images = images if images is not None else DeviceImages()
         self.application_job = None
         self.image_job = None
+        self.discovery_job = None
         self.undo_state = None
         self.editor = None
         self.setWindowTitle('Gillete')
@@ -63,6 +70,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.service = ServicePanel(self.store)
         self.service.updated.connect(self.service_status)
         self.service.command_finished.connect(self.service_command_finished)
+        self.service.command_failed.connect(self.service_command_failed)
         self.startup = StartupPanel(self.store)
         self.startup.saved.connect(lambda: self.service_command_finished('pin', None))
         root = QWidget()
@@ -102,13 +110,21 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.toast = Toast(root)
         self.install_tray()
         self.diagnostics.refresh_devices()
+        self.discovered = list(self.diagnostics.devices)
+        self.diagnostics.refresh_button.clicked.connect(lambda: self.devices_found(self.diagnostics.devices))
+        # Mice without a session are found again every 10 s, so plugging,
+        # unplugging and cable/receiver changes show up without a click.
+        self.discovery_timer = QTimer(self)
+        self.discovery_timer.setInterval(DISCOVERY_MS)
+        self.discovery_timer.timeout.connect(self.rediscover)
+        self.discovery_timer.start()
         self.profiles_page.rules.load(self.config.rules)
         for tab in self.mice.values():
             tab.load_profiles()
         self.refresh()
         self.service_status(None)
         self.show_tab(MODELS[0])
-        if download and self.images.missing():
+        if download and downloads_enabled() and self.images.missing():
             QTimer.singleShot(0, self.download_images)
 
     # ---- navigation and shared panels --------------------------------------------------------
@@ -131,8 +147,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         target = {'perf': tab.perf_host, 'mem': tab.memory_host}.get(sub)
         if target is not None and self.hardware.parentWidget() is not target:
             target.layout().addWidget(self.hardware)
-        if sub in ('perf', 'mem') and not self.hardware.busy:
-            choose(self.hardware.devices, tab.model)
+        if sub in ('perf', 'mem'):
+            # Bound even while a job runs: the binding applies when it finishes.
+            self.hardware.bind(tab.model)
         if sub == 'status':
             if self.diagnostics.parentWidget() is not tab.checks_host:
                 tab.checks_host.layout().addWidget(self.diagnostics)
@@ -145,10 +162,30 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         return tab.profile()
 
     def connection(self, model):
-        devices = [d for d in self.diagnostics.devices if d.model == model]
-        if not devices:
-            return 'Not connected'
-        return TRANSPORT.get(devices[0].transport, devices[0].transport)
+        return connection_line(self.service.last, model, self.discovered)
+
+    def mouse_state(self, model):
+        return mouse_state(self.service.last, model, self.discovered)
+
+    def rediscover(self):
+        """Run discover() off the GUI thread while any mouse has no session route; one at a time."""
+        if self.discovery_job is not None or all(route(self.service.last, model) for model in MODELS):
+            return
+        self.discovery_job = HardwareJob(lambda: gui_diagnostics.discover(), self)
+        self.discovery_job.succeeded.connect(self.devices_found)
+        self.discovery_job.failed.connect(lambda _error: self.devices_found([]))
+        self.discovery_job.finished.connect(self.discovery_finished)
+        self.discovery_job.start()
+
+    def discovery_finished(self):
+        self.discovery_job.deleteLater()
+        self.discovery_job = None
+
+    def devices_found(self, devices):
+        self.discovered = list(devices)
+        for tab in self.mice.values():
+            tab.refresh_status()
+        self.show_states(self.service.last)
 
     # ---- model views -------------------------------------------------------------------------
     def stored(self, model):
@@ -181,20 +218,83 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.macros_page.refresh()
 
     # ---- saving, undo ------------------------------------------------------------------------
-    def save_config(self):
+    def save_config(self, *, replay=None, rules=False):
+        """Save the profiles; False when nothing was saved.
+
+        When they changed elsewhere, replay(fresh) may make the edit again on the saved profiles;
+        otherwise they are reloaded. rules marks a save of the rule table, which settles its own draft.
+        """
         try:
             self.store.save(self.config, expected_revision=self.config.revision)
-            self.saved_config = deepcopy(self.config)
-            return True
+        except ConflictError:
+            if replay is not None and self.replay_saved(replay):
+                return True
+            return self.reload_from_disk(warn=not rules, saving_rules=rules) and rules
         except (ValueError, OSError) as error:
             self.config = deepcopy(self.saved_config)
             self.refresh()
             QMessageBox.warning(self, 'Cannot save', str(error))
             return False
+        self.saved_config = deepcopy(self.config)
+        self.profiles_page.loaded_rules = list(self.config.rules)
+        return True
 
-    def change_profile(self, identifier, change, message):
-        """Apply one edit to a profile, save it, and offer Undo."""
+    def replay_saved(self, replay):
+        """Make an edit again on the profiles as saved elsewhere, and save them; False if it can't."""
+        try:
+            fresh = self.store.read()
+            if not replay(fresh):
+                return False
+            self.store.save(fresh, expected_revision=fresh.revision)
+        except (ValueError, OSError):
+            return False
+        self.adopt(fresh)
+        return True
+
+    def reload_from_disk(self, *, warn=False, saving_rules=False):
+        """Use the profiles as saved elsewhere and settle the rule draft; True when the draft was saved."""
+        try:
+            fresh = self.store.read()
+        except (ValueError, OSError) as error:
+            self.config = deepcopy(self.saved_config)
+            self.refresh()
+            QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            return False
+        saved = self.adopt(fresh, saving_rules)
+        self.refresh()
+        if warn:
+            QMessageBox.warning(self, 'Profiles changed elsewhere', RELOADED)
+        return saved
+
+    def adopt(self, fresh, saving_rules=False):
+        """Take profiles read from disk; Undo goes when its profile changed there."""
+        if self.undo_state is not None:
+            identifier = self.undo_state[0]
+            if fresh.profiles.get(identifier) != self.config.profiles.get(identifier):
+                self.undo_state = None
+        page = self.profiles_page
+        self.config, keep, saved = settle_rules(self, self.store, fresh, page.draft_rules(), page.loaded_rules,
+                                                saving_rules)
+        self.saved_config = deepcopy(self.config)
+        page.loaded_rules = list(self.config.rules)
+        if not keep:
+            page.rules.load(self.config.rules)
+        return saved
+
+    def change_profile(self, identifier, change, message, baseline=None, models=()):
+        """Apply one edit to a profile, save it, and offer Undo.
+
+        baseline is (model, layer, control, value before the edit) for an edit of one binding. If the
+        profiles changed elsewhere but that binding did not, the edit is made again on the saved ones.
+        An edit that would give one of the mice it touches (models) a new HyperShift problem is refused
+        here, so the service never has to reject it.
+        """
+        if identifier not in self.config.profiles:
+            # A reload while the button editor was open removed this profile.
+            self.toast.show_message('That profile was removed outside the editor; the change was not saved.')
+            return False
         before = deepcopy(self.config.profiles[identifier])
+        known = {model: set(availability(before, model).issues) for model in models}
         try:
             change(self.config.profiles[identifier])
         except ValueError as error:
@@ -203,9 +303,32 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return False
         if self.config.profiles[identifier] == before:
             return False
-        if not self.save_config():
+        for model in models:
+            added = [issue for issue in availability(self.config.profiles[identifier], model).issues
+                     if issue not in known[model]]
+            if added:
+                self.config.profiles[identifier] = before
+                self.toast.show_message(' '.join(added))
+                return False
+        replayed = {}
+
+        def replay(fresh):
+            profile = fresh.profiles.get(identifier)
+            if baseline is None or profile is None:
+                return False
+            model, layer, control, value = baseline
+            if explicit(profile, model, control, layer == 'shifted') != value:
+                return False
+            original = deepcopy(profile)
+            change(profile)
+            # Made again on the saved profiles, it must not add a HyperShift problem there either.
+            if any(issue not in availability(original, m).issues for m in models for issue in availability(profile, m).issues):
+                return False
+            replayed['before'] = original
+            return True
+        if not self.save_config(replay=replay):
             return False
-        self.undo_state = identifier, before
+        self.undo_state = identifier, replayed.get('before', before)
         self.refresh()
         self.toast.show_message(message, undo=self.undo)
         return True
@@ -217,13 +340,11 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.undo_state = None
         if identifier not in self.config.profiles:
             return
-        current = self.config.profiles[identifier]
         self.config.profiles[identifier] = before
+        # A failed save already put back the saved or reloaded profiles.
         if self.save_config():
             self.refresh()
             self.toast.show_message('Undone')
-        else:
-            self.config.profiles[identifier] = current
 
     # ---- editing -----------------------------------------------------------------------------
     def edit_control(self, model, control, shifted, identifier, anchor=None):
@@ -237,7 +358,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         layer = 'HyperShift' if shifted else 'Standard'
         dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
-                              model=model, snapshot=snapshot)
+                              control=control, model=model, snapshot=snapshot)
         dialog.setWindowTitle(f'{NAMES[control]} · {layer} · {profile.name} · {SHORT_MODEL[model]}')
         current = mapping_view(profile, model, control, shifted, stored)
         note = QLabel(f'{MODEL_NAMES[model]} only. Now: {current.description}'
@@ -262,13 +383,15 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if action.kind == 'passthrough' and not shifted and control not in profile.common.normal:
             action = None  # Leaving it to the mouse needs no override.
         text_now = action_text(action, self.config.profiles) if action else 'left to the mouse'
-        self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
-                            f'{NAMES[control]} → {text_now}')
+        value = deepcopy(explicit(profile, model, control, shifted))  # What this mouse's layer had before.
+        baseline = model, 'shifted' if shifted else 'normal', control, value
+        return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
+                                   f'{NAMES[control]} → {text_now}', baseline, models=(model,))
 
     def copy_control(self, model, control, identifier):
         other = OTHER[model]
-        self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
-                            f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)')
+        return self.change_profile(identifier, lambda p: copy_layers(p, model, other, control),
+                                   f'{NAMES[control]} copied to {MODEL_NAMES[other]} (both layers)', models=(other,))
 
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
@@ -279,7 +402,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                               f'{profile.name} · {where}')
         if dialog.exec():
             self.change_profile(use.profile, lambda p: set_at(p, use, dialog.action),
-                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}')
+                                f'{NAMES[use.control]} → {action_text(dialog.action, self.config.profiles)}',
+                                models=(use.model,) if use.model else MODELS)
 
     def jump_to(self, model, control, shifted, identifier):
         tab = self.mice[model]
@@ -291,31 +415,46 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     # ---- service -----------------------------------------------------------------------------
     def stop_all(self):
-        self.service.send('stop-actions')
-        self.toast.show_message('Stopped every running action')
+        # Its own request, so it never waits behind another; the toast follows the reply.
+        self.service.stop_actions()
 
     def service_status(self, state):
         self.diagnostics.set_service_state(state, self.service.last_error)
-        self.service_label.setText('Service running' if state else 'Service not running')
         self.stop_button.setEnabled(state is not None)
         for tab in self.mice.values():
             tab.refresh_status()
-        if self.pages.currentWidget() is self.profiles_page:
-            self.profiles_page.refresh()
+        # Only the in-use markers change; rebuilding the page every second
+        # would reset its scroll position, open lists and focus.
+        self.profiles_page.update_in_use()
+        self.show_states(state)
+
+    def show_states(self, state):
+        """The top bar and the tray tooltip, from each mouse's state."""
+        states = {model: self.mouse_state(model) for model in MODELS}
+        if state is None:
+            self.service_label.setText('Service not running')
+        else:
+            self.service_label.setText('Service running · ' + ' · '.join(
+                f'{SHORT_MODEL[m]} {LEVEL_WORDS[states[m].level]}' for m in MODELS))
+        self.service_label.setToolTip('\n'.join(f'{MODEL_NAMES[m]}: {states[m].headline}' for m in MODELS))
         if self.tray:
-            active = [f"{SHORT_MODEL[m]}: {self.config.profiles[d['profile']].name if d['profile'] in self.config.profiles else d['profile']}"
-                      for m, d in state['devices'].items() if d['active']] if state else []
-            self.tray.setToolTip('Gillete: ' + ('; '.join(active) if active else
-                                                 'software control inactive' if state else 'service not running'))
+            lines = []
+            for model in MODELS:
+                profile = state['devices'][model].get('profile') if state else None
+                name = self.config.profiles[profile].name if profile in self.config.profiles else profile
+                lines.append(f'{SHORT_MODEL[model]}: ' + (name if states[model].level == 'active' and name else
+                                                          states[model].headline))
+            self.tray.setToolTip('Gillete: ' + ('; '.join(lines) if state else 'service not running'))
+
+    def service_command_failed(self, command, error):
+        what = COMMAND_NAMES.get(command, command or 'Request')
+        self.toast.show_message(f'{what} failed: {error}')
 
     def service_command_finished(self, command, _data):
+        if command == 'stop-actions':
+            self.toast.show_message('Stopped every running action')
         if command == 'pin':
-            try:
-                self.config = self.store.read()
-                self.saved_config = deepcopy(self.config)
-                self.refresh()
-            except (ValueError, OSError) as error:
-                QMessageBox.warning(self, 'Cannot reload profiles', str(error))
+            self.reload_from_disk()
 
     # ---- pictures ----------------------------------------------------------------------------
     def download_images(self):
@@ -394,8 +533,23 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         elif self.tray is not None and self.tray.isVisible():
             self.hide()
             event.ignore()
+        elif not self.confirm_quit():
+            event.ignore()
         else:
             super().closeEvent(event)
+
+    def confirm_quit(self):
+        """Ask about unsaved window rules; False keeps the window open."""
+        page = self.profiles_page
+        if not page.rules_dirty():
+            return True
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, 'Save rule changes?',
+                                      'The window rules have changes that are not saved.',
+                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+        if answer == buttons.Save:
+            return page.save_rules()
+        return answer == buttons.Discard
 
 
 def choose(combo, model):
