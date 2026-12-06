@@ -403,7 +403,8 @@ class ProfilesPage(QWidget):
             preview = ImportPreview(plan, self)
             if preview.exec() != QDialog.DialogCode.Accepted:
                 return
-            config = plan.configuration(activate_rules=preview.activate.isChecked())
+            config = plan.configuration(activate_rules=preview.activate.isChecked(),
+                                        allow_actions=preview.allow_actions.isChecked())
             imported = config.rules[len(self.window.config.rules):]
             self.window.config = config
             if not self.window.save_config():

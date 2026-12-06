@@ -406,3 +406,36 @@ def test_cli_passes_the_layout_switch_to_the_gui(monkeypatch, tmp_path):
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui', '--layout', 'a']) == 0
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui']) == 0
     assert calls[0]['layout'] == 'a' and calls[1]['layout'] is None
+
+
+@pytest.mark.parametrize('allow', [False, True])
+def test_layout_a_import_saves_imported_input_actions_disabled_unless_enabled(app, isolated, monkeypatch, allow):
+    from PySide6.QtWidgets import QFileDialog
+    from gillete.gui_profile_transfer import ImportPreview
+    from gillete.profile_transfer import write_export
+    from test_profile_transfer import NINE, risky_document
+    window, store, sent = open_window(isolated, config_with(everyday()))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    try:
+        path = isolated / 'risky.json'
+        document = risky_document()
+        write_export(path, document)
+        monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
+        def review(dialog):
+            assert not dialog.allow_actions.isChecked() and dialog.actions.rowCount() == 9
+            dialog.allow_actions.setChecked(allow)
+            assert ('as they are' in dialog.actions_caption.text()) is allow
+            return dialog.DialogCode.Accepted
+        monkeypatch.setattr(ImportPreview, 'exec', review)
+        window.profiles_page.import_profile()
+        saved = store.read()
+        imported = next(p for p in saved.profiles.values() if p.name == 'Risky')
+        original = Profile.parse(document['profiles'][0])
+        def listed(profile):
+            return [profile.common.normal[c] for c in NINE[:8]] + [profile.overrides[V3].normal['side_8']]
+        assert listed(imported) == (listed(original) if allow else [Action('disabled')] * 9)
+        assert saved.profiles['default'].json() == everyday().json()
+        assert not warnings and not sent
+    finally:
+        close(window)

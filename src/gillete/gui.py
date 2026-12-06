@@ -846,7 +846,8 @@ class MainWindow(TrayMenu, QMainWindow):
             preview = ImportPreview(plan, self)
             if preview.exec() != QDialog.DialogCode.Accepted:
                 return
-            config = plan.configuration(activate_rules=preview.activate.isChecked())
+            config = plan.configuration(activate_rules=preview.activate.isChecked(),
+                                        allow_actions=preview.allow_actions.isChecked())
             imported_rules = config.rules[len(self.config.rules):]
             self.config = config
             if not self.save_config():

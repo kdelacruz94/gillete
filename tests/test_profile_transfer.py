@@ -230,3 +230,76 @@ def test_excessively_nested_file_reports_a_configuration_error(tmp_path):
     path.write_text('[' * 10000 + ']' * 10000)
     with pytest.raises(ConfigurationError):
         transfer.read_bundle(path)
+
+
+def risky_document():
+    """An exported profile whose buttons type keys, run things or change mouse settings."""
+    source = Configuration()
+    source.profiles['risky'] = Profile('risky', 'Risky', Layers(normal={
+        'left_click': Action('launch', argv=('sh', '-c', 'touch /tmp/x')),
+        'side_1': sequence(('KEY_A',)),
+        'side_2': Action('keys', keys=('KEY_POWER',)),
+        'side_3': Action('keys', keys=('KEY_LEFTMETA', 'KEY_ENTER')),
+        'side_4': Action('keys', keys=('KEY_A',)),
+        'side_5': Action('turbo', keys=('BTN_LEFT',), playback='held'),
+        'side_6': Action('scroll', axis='REL_WHEEL', value=1),
+        'side_7': Action('dpi', target='up'),
+        'side_9': Action('profile', target='risky'),
+        'side_10': Action('disabled'),
+    }), overrides={MODELS[1]: Layers(normal={'side_8': Action('device', target='wheel_mode_cycle')})})
+    return transfer.export_document(source, 'risky')
+
+
+def risky_bundle():
+    return transfer.parse_bundle(risky_document())
+
+
+NINE = ['left_click', 'side_1', 'side_2', 'side_3', 'side_4', 'side_5', 'side_6', 'side_7', 'side_8']
+
+
+def test_import_lists_every_imported_action_that_emits_input_highlighting_the_risky_ones():
+    bundle = risky_bundle()
+    assert len(bundle.profiles['risky'].common.normal['side_1'].steps) == 3
+    plan = transfer.plan_import(Configuration(), bundle)
+    assert [entry.control for entry in plan.actions] == NINE
+    assert [entry.highlighted for entry in plan.actions] == [True] * 3 + [False] * 6
+    assert ['changes mouse settings' in entry.label for entry in plan.actions] == [False] * 7 + [True] * 2
+    assert {entry.profile for entry in plan.actions} == {'Risky'}
+    assert plan.actions[0].label == 'Launch sh -c \'touch /tmp/x\''
+    assert plan.actions[-1].layer == 'Naga V3 Pro' and plan.actions[0].layer == 'Both mice'
+
+
+def test_import_disables_listed_actions_unless_allowed_and_never_touches_local_profiles():
+    destination = Configuration()
+    destination.profiles['risky'] = Profile('risky', 'Local', Layers(normal={
+        'left_click': Action('launch', argv=('/usr/bin/true',)), 'side_7': Action('dpi', target='down')}))
+    before = deepcopy(destination.json())
+    bundle = risky_bundle()
+    plan = transfer.plan_import(destination, bundle)
+    assert len(plan.actions) == 9 and plan.root != 'risky'
+    blocked = plan.configuration(allow_actions=False)
+    imported = blocked.profiles[plan.root]
+    for control in NINE[:8]:
+        assert imported.common.normal[control] == Action('disabled')
+    assert imported.overrides[MODELS[1]].normal['side_8'] == Action('disabled')
+    assert imported.common.normal['side_9'] == Action('profile', target=plan.root)
+    assert blocked.profiles['risky'].json() == destination.profiles['risky'].json()
+    allowed = plan.configuration(allow_actions=True)
+    original = bundle.profiles['risky']
+    for control in NINE[:8]:
+        assert allowed.profiles[plan.root].common.normal[control] == original.common.normal[control]
+    assert allowed.profiles[plan.root].overrides[MODELS[1]].normal['side_8'] == original.overrides[MODELS[1]].normal['side_8']
+    assert allowed.profiles['risky'].json() == destination.profiles['risky'].json()
+    assert destination.json() == before
+
+
+def test_import_lists_standalone_and_hypershift_layers_too():
+    source = Configuration()
+    source.profiles['work'] = Profile('work', 'Work', Layers(shifted={'side_1': Action('keys', keys=('KEY_SYSRQ',))}),
+                                      standalone={MODELS[0]: Layers(normal={'side_2': Action('keys', keys=('KEY_F24',))})})
+    plan = transfer.plan_import(Configuration(), transfer.parse_bundle(transfer.export_document(source, 'work')))
+    assert [(e.layer, e.control, e.highlighted) for e in plan.actions] == [
+        ('Both mice · HyperShift', 'side_1', True), ('Naga V2 HyperSpeed without Gillete', 'side_2', False)]
+    blocked = plan.configuration().profiles[plan.root]
+    assert blocked.common.shifted['side_1'] == Action('disabled')
+    assert blocked.standalone[MODELS[0]].normal['side_2'] == Action('disabled')

@@ -1576,6 +1576,38 @@ def test_gui_import_reviews_before_save_and_retains_unsaved_rule_rows(transfer_e
     assert not warnings
 
 
+@pytest.mark.parametrize('allow', [False, True])
+def test_gui_import_saves_imported_input_actions_disabled_unless_enabled(transfer_editor, tmp_path, monkeypatch, allow):
+    from PySide6.QtWidgets import QFileDialog
+    from gillete.gui_profile_transfer import ALLOW_ACTIONS, ImportPreview
+    from gillete.profile_transfer import write_export
+    from test_profile_transfer import NINE, risky_document
+    window, store, warnings = transfer_editor
+    path = tmp_path / 'risky.json'
+    document = risky_document()
+    write_export(path, document)
+    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
+    def review(dialog):
+        assert dialog.allow_actions.text() == ALLOW_ACTIONS and not dialog.allow_actions.isChecked()
+        assert dialog.actions.rowCount() == 9 and 'Check first' in dialog.actions.item(0, 3).text()
+        assert '9 imported button actions will be saved disabled' in dialog.actions_caption.text()
+        dialog.allow_actions.setChecked(allow)
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ImportPreview, 'exec', review)
+    window.import_profile()
+    saved = store.read()
+    imported = next(p for p in saved.profiles.values() if p.name == 'Risky')
+    original = Profile.parse(document['profiles'][0])
+    actions = {c: imported.common.normal[c] for c in NINE[:8]} | {'side_8': imported.overrides[MODELS[1]].normal['side_8']}
+    expected = {c: original.common.normal[c] for c in NINE[:8]} | {'side_8': original.overrides[MODELS[1]].normal['side_8']}
+    if allow:
+        assert actions == expected
+    else:
+        assert all(action == Action('disabled') for action in actions.values())
+    assert saved.profiles['default'].common.normal['side_1'] == Action('profile', target='default')
+    assert not warnings
+
+
 @pytest.mark.parametrize('operation', ['duplicate', 'import'])
 def test_failed_transfer_rolls_back_profiles_rules_and_selection(transfer_editor, tmp_path, monkeypatch, operation):
     from PySide6.QtWidgets import QFileDialog
