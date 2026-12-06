@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,47 @@ def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failu
         await asyncio.gather(*session.launch_waiters)
         assert 'status 7' in session.action_error and not session.error
     asyncio.run(check())
+
+
+def test_a_launched_program_outlives_the_daemon_loop_in_its_own_session_with_umask_022(tmp_path, monkeypatch):
+    # asyncio kills a child it still tracks when its loop closes, so a clean
+    # daemon stop would end the program; the unit's UMask=0077 must not leak.
+    from gillete import device_session
+    monkeypatch.setattr(applications, 'scope_runner', lambda: None)
+    started = []
+    def recorded(argv):
+        process = applications.start_detached(argv)
+        started.append(process)
+        return process
+    monkeypatch.setattr(device_session, 'start_detached', recorded)
+    script = tmp_path / 'linger.py'
+    script.write_text('import os, sys, time\nfrom pathlib import Path\n'
+                      'mask = os.umask(0)\nPath(sys.argv[1]).write_text(oct(mask))\ntime.sleep(60)\n')
+    report = tmp_path / 'umask'
+
+    async def launch():
+        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launch(Action('launch', argv=(sys.executable, str(script), str(report))))
+        assert not session.action_error
+        deadline = asyncio.get_running_loop().time() + 10
+        while not report.exists() or not report.read_text():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(.02)
+
+    previous = os.umask(0o077)
+    try:
+        asyncio.run(launch())
+    finally:
+        os.umask(previous)
+    gc.collect()  # An asyncio subprocess transport kills its child when collected.
+    (process,) = started
+    try:
+        assert process.poll() is None, 'The program ended with the loop that launched it'
+        assert os.getsid(process.pid) == process.pid != os.getsid(0)
+        assert report.read_text() == '0o22'
+    finally:
+        process.kill()
+        process.wait()
 
 
 def fake_systemd_run(tmp_path):

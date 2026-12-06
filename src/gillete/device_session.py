@@ -7,12 +7,14 @@ import logging
 import os
 from pathlib import Path
 import struct
+import subprocess
+import threading
 import time
 from uuid import uuid4
 
 from evdev import InputDevice, ecodes
 
-from .applications import launch_command
+from .applications import launch_command, start_detached
 from .device_controls import Controls
 from .device_action_support import issues as device_action_issues
 from .driver_mode import ModeLease, recover_leases
@@ -251,19 +253,29 @@ class DeviceSession:
     async def launch(self, action):
         label = action.desktop_id or action.argv[0]
         try:
-            argv = launch_command(action)
-            process = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
-                                                           stdout=asyncio.subprocess.DEVNULL,
-                                                           stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-        except (OSError, ValueError, RuntimeError) as error:
+            process = start_detached(launch_command(action))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.action_error = f'Cannot launch {label}: {error}'
             return
         self.action_error = ''
-        async def observe():
-            status = await process.wait()
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def finished(status):
+            waiter.set_result(status)
             if status:
                 self.action_error = f'{label} exited with status {status}'
-        waiter = asyncio.create_task(observe())
+
+        def reap():
+            status = process.wait()
+            try:
+                loop.call_soon_threadsafe(finished, status)
+            except RuntimeError:
+                pass  # The daemon's loop closed first; the program outlived it.
+
+        # Reaped off the event loop: the program may run for as long as the
+        # desktop session does, and the daemon never waits for it to end.
+        threading.Thread(target=reap, name='launch reaper', daemon=True).start()
         self.launch_waiters.add(waiter)
         waiter.add_done_callback(self.launch_waiters.discard)
 

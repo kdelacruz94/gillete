@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 from .model import Action, ConfigurationError
 
@@ -75,3 +76,16 @@ def launch_command(action):
     # program is spawned directly, as before.
     runner = scope_runner()
     return (runner, '--user', '--scope', '--collect', '--', *command) if runner else command
+
+
+def start_detached(argv):
+    """Start a launched program so that it outlives the daemon.
+
+    A plain Popen, not asyncio's subprocess support: asyncio kills a child it
+    still tracks when its event loop closes, so a clean daemon stop would end
+    the program a mouse button started. The program gets its own session (no
+    signals aimed at the daemon's process group reach it) and the usual 022
+    umask rather than the unit's 077, which is meant for the daemon's own files.
+    """
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, umask=0o022)

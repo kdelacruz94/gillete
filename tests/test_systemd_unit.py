@@ -45,6 +45,7 @@ MAIN = '''
 import asyncio, sys
 from pathlib import Path
 from types import SimpleNamespace
+from gillete import device_session
 from gillete.device_session import DeviceSession
 from gillete.focus import ProfileCoordinator
 from gillete.model import Action
@@ -52,13 +53,13 @@ from gillete.profiles import Configuration, ProfileStore
 from gillete.service import Daemon
 
 pids = Path(sys.argv[1])
-spawn = asyncio.create_subprocess_exec
-async def recorded(*argv, **kwargs):
-    process = await spawn(*argv, **kwargs)
+spawn = device_session.start_detached
+def recorded(argv):
+    process = spawn(argv)
     with pids.open('a') as file:
         file.write(f'{process.pid}\\n')
     return process
-asyncio.create_subprocess_exec = recorded
+device_session.start_detached = recorded
 
 async def main():
     session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), pids.parent, None)
