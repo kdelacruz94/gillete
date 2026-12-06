@@ -3,13 +3,15 @@
 from pathlib import Path
 
 from .hardware import read_journal
+from .journals import finished
 from .onboard import durable_json
 from .protocol import Command, ProtocolError
 
 
 class ModeLease:
-    def __init__(self, io, journal: Path):
-        self.io, self.path = io, journal
+    def __init__(self, io, journal: Path, owner=None):
+        # owner="service" marks a daemon session's lease, so it can be pruned once finished.
+        self.io, self.path, self.owner = io, journal, owner
         self.document = None
 
     def mode(self):
@@ -25,6 +27,7 @@ class ModeLease:
     def record(self, status):
         self.document['status'] = status
         durable_json(self.path, self.document)
+        finished(self.path, self.document)
 
     def enter(self):
         if self.path.exists():
@@ -34,7 +37,8 @@ class ModeLease:
         if original != b'\0\0':
             raise ProtocolError('Mouse is already in another mode; no ownership was taken')
         self.document = {'version': 1, 'kind': 'driver-mode', 'product': self.io.product,
-                         'serial': serial, 'before': original.hex(), 'status': 'prepared'}
+                         'serial': serial, 'before': original.hex(), 'status': 'prepared',
+                         **({'owner': self.owner} if self.owner else {})}
         durable_json(self.path, self.document)
         try:
             self.set_mode(b'\x03\0')

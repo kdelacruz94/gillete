@@ -269,3 +269,133 @@ def test_macro_references_and_v2_journals_without_a_macro_catalog(tmp_path):
     assert 'macro_dependencies' not in json.loads(p.path.read_text())
     p.restore()
     assert mouse.values[Location(1, 0x40, 0)] == bytes.fromhex('03030007010000')
+
+
+# Service journal retention and the interrupted-journal list (W-19).
+
+def write_journal(path, mtime=None, **fields):
+    import os
+    from gillete.onboard import durable_json
+    durable_json(path, {'version': 1, **fields})
+    if mtime is not None:
+        os.utime(path, ns=(mtime, mtime))
+    return path
+
+
+def test_pruning_keeps_ten_finished_service_receipts_every_gui_receipt_and_the_owned_lease(tmp_path):
+    from gillete import journals
+    gui = [write_journal(tmp_path / f'settings-gui-{i}.json', 1_000 + i, kind='device-settings',
+                         status='applied-readback-verified') for i in range(3)]
+    service = [write_journal(tmp_path / f'settings-{i:02}.json', 10_000 + i, kind='device-settings',
+                             status='applied-readback-verified', owner='service') for i in range(15)]
+    lease = write_journal(tmp_path / 'mode-live.json', 1, kind='driver-mode', status='driver-mode-active',
+                          owner='service')
+    journals.finished(service[-1], json.loads(service[-1].read_text()))
+    assert set(tmp_path.glob('*.json')) == set(gui) | set(service[5:]) | {lease}
+
+
+def test_service_writers_mark_their_journals_before_the_first_write_and_gui_writers_do_not(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from gillete import hardware
+    from gillete.device_controls import Controls
+    from gillete.driver_mode import ModeLease
+    from gillete.settings import SettingsDraft
+    from test_driver_mode import ModeDevice
+    from test_settings import Mouse as SettingsMouse, snapshot
+    device = ModeDevice()
+    exchange = device._exchange
+    def first_set_after_marker(command):
+        assert json.loads(path.read_text())['owner'] == 'service'
+        exchange(command)
+    device._exchange = first_set_after_marker
+    for i in range(12):
+        path = tmp_path / f'mode-{i:02}.json'
+        with ModeLease(device, path, owner='service'):
+            pass
+    assert len(list(tmp_path.glob('mode-*.json'))) == 10
+    device._exchange = exchange
+    unmarked = tmp_path / 'gui' / 'mode-gui.json'
+    with ModeLease(device, unmarked):
+        pass
+    assert 'owner' not in json.loads(unmarked.read_text())
+    mouse = SettingsMouse()
+    mouse.mode = 3
+    Controls(mouse, snapshot(mouse), tmp_path).dpi('up')
+    assert json.loads(next(tmp_path.glob('settings-*.json')).read_text())['owner'] == 'service'
+    mouse.mode = 0
+    inspected = snapshot(mouse)
+    inspected.bank, inspected.model = 1, 'naga_v2_hyperspeed'
+    monkeypatch.setattr(hardware, 'transport', lambda _: nullcontext(mouse))
+    saved = tmp_path / 'gui' / 'settings.json'
+    hardware.apply_settings(SimpleNamespace(model=inspected.model), inspected, SettingsDraft(polling=500), saved)
+    assert 'owner' not in json.loads(saved.read_text())
+
+
+def interrupted_fixture(directory):
+    """Every managed layout at each persisted state; returns (owned lease, expected scan)."""
+    from gillete import journals
+    expected = {}
+    def add(name, listed, step=None, **fields):
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_journal(path, **fields)
+        if listed:
+            expected[str(path)] = (fields.get('kind') or 'button-bindings', fields['status'], step)
+    for status, listed in (('prepared', True), ('driver-mode-active', True), ('normal-mode-restored', False)):
+        add(f'mode-{status}.json', listed, journals.MODE_STEP, kind='driver-mode', status=status,
+            product=0xE8, serial='unit', before='0000', owner='service')
+    owned = directory / 'mode-owned.json'
+    write_journal(owned, kind='driver-mode', status='driver-mode-active', product=0xE8, owner='service')
+    recover = 'gillete recover --product e8'
+    for status, listed in (('prepared', True), ('restore-required', True), ('recovery-required', True),
+                           ('applied-readback-verified', False), ('rolled-back-readback-verified', False),
+                           ('restored-readback-verified', False), ('slot-backup', False)):
+        add(f'20261205T000000Z-{status}.json', listed, recover, status=status, product=0xE8, serial='unit', entries=[])
+        for kind in ('device-settings', 'device-setting'):
+            if status != 'slot-backup':
+                add(f'{kind}-{status}.json', listed, recover, kind=kind, status=status, product=0xE8, serial='unit')
+    for status, listed in (('armed', True), ('allocating-3', True), ('uploading-3-events-72', True),
+                           ('saving-profile-bindings', True), ('deleting-owned-unreferenced-asset', True),
+                           ('recovery-required', True), ('saved-readback-verified', False),
+                           ('failed-restored', False), ('restored-readback-verified', False),
+                           ('affected-bindings-restored', False)):
+        add(f'native-{status}/profile.json', listed, journals.NATIVE_STEP, version=2,
+            kind='native-macro-profile-transaction', status=status)
+    for status, listed in (('armed', True), ('deleting-managed-macro', True), ('cleanup-incomplete', True),
+                           ('cleanup-readback-verified', False)):
+        add(f'native-cleanup-{status}/cleanup.json', listed, journals.CLEANUP_STEP,
+            kind='native-managed-macro-cleanup', status=status)
+    # Native children are covered by their parent, not listed on their own.
+    add('native-armed/profile-bindings.json', False, status='restore-required', product=0xE8, entries=[])
+    return owned, expected
+
+
+def test_interrupted_scan_lists_each_non_terminal_journal_with_its_kinds_next_step(tmp_path):
+    from gillete.journals import scan_interrupted
+    owned, expected = interrupted_fixture(tmp_path)
+    found = scan_interrupted(tmp_path, {str(owned)})
+    assert {e['path']: (e['kind'], e['status']) for e in found} == {p: v[:2] for p, v in expected.items()}
+    for entry in found:
+        assert expected[entry['path']][2] in entry['next_step']
+    assert str(owned) in {e['path'] for e in scan_interrupted(tmp_path, set())}
+
+
+def test_diagnostics_page_lists_interrupted_journals_without_the_service_owned_lease(tmp_path, monkeypatch):
+    import shiboken6
+    from PySide6.QtWidgets import QApplication
+    from gillete import gui_diagnostics
+    QApplication.instance() or QApplication([])
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path))
+    owned, expected = interrupted_fixture(tmp_path / 'gillete/onboard')
+    monkeypatch.setattr(gui_diagnostics, 'discover', lambda: [])
+    panel = gui_diagnostics.DiagnosticsPanel()
+    try:
+        def listed():
+            return {panel.journals.item(row, 0).text() for row in range(panel.journals.rowCount())}
+        panel.refresh_devices()
+        assert listed() == set(expected) | {str(owned)}
+        panel.set_service_state({'owned_leases': [str(owned)]})
+        assert listed() == set(expected)
+    finally:
+        shiboken6.delete(panel)

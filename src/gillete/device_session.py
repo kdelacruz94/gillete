@@ -342,7 +342,7 @@ class DeviceSession:
             if self.stop_requested.is_set():
                 return
             self.open_inputs()
-            self.lease = ModeLease(self.io, self.state / f'mode-{uuid4().hex}.json')
+            self.lease = ModeLease(self.io, self.state / f'mode-{uuid4().hex}.json', owner='service')
             await self.hardware_call(self.lease.enter)
             if self.stop_requested.is_set():
                 return

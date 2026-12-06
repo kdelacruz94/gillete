@@ -37,6 +37,7 @@ class DiagnosticsPanel(QWidget):
         self.service, self.service_error = None, ''
         self.uinput_access = None
         self.last_report = None
+        self.owned_leases = None
         layout = QVBoxLayout(self)
         description = QLabel('Connection checks read device listings and permissions. They do not wake the mouse, '
                              'read its settings, grab input or activate remapping.')
@@ -67,6 +68,8 @@ class DiagnosticsPanel(QWidget):
         self.capabilities = self.table(('Feature', 'Validation', 'Evidence / remaining work'))
         validation_layout.addWidget(self.capabilities)
         tabs.addTab(validation, 'Feature validation')
+        self.journals = self.table(('Interrupted journal', 'State', 'Next step'))
+        tabs.addTab(self.journals, 'Interrupted journals')
         layout.addWidget(tabs, 1)
         self.selector.currentIndexChanged.connect(self.render)
 
@@ -96,6 +99,7 @@ class DiagnosticsPanel(QWidget):
             return
         self.devices, self.uinput_access = devices, uinput_access
         self.discovery_error = ''
+        self.render_journals()
         self.selector.blockSignals(True)
         self.selector.clear()
         for device in devices:
@@ -107,7 +111,20 @@ class DiagnosticsPanel(QWidget):
 
     def set_service_state(self, state, error=''):
         self.service, self.service_error = state, error
+        owned = frozenset((state or {}).get('owned_leases', ()))
+        if owned != self.owned_leases:
+            self.render_journals()  # Also rescanned on each connection refresh.
         self.render()
+
+    def render_journals(self):
+        """Interrupted recovery journals; read-only, never opens a device."""
+        from .hardware import journal_directory
+        from .journals import scan_interrupted
+        self.owned_leases = frozenset((self.service or {}).get('owned_leases', ()))
+        entries = scan_interrupted(journal_directory(), self.owned_leases)
+        self.fill(self.journals, [(entry['path'], f"{entry['kind']} · {entry['status']}", entry['next_step'])
+                                  for entry in entries]
+                  or [('No interrupted recovery journals', '', '')])
 
     def fill(self, table, rows):
         table.setRowCount(len(rows))

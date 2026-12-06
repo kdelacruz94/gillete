@@ -19,8 +19,10 @@ def main(argv=None):
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")
     snapshot.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
     recovery = sub.add_parser("recover", help="Explicitly restore a matching mouse from its recovery journal")
-    recovery.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
-    recovery.add_argument("journal")
+    recovery.add_argument("--product", type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
+    recovery.add_argument("journal", nargs="?")
+    recovery.add_argument("--list", action="store_true",
+                          help="List interrupted recovery journals and their next step; restores nothing")
     sub.add_parser("validate", help="Validate local profiles without activating them")
     example = sub.add_parser("example", help="Preview a requested macro using simulated output")
     example.add_argument("name", choices=("excel", "vscode", "herdr"))
@@ -36,6 +38,11 @@ def main(argv=None):
     control.add_argument('--model', choices=('v2', 'v3'))
     control.add_argument('--profile', help='Profile ID, or automatic')
     args = parser.parse_args(argv)
+    if args.command == "recover":
+        if args.list and (args.product is not None or args.journal is not None):
+            parser.error("recover --list takes no --product or journal; it restores nothing")
+        if not args.list and (args.product is None or args.journal is None):
+            parser.error("recover needs --product and a journal, or --list")
     from pathlib import Path
     store = ProfileStore(Path(args.config) if args.config else None)
     try:
@@ -50,6 +57,8 @@ def main(argv=None):
             result = asyncio.run(request(args.action, model=model, profile=args.profile,
                                          config_path=store.path if args.config else None))
             print(json.dumps(result if args.action == 'status' else result['devices'], indent=2))
+        elif args.command == "recover" and args.list:
+            list_interrupted()
         elif args.command in {"snapshot", "recover"}:
             from .hid import snapshot_device
             matches = [d for d in discover() if d.product_id == args.product]
@@ -83,6 +92,26 @@ def main(argv=None):
         print(f"gillete: {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def owned_leases():
+    """Mode leases the running service's live sessions hold; none if it is not running."""
+    from .service import request
+    try:
+        status = asyncio.run(request('status'))
+    except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+        return set()
+    return set(status.get('owned_leases', []))
+
+
+def list_interrupted():
+    from .hardware import journal_directory
+    from .journals import scan_interrupted
+    entries = scan_interrupted(journal_directory(), owned_leases())
+    if not entries:
+        print("No interrupted recovery journals.")
+    for entry in entries:
+        print(f"{entry['path']}\n  {entry['kind']}, {entry['status']}\n  Next step: {entry['next_step']}")
 
 
 if __name__ == "__main__":

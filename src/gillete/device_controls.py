@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .onboard import durable_json
 from .device_action_support import decode_wheel_mode
+from .journals import SERVICE, finished
 from .protocol import Command, ProtocolError
 from .settings import SettingsPlan, SettingsTransaction, Stages, encode_dpi, query
 
@@ -27,7 +28,7 @@ class Controls:
         document = {'version': 1, 'kind': 'device-setting', 'product': self.io.product,
                     'serial': self.snapshot.serial, 'category': category, 'setter': setter,
                     'getter': getter, 'query': query.hex(), 'before': before.hex(), 'after': after.hex(),
-                    'status': 'prepared'}
+                    'status': 'prepared', 'owner': SERVICE}
         durable_json(path, document)
         try:
             self.io._exchange(Command(category, setter, after))
@@ -35,6 +36,7 @@ class Controls:
                 raise ProtocolError('Device setting readback mismatch')
             document['status'] = 'applied-readback-verified'
             durable_json(path, document)
+            finished(path, document)
         except BaseException:
             # Include an uncertain SET in recovery even if its ACK was lost.
             try:
@@ -45,6 +47,7 @@ class Controls:
                     raise ProtocolError('Setting rollback readback mismatch')
                 document['status'] = 'rolled-back-readback-verified'
                 durable_json(path, document)
+                finished(path, document)
             except BaseException as error:
                 raise ProtocolError(f'Setting recovery required: {path}') from error
             raise
@@ -58,7 +61,8 @@ class Controls:
         after = {'stages': b'\1' + bytes((target,)) + before['stages'][2:],
                  'dpi': encode_dpi(before['dpi'], stages.values[target - 1], self.io.product)}
         path = self.state / f'settings-{uuid4().hex}.json'
-        SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=3).apply(SettingsPlan(before, after))
+        SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=3,
+                            owner=SERVICE).apply(SettingsPlan(before, after))
 
     def native(self, target):
         if self.io.product not in (0xE7, 0xE8):
@@ -96,4 +100,5 @@ def restore_setting(io, path, document):
         raise ProtocolError('Setting restore readback mismatch')
     document['status'] = 'restored-readback-verified'
     durable_json(path, document)
+    finished(path, document)
     return document

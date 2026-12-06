@@ -470,3 +470,12 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
             for sig in (signal.SIGINT, signal.SIGTERM):
                 asyncio.get_running_loop().remove_signal_handler(sig)
     asyncio.run(check())
+
+
+def test_status_reports_the_mode_leases_live_sessions_hold(tmp_path):
+    daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+    assert daemon.status()['owned_leases'] == []
+    lease = SimpleNamespace(path=tmp_path / 'mode-live.json')
+    daemon.sessions = {MODELS[0]: SimpleNamespace(lease=lease, ready=False, engine=None),
+                       MODELS[1]: SimpleNamespace(lease=None, ready=False, engine=None)}
+    assert daemon.status()['owned_leases'] == [str(lease.path)]

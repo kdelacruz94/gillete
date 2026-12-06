@@ -95,6 +95,7 @@ class Daemon:
                 'emergency_shortcut_saved': self.coordinator.config.emergency_shortcut,
                 'emergency_shortcut_restart_required': self.emergency.label != self.coordinator.config.emergency_shortcut,
                 'configuration_error': self.config_error,
+                'owned_leases': sorted(str(s.lease.path) for s in self.sessions.values() if getattr(s, 'lease', None)),
                 'devices': {model: {'requested': model in self.requested,
                                     'active': bool(self.sessions.get(model) and self.sessions[model].ready),
                                     'profile': self.sessions[model].engine.profile.id if self.sessions.get(model) and self.sessions[model].engine else None,
