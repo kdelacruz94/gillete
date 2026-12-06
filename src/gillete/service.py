@@ -19,7 +19,7 @@ import time
 from .device_session import DeviceSession, SessionInterrupted
 from .devices import discover
 from .diagnostics import transport_identity
-from .emergency import EmergencyShortcut
+from .emergency import BindCollision, EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
 from .macros import key_label
@@ -42,6 +42,10 @@ SAVE_LOCK_SECONDS = 2
 # after 1, 2, 4 and 8 seconds, then at the check interval.
 EMERGENCY_CHECK_SECONDS = 10
 EMERGENCY_RETRY_SECONDS = 1
+# A startup enable whose shortcut install timed out or failed (not a bind
+# collision) is attempted this many times, 2 then 4 seconds apart.
+STARTUP_ATTEMPTS = 3
+STARTUP_RETRY_SECONDS = 2
 # A virtual keymap Hyprland dropped with the desktop session active is
 # retried; this many such retries within the window drop the mouse.
 KEYMAP_RETRY_LIMIT = 4
@@ -82,6 +86,8 @@ class Daemon:
         self.errors = {}
         self.retry_at = {}
         self.keymap_retries = {}  # model -> clock times of its recent keymap retries
+        self.startup_attempts = {}  # model -> failed startup enables so far
+        self.startup_retry_at = {}  # model -> clock time of its next startup attempt
         self.suspended = False
         self.sleep_monitor_ready = False
         # The desktop session can go inactive without a suspend (a console
@@ -369,6 +375,8 @@ class Daemon:
         """Session admission: readers start only once the chord is confirmed bound."""
         try:
             await self.check_emergency()
+        except BindCollision:
+            raise  # Another program's bind holds the chord: permanent, not retried.
         except Exception as error:
             raise SessionInterrupted('Emergency shortcut is not installed: '
                                      + (str(error) or type(error).__name__)) from error
@@ -477,12 +485,15 @@ class Daemon:
                 or self.coordinator.focus_pending or self.config_error):
             return
         for model in list(self.startup_pending):
+            if self.clock() < self.startup_retry_at.get(model, 0):
+                continue
             async with self.command_lock:
                 # A user's Disable / Stop action may have arrived while waiting.
                 if model not in self.startup_pending or self.shutdown.is_set():
                     continue
                 try:
                     await self._command({'command': 'enable', 'model': model})
+                    self.startup_attempts.pop(model, None)
                 except DesktopNotReady:
                     # Focus or suspend state moved while the shortcut was being
                     # installed (common in the first seconds after login). That
@@ -491,7 +502,17 @@ class Daemon:
                     self.startup_pending.add(model)
                     return
                 except (OSError, ValueError, RuntimeError) as error:
-                    self.errors[model] = 'Startup: ' + str(error)
+                    attempts = self.startup_attempts.get(model, 0) + 1
+                    if (isinstance(error, (TimeoutError, RuntimeError)) and not isinstance(error, BindCollision)
+                            and attempts < STARTUP_ATTEMPTS):
+                        # The compositor may still be starting just after login.
+                        self.startup_attempts[model] = attempts
+                        self.startup_retry_at[model] = self.clock() + STARTUP_RETRY_SECONDS * 2 ** (attempts - 1)
+                        self.startup_pending.add(model)
+                        self.errors[model] = f'Startup: {str(error) or type(error).__name__}; retrying'
+                        continue
+                    self.startup_attempts.pop(model, None)
+                    self.errors[model] = 'Startup: ' + (str(error) or type(error).__name__)
 
     async def supervise(self):
         while not self.shutdown.is_set():

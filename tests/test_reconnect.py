@@ -354,6 +354,7 @@ LOST = 'Gillete function-key map was not retained by Hyprland'
 
 @pytest.mark.parametrize('error, keymap_phase, seat_active, expected', [
     (DeviceUnavailable('Mouse not connected'), False, True, 'retry'),
+    (hid.TransportBusy('Mouse is busy with another Gillete operation'), False, True, 'retry'),
     (SessionInterrupted('Mouse returned to normal mode or restarted; reconnecting'), False, True, 'retry'),
     (sessions.UnexpectedInput('Unmapped report'), False, True, 'retry'),
     (DeviceStatusError(1), False, True, 'retry'),
@@ -411,3 +412,27 @@ def test_a_hyprctl_timeout_is_retried_only_inside_the_keymap_phases(tmp_path, mo
         inside = phase != 'macro verification'
         assert session.retryable is inside and session.retry_reason == ('keymap' if inside else '')
     asyncio.run(check())
+
+
+def test_a_held_transport_lock_is_a_busy_mouse_that_is_retried(tmp_path, monkeypatch):
+    import os
+    import struct
+    real_open = os.open
+    stand_in = tmp_path / 'hidraw-stand-in'
+    stand_in.write_bytes(b'')
+    opened = []
+    def fake_open(path, flags, *args):
+        opened.append(str(path))
+        return real_open(stand_in, os.O_RDONLY | os.O_CLOEXEC)
+    def raw_info(fd, operation, buffer, mutate):
+        buffer[:] = struct.pack('IHH', 3, 0x1532, 0xB4)
+    def held(fd, operation):
+        raise BlockingIOError(errno.EWOULDBLOCK, 'Resource temporarily unavailable')
+    monkeypatch.setattr(hid.os, 'open', fake_open)
+    monkeypatch.setattr(hid.fcntl, 'ioctl', raw_info)
+    monkeypatch.setattr(hid.fcntl, 'flock', held)
+    io = hid.ReadOnlyHID('/dev/hidraw-test', 0xB4)
+    with pytest.raises(hid.TransportBusy, match='busy with another Gillete operation') as error:
+        io.__enter__()
+    assert opened == ['/dev/hidraw-test'] and io.fd is None
+    assert isinstance(error.value, DeviceUnavailable) and retryable_session_error(error.value)

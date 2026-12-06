@@ -17,6 +17,10 @@ from .onboard import durable_json
 from .stop_shortcut import DEFAULT, StopShortcut
 
 
+class BindCollision(RuntimeError):
+    """Another program's bind holds the chord: permanent until the user picks another."""
+
+
 class EmergencyShortcut:
     def __init__(self, focus, receipt=None, *, shortcut=DEFAULT):
         self.focus = focus
@@ -207,7 +211,7 @@ class EmergencyShortcut:
                 self.journal('installed')
                 await self.install_variants()
                 return
-            raise RuntimeError(self.label + ' is already bound in Hyprland; choose another emergency shortcut in Startup and restart the service')
+            raise BindCollision(self.label + ' is already bound in Hyprland; choose another emergency shortcut in Startup and restart the service')
         # Hyprland 0.55+ supports Lua; 0.57 removed keyword config requests.
         # Query registered state after either API instead of trusting an "ok".
         code = ('hl.bind(' + json.dumps(self.shortcut.lua) + ', hl.dsp.exec_cmd('

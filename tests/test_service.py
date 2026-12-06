@@ -10,7 +10,7 @@ from gillete.compile_onboard import CONTROL_IDS
 from gillete.device_controls import Controls, restore_setting
 from gillete.device_session import DeviceSession
 from gillete.devices import Device
-from gillete.emergency import EmergencyShortcut
+from gillete.emergency import BindCollision, EmergencyShortcut
 from gillete.focus import ProfileCoordinator
 from gillete.hardware import Snapshot
 from gillete.model import MODELS
@@ -283,7 +283,7 @@ def test_startup_failure_is_visible_and_never_retried_without_explicit_enable(tm
         attempts = []
         async def conflict():
             attempts.append(True)
-            raise RuntimeError('Emergency shortcut already bound')
+            raise BindCollision('Emergency shortcut already bound')
         daemon.emergency.install = conflict
         await daemon.start_preferences()
         await daemon.start_preferences()
@@ -1493,4 +1493,85 @@ def test_status_names_a_variant_left_to_another_program(tmp_path):
         state = daemon.status()
         assert state['emergency_shortcut'] == 'Ctrl+Alt+Pause'
         assert state['emergency_skipped'] == ['Ctrl+Alt+Super+Pause'] and foreign in desktop.bindings
+    asyncio.run(check())
+
+
+def startup_daemon(tmp_path, model=MODELS[0]):
+    store = ProfileStore(tmp_path / 'profiles.json')
+    config = store.read()
+    config.startup_models = [model]
+    store.save(config, expected_revision=0)
+    daemon = Daemon(store)
+    daemon.coordinator.available = daemon.sleep_monitor_ready = True
+    now = [0.0]
+    daemon.clock = lambda: now[0]
+    return daemon, now
+
+
+@pytest.mark.parametrize('failures', [1, 3])
+def test_a_startup_shortcut_timeout_is_retried_with_backoff(tmp_path, failures):
+    async def check():
+        daemon, now = startup_daemon(tmp_path)
+        compositor(daemon, tmp_path)
+        install = daemon.emergency.install
+        attempts = []
+        async def slow_compositor():
+            attempts.append(now[0])
+            if len(attempts) <= failures:
+                raise TimeoutError()
+            await install()
+        daemon.emergency.install = slow_compositor
+        await daemon.start_preferences()
+        assert attempts == [0] and daemon.startup_pending == {MODELS[0]}
+        assert daemon.errors[MODELS[0]].endswith('; retrying')
+        await daemon.start_preferences()
+        assert attempts == [0]  # Not before the backoff.
+        now[0] = 2
+        await daemon.start_preferences()
+        now[0] = 6
+        await daemon.start_preferences()
+        now[0] = 60
+        await daemon.start_preferences()
+        if failures == 1:
+            assert attempts == [0, 2] and daemon.requested == {MODELS[0]}
+            assert MODELS[0] not in daemon.errors and daemon.status()['emergency_shortcut']
+        else:
+            assert attempts == [0, 2, 6] and not daemon.requested and not daemon.startup_pending
+            assert daemon.errors[MODELS[0]] == 'Startup: TimeoutError'
+    asyncio.run(check())
+
+
+def test_a_bind_collision_at_startup_is_recorded_and_not_retried(tmp_path):
+    async def check():
+        daemon, now = startup_daemon(tmp_path)
+        desktop = compositor(daemon, tmp_path)
+        desktop.bindings.append({'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'})
+        with pytest.raises(BindCollision):
+            await daemon.emergency.install()  # The real collision branch.
+        calls = len(desktop.calls)
+        await daemon.start_preferences()
+        assert len(desktop.calls) > calls
+        error = daemon.status()['devices'][MODELS[0]]['error']
+        assert error.startswith('Startup: Ctrl+Alt+Pause is already bound') and 'retrying' not in error
+        assert not daemon.requested and not daemon.startup_pending
+        calls = len(desktop.calls)
+        now[0] = 60
+        await daemon.start_preferences()
+        assert len(desktop.calls) == calls
+        assert desktop.bindings == [{'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'}]
+    asyncio.run(check())
+
+
+def test_a_bind_collision_at_session_admission_is_not_retried(tmp_path, monkeypatch):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.available = True
+        session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
+        desktop = daemon.emergency.hyprctl
+        desktop.bindings.append({'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'})
+        try:
+            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+        finally:
+            writer.close()
+        assert 'already bound' in session.error and not session.retryable and not session.ready
     asyncio.run(check())
