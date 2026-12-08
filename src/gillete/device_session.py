@@ -140,6 +140,7 @@ class DeviceSession:
         self.seat_active = seat_active
         # The error the keymap preparation or watch phase raised, if any.
         self.keymap_error = None
+        self.quiet_retry_error = ''
         self.action_error = ''
         self.engine = None
         self.snapshot = None
@@ -179,11 +180,22 @@ class DeviceSession:
                      exc_info=(type(error), error, error.__traceback__))
 
     def cleanup_error(self, label, error, *, allow_retry=False):
-        self.error += f' {label}: {str(error) or type(error).__name__}'
-        self.retryable = self.retryable and allow_retry and retryable_session_error(error)
-        if not self.retryable:
+        had_error = bool(self.error)
+        self.error = f'{self.error} {label}: {str(error) or type(error).__name__}'.strip()
+        seat_active = self.seat_active is not None and self.seat_active()
+        reason = retry_reason(error, keymap_phase=error is self.keymap_error, seat_active=seat_active) if allow_retry else ''
+        if reason:
+            if not self.retryable:
+                self.retry_reason = ''
+            elif reason == 'keymap' and not self.retry_reason:
+                self.retry_reason = 'keymap'
+        else:
+            self.retryable = False
             self.retry_reason = ''
-        self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
+        if allow_retry and seat_sensitive_error(error):
+            self.seat_sensitive = True if not had_error else self.seat_sensitive
+        else:
+            self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
 
     async def hardware_call(self, fn, *args, generation=None):
         async with self.io_lock:
@@ -204,11 +216,11 @@ class DeviceSession:
         if self.failure is not None and not self.failure.done():
             self.failure.set_result(error)
 
-    def read_ready(self, fd):
+    def read_ready(self, fd, *, limit=128):
         if self.stop_requested.is_set():
             return False
         try:
-            for _ in range(128):
+            for _ in range(limit):
                 with device_io():
                     raw = os.read(fd, 4096)
                 if not raw:
@@ -231,14 +243,15 @@ class DeviceSession:
         """Fence reports already queued in hidraw at a cancellation boundary.
 
         Bounded reads avoid starving the desktop. If a buffer cannot be drained,
-        stop this session rather than accepting uncertain presses after a stop.
+        restart this session rather than accepting uncertain presses after a stop.
         Ordinary reader callbacks may continue draining on the next loop tick.
         """
         if self.stop_requested.is_set():
             return
         for fd in self.fds:
             if not self.read_ready(fd):
-                self.fail(ProtocolError('Could not drain mouse input at the cancellation boundary'))
+                if not self.stop_requested.is_set():
+                    self.fail(SessionInterrupted('Could not drain mouse input at the cancellation boundary'))
                 break
 
     async def enqueue(self, kind, target):
@@ -502,8 +515,9 @@ class DeviceSession:
             model = getattr(self.device, 'model', 'mouse')
             if self.retryable:
                 # Expected while a wireless mouse is off or a mode is lost: one
-                # line per attempt, not a traceback every 5 seconds.
-                logger.warning('%s: session ended, will retry: %s', model, self.error)
+                # line per distinct failure, not a traceback or flood every retry.
+                log = logger.debug if self.quiet_retry_error == self.error else logger.warning
+                log('%s: session ended, will retry: %s', model, self.error)
             else:
                 logger.exception('%s: session failed', model)
         finally:
@@ -543,7 +557,8 @@ class DeviceSession:
                         await self.output.restore_keyboard()
                     except Exception as error:
                         self.cleanup_error('Keyboard map cleanup failed', error)
-            if self.lease is not None and self.lease.document is not None:
+            if (self.lease is not None and self.lease.document is not None
+                    and self.lease.document.get('status') != 'normal-mode-restored'):
                 try:
                     await self.hardware_call(self.lease.restore)
                 except Exception as error:

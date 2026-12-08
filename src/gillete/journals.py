@@ -82,12 +82,12 @@ def prune(directory, kind, keep=KEEP, finished_now=None):
                 or document.get('status') not in FINISHED):
             continue
         try:
-            candidates.append((path.stat().st_mtime_ns, path.name, path))
+            candidates.append((path.lstat().st_mtime_ns, path.name, path))
         except OSError:
             continue
     candidates.sort(reverse=True)
     removed = []
-    for _, _, path in candidates[keep:]:
+    for _, _, path in candidates[max(0, keep):]:
         try:
             path.unlink()
             removed.append(path)

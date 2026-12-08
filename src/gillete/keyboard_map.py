@@ -50,13 +50,20 @@ class KeyboardMap:
         return out.decode()
 
     async def keyboard(self):
-        matches = [k for k in json.loads(await self.hyprctl('-j', 'devices'))['keyboards'] if k['name'] == self.name]
+        try:
+            payload = json.loads(await self.hyprctl('-j', 'devices'))
+        except ValueError as error:
+            raise RuntimeError('Virtual keyboard setup: invalid hyprctl devices JSON') from error
+        matches = [k for k in payload['keyboards'] if k['name'] == self.name]
         if len(matches) > 1:
             raise RuntimeError('Ambiguous Gillete virtual keyboard')
         return matches[0] if matches else None
 
     async def global_source(self):
-        value = json.loads(await self.hyprctl('-j', 'getoption', 'input.kb_file'))
+        try:
+            value = json.loads(await self.hyprctl('-j', 'getoption', 'input.kb_file'))
+        except ValueError as error:
+            raise RuntimeError('Virtual keyboard setup: invalid hyprctl option JSON') from error
         if not isinstance(value.get('str'), str):
             raise RuntimeError('Could not inspect the inherited custom keyboard file')
         return '' if value['str'] == '[[EMPTY]]' else value['str']
@@ -108,7 +115,7 @@ class KeyboardMap:
         current = await self.keyboard()
         if (current is None or current['address'] != self.address or self.current_rules(current) != self.rules
                 or await self.global_source() != self.source_value):
-            raise RuntimeError('Virtual keyboard changed during keymap preparation')
+            raise KeyboardLost('Virtual keyboard changed during keymap preparation')
         self.directory = TemporaryDirectory(prefix='gillete-keymap-')
         self.path = Path(self.directory.name) / 'keyboard.xkb'
         try:

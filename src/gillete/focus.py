@@ -41,6 +41,7 @@ class ProfileCoordinator:
         # awaited by each session immediately before its readers start.
         self.emergency_ready = True
         self.confirm_emergency = None
+        self.on_engine_error = None
 
     @property
     def config(self) -> Configuration | None:
@@ -78,12 +79,24 @@ class ProfileCoordinator:
         if moved:
             self.move_revision = self.focus_revision
             self.focus_pending = True
+        failures = []
         async with self.lock:
             if moved:
-                for engine in self.engines.values():
-                    await engine.cancel()
+                for identity, engine in list(self.engines.items()):
+                    try:
+                        await engine.cancel()
+                    except Exception as error:
+                        failures.append((identity, error))
+        await self._report_failures('Focus change release failed: ', failures)
+
+    async def _report_failures(self, reason: str, failures: list[tuple[str, Exception]]):
+        if self.on_engine_error is None:
+            return
+        for identity, error in failures:
+            await self.on_engine_error(identity, reason, error)
 
     async def focus_changed(self, window: Window, *, revision=None):
+        failures = []
         async with self.lock:
             if revision is not None and revision < self.move_revision:
                 return False
@@ -93,33 +106,44 @@ class ProfileCoordinator:
                 self.focus_pending = True
             for identity, engine in list(self.engines.items()):
                 choice = self.selection(engine.model, window)
-                if choice != self.selected.get(identity):
-                    self.focus_pending = True
-                    await self.switch(identity, engine, choice)
-                elif boundary:
-                    # A pin controls selection, not permission to keep a game
-                    # turbo running after the user leaves its window.
-                    await engine.cancel()
+                try:
+                    if choice != self.selected.get(identity):
+                        self.focus_pending = True
+                        await self.switch(identity, engine, choice)
+                    elif boundary:
+                        # A pin controls selection, not permission to keep a game
+                        # turbo running after the user leaves its window.
+                        await engine.cancel()
+                except Exception as error:
+                    failures.append((identity, error))
             # Cancellation yields. A focus move may have invalidated this
             # result while another engine was releasing its outputs. A title
             # event alone still publishes the window; the watcher queries
             # again for the newer title.
             if revision is not None and revision < self.move_revision:
-                return False
-            self.window = window
-            self.available = True
-            self.focus_pending = False
-            return True
+                published = False
+            else:
+                self.window = window
+                self.available = True
+                self.focus_pending = False
+                published = True
+        await self._report_failures('Focus change release failed: ', failures)
+        return published
 
     async def unavailable(self):
         self.focus_revision += 1
         self.move_revision = self.focus_revision
         self.available = False
         self.focus_pending = True
+        failures = []
         async with self.lock:
             self.window = Window()
             for identity, engine in list(self.engines.items()):
-                await self.switch(identity, engine, self.selection(engine.model, self.window))
+                try:
+                    await self.switch(identity, engine, self.selection(engine.model, self.window))
+                except Exception as error:
+                    failures.append((identity, error))
+        await self._report_failures('Focus loss release failed: ', failures)
 
     async def reload(self, prepared: PreparedConfig) -> dict[str, Exception]:
         """Publish a configuration prepared (and validated) off the loop.

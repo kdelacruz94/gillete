@@ -33,6 +33,8 @@ from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 
 SEAT_GRACE_SECONDS = 15
 MODE_RECOVERY_BACKOFF = 30
+RETRY_BASE_SECONDS = 5
+RETRY_MAX_SECONDS = 30
 # How long a disable request waits for the session's cleanup before replying.
 # The cleanup itself keeps running under the supervisor.
 DISABLE_REPLY_SECONDS = 10
@@ -93,6 +95,8 @@ class Daemon:
         self.tasks = {}
         self.errors = {}
         self.retry_at = {}
+        self.retry_counts = {}
+        self.last_retry_log = {}
         # Leftover driver-mode recovery per discovered device, keyed by (model,
         # product, USB path): the journal-directory state last scanned, lease
         # names already checked, and the last failure with its retry time.
@@ -125,6 +129,7 @@ class Daemon:
         self.emergency_retry = EMERGENCY_RETRY_SECONDS
         self.coordinator.emergency_ready = False
         self.coordinator.confirm_emergency = self.confirm_emergency
+        self.coordinator.on_engine_error = self.engine_failed
         # Serializes every read-through-publication of the configuration
         # (file reloads and profile pins), so the later one is in effect.
         # Sessions take the same lock to attach.
@@ -175,6 +180,11 @@ class Daemon:
             session = next((s for s in self.sessions.values()
                             if getattr(getattr(s, 'device', None), 'identity', None) == identity), None)
             await self.stop_session(session, identity, 'Could not apply the new profile configuration: ', error)
+
+    async def engine_failed(self, identity, reason, error):
+        session = next((s for s in self.sessions.values()
+                        if getattr(getattr(s, 'device', None), 'identity', None) == identity), None)
+        await self.stop_session(session, identity, reason, error)
 
     async def stop_session(self, session, identity, reason, error):
         """Stop one mouse fail-closed with the error, and detach its engine."""
@@ -248,6 +258,7 @@ class Daemon:
             # just published, so it does not parse it again.
             self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
             await self.publish(prepared)
+            self.config_error = ''
 
     def status(self):
         now = time.monotonic()
@@ -274,10 +285,14 @@ class Daemon:
                 'emergency_shortcut_restart_required': bool(emergency and config
                                                             and self.emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
-                'owned_leases': sorted(str(s.lease.path) for s in self.sessions.values() if getattr(s, 'lease', None)),
+                'owned_leases': sorted(str(s.lease.path) for m, s in self.sessions.items()
+                                       if getattr(s, 'lease', None) and not (m in self.tasks and self.tasks[m].done())),
                 'devices': {model: {'requested': model in self.requested,
-                                    'active': bool(self.sessions.get(model) and self.sessions[model].ready),
-                                    'profile': self.sessions[model].engine.profile.id if self.sessions.get(model) and self.sessions[model].engine else None,
+                                    'active': bool(self.sessions.get(model) and self.sessions[model].ready
+                                                   and not (model in self.tasks and self.tasks[model].done())),
+                                    'profile': (self.sessions[model].engine.profile.id
+                                                if self.sessions.get(model) and self.sessions[model].engine
+                                                and not (model in self.tasks and self.tasks[model].done()) else None),
                                     'error': self.errors.get(model, ''),
                                     'mode_recovery_error': next((r['error'] for k, r in self.mode_recovery.items()
                                                                  if k[0] == model and r.get('error')), ''),
@@ -334,15 +349,17 @@ class Daemon:
         """
         failures = []
         async with self.coordinator.lock:
-            for engine in list(self.coordinator.engines.values()):
+            for identity, engine in list(self.coordinator.engines.items()):
+                model = getattr(engine, 'model', identity)
                 try:
                     await engine.cancel(preserve_pointer=False)
                 except Exception as error:
-                    failures.append((engine.model, str(error) or type(error).__name__))
+                    failures.append((model, str(error) or type(error).__name__))
                     continue
                 # Never report success while the ledger still holds a key.
-                if held := sorted({code for codes in engine.ledger.owners.values() for code in codes}):
-                    failures.append((engine.model, 'Still holding ' + ', '.join(map(key_label, held))))
+                ledger = getattr(engine, 'ledger', None)
+                if ledger is not None and (held := sorted({code for codes in ledger.owners.values() for code in codes})):
+                    failures.append((model, 'Still holding ' + ', '.join(map(key_label, held))))
         for model, reason in failures:
             # Closing the session's virtual device makes the kernel release
             # whatever this engine could not.
@@ -445,12 +462,18 @@ class Daemon:
             if (self.shutdown.is_set() or self.suspended or not self.sleep_monitor_ready
                     or not self.coordinator.available or self.coordinator.focus_pending):
                 raise DesktopNotReady('Desktop monitoring changed while enabling the mouse; try again when ready')
+            if model in self.tasks and self.tasks[model].done():
+                await self.collect_session(model, self.tasks[model])
             self.requested.add(model)
             self.errors.pop(model, None)
             self.retry_at[model] = 0
+            self.retry_counts.pop(model, None)
+            self.last_retry_log.pop(model, None)
         elif command == 'disable':
             self.startup_pending.discard(model)
             self.requested.discard(model)
+            self.retry_counts.pop(model, None)
+            self.last_retry_log.pop(model, None)
             if model in self.sessions:
                 self.sessions[model].stop_requested.set()
                 try:
@@ -487,8 +510,11 @@ class Daemon:
                 result = {'ok': True, 'result': await self.command(json.loads(line))}
             except Exception as error:
                 result = {'ok': False, 'error': str(error)}
-            writer.write((json.dumps(result) + '\n').encode())
-            await writer.drain()
+            try:
+                writer.write((json.dumps(result) + '\n').encode())
+                await writer.drain()
+            except OSError:
+                pass
         finally:
             writer.close()
             try:
@@ -540,49 +566,76 @@ class Daemon:
             await self.supervise_once()
             await asyncio.sleep(.5)
 
+    def reset_retry(self, model=None):
+        models = (model,) if model is not None else tuple(set(self.retry_counts) | set(self.retry_at) | set(self.last_retry_log))
+        for item in models:
+            self.retry_counts.pop(item, None)
+            self.last_retry_log.pop(item, None)
+            self.retry_at[item] = 0
+
+    async def collect_session(self, model, task):
+        if self.tasks.get(model) is not task:
+            return
+        session = self.sessions.pop(model)
+        self.tasks.pop(model)
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            session.error, session.retryable = 'Mouse session was cancelled', False
+        except Exception as error:
+            # An exception escaping run() has no verified cleanup outcome.
+            session.error, session.retryable = str(error) or type(error).__name__, False
+            logger.error('%s: session escaped its cleanup', model, exc_info=error)
+        if session.error:
+            self.errors[model] = session.error
+            if session.retryable and getattr(session, 'retry_reason', '') == 'keymap':
+                if self.keymap_retry_exhausted(model):
+                    session.retryable = False
+                    self.errors[model] += (f' (repeated {KEYMAP_RETRY_LIMIT} times in '
+                                           f'{KEYMAP_RETRY_SECONDS // 60} minutes)')
+                    self.requested.discard(model)
+                else:
+                    # A Hyprland reload also clears the binds: put the
+                    # stop chord back now (the rebuilt session confirms
+                    # it again before reading input).
+                    await self.recheck_emergency()
+            elif (not session.retryable and getattr(session, 'seat_sensitive', False)
+                    and await self.seat_interrupted()):
+                self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
+            elif not session.retryable:
+                self.requested.discard(model)
+            if model not in self.requested:
+                self.retry_counts.pop(model, None)
+                self.last_retry_log.pop(model, None)
+                logger.info('%s: session dropped: %s', model, self.errors[model])
+            elif session.retryable:
+                count = self.retry_counts.get(model, 0) + 1
+                self.retry_counts[model] = count
+                delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (count - 1))
+                self.retry_at[model] = time.monotonic() + delay
+                log = logger.debug if self.last_retry_log.get(model) == self.errors[model] else logger.info
+                self.last_retry_log[model] = self.errors[model]
+                log('%s: session will retry in %d s: %s', model, delay, self.errors[model])
+            else:
+                self.retry_counts.pop(model, None)
+                self.last_retry_log.pop(model, None)
+                self.retry_at[model] = time.monotonic() + RETRY_BASE_SECONDS
+                logger.info('%s: session paused: %s', model, self.errors[model])
+        else:
+            self.retry_counts.pop(model, None)
+            self.last_retry_log.pop(model, None)
+            self.retry_at[model] = 0
+            logger.info('%s: session stopped', model)
+
     async def supervise_once(self):
         await self.start_preferences()
         for model, task in list(self.tasks.items()):
             if self.sessions[model].ready:
                 self.errors.pop(model, None)
+                self.retry_counts.pop(model, None)
+                self.last_retry_log.pop(model, None)
             if task.done():
-                session = self.sessions.pop(model)
-                self.tasks.pop(model)
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    session.error, session.retryable = 'Mouse session was cancelled', False
-                except Exception as error:
-                    # An exception escaping run() has no verified cleanup outcome.
-                    session.error, session.retryable = str(error) or type(error).__name__, False
-                    logger.error('%s: session escaped its cleanup', model, exc_info=error)
-                if session.error:
-                    self.errors[model] = session.error
-                    if session.retryable and getattr(session, 'retry_reason', '') == 'keymap':
-                        if self.keymap_retry_exhausted(model):
-                            session.retryable = False
-                            self.errors[model] += (f' (repeated {KEYMAP_RETRY_LIMIT} times in '
-                                                   f'{KEYMAP_RETRY_SECONDS // 60} minutes)')
-                            self.requested.discard(model)
-                        else:
-                            # A Hyprland reload also clears the binds: put the
-                            # stop chord back now (the rebuilt session confirms
-                            # it again before reading input).
-                            await self.recheck_emergency()
-                    elif (not session.retryable and getattr(session, 'seat_sensitive', False)
-                            and await self.seat_interrupted()):
-                        self.errors[model] = 'Paused while the desktop session was inactive: ' + session.error
-                    elif not session.retryable:
-                        self.requested.discard(model)
-                    if model not in self.requested:
-                        logger.info('%s: session dropped: %s', model, self.errors[model])
-                    elif session.retryable:
-                        logger.info('%s: session will retry in 5 s: %s', model, self.errors[model])
-                    else:
-                        logger.info('%s: session paused: %s', model, self.errors[model])
-                else:
-                    logger.info('%s: session stopped', model)
-                self.retry_at[model] = time.monotonic() + 5
+                await self.collect_session(model, task)
         devices = discover()
         await self.recover_modes(devices)
         if not self.coordinator.available:
@@ -605,9 +658,11 @@ class Daemon:
             session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(),
                                                               self.request_pin, trace_controls=self.trace_controls,
                                                               seat_active=lambda: self.seat_active)
+            session.quiet_retry_error = self.last_retry_log.get(model, '')
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
-            logger.info('%s: session starting', model)
+            log = logger.debug if model in self.last_retry_log else logger.info
+            log('%s: session starting', model)
 
     def keymap_retry_exhausted(self, model):
         """Record a keymap retry; True on the limit-th within the window."""
@@ -650,6 +705,8 @@ class Daemon:
             raise ConfigurationError('Configuration exceeds size limit')
         data, digest = await asyncio.to_thread(self.read_profile_file)
         if digest == self.config_digest:
+            if self.coordinator.prepared is not None:
+                self.config_error = ''
             return None
         self.config_digest = digest
         if data is None:
@@ -695,6 +752,7 @@ class Daemon:
         for key in set(self.mode_recovery) - keys:
             # A replugged mouse is checked again from scratch.
             self.clear_mode_error(self.mode_recovery.pop(key), key[0])
+            self.reset_retry(key[0])
 
     def clear_mode_error(self, record, model):
         message = record.pop('error', None)
@@ -749,13 +807,12 @@ class Daemon:
                     self.sleep_monitor_ready = True
                 if text == b'boolean true':
                     self.suspended = True
-                    async with self.coordinator.lock:
-                        for engine in self.coordinator.engines.values():
-                            await engine.cancel(preserve_pointer=False)
+                    await self.release_engines('Suspend release failed: ')
                     for session in self.sessions.values():
                         session.stop_requested.set()
                 elif text == b'boolean false':
                     self.suspended = False
+                    self.reset_retry()
             raise RuntimeError('Suspend monitor disconnected')
         finally:
             self.sleep_monitor_ready = False
@@ -807,11 +864,11 @@ class Daemon:
             if not active:
                 # Same as a suspend: release held output now, then end the
                 # sessions without forgetting which mice were requested.
-                async with self.coordinator.lock:
-                    for engine in self.coordinator.engines.values():
-                        await engine.cancel(preserve_pointer=False)
+                await self.release_engines('Seat change release failed: ')
                 for session in self.sessions.values():
                     session.stop_requested.set()
+            else:
+                self.reset_retry()
 
     async def seat_interrupted(self):
         """True when a failure may have come from the session going inactive."""

@@ -41,7 +41,7 @@ def decode_wired(model, interface, raw):
 
 def mapped(usages, mapping, model):
     if set(usages) - mapping.keys():
-        raise ProtocolError('Unrecognized button report in driver mode')
+        raise UnexpectedInput('Unrecognized button report in driver mode')
     controls = frozenset(mapping[u] for u in usages)
     if model == MODELS[0] and controls & V3_ONLY:
         raise ProtocolError('V3-only control appeared on the V2')

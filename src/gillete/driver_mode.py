@@ -5,7 +5,7 @@ from pathlib import Path
 from .hardware import read_journal
 from .journals import finished
 from .onboard import durable_json
-from .protocol import Command, ProtocolError
+from .protocol import Command, DeviceUnavailable, ProtocolError
 
 
 class ModeLease:
@@ -43,9 +43,14 @@ class ModeLease:
         try:
             self.set_mode(b'\x03\0')
             self.record('driver-mode-active')
-        except BaseException:
+        except BaseException as primary:
             # Even an acknowledgment timeout may follow a successful mode SET.
-            self.restore()
+            try:
+                self.restore()
+            except Exception as rollback_error:
+                if isinstance(primary, ProtocolError) and not isinstance(primary, DeviceUnavailable):
+                    raise ProtocolError(f'{primary}; mode rollback failed: {rollback_error}') from primary
+                raise
             raise
 
     def restore(self):

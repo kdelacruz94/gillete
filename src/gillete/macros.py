@@ -125,7 +125,8 @@ class MacroRunner:
             try:
                 await task
             except asyncio.CancelledError:
-                pass
+                if not task.done():
+                    raise
             except Exception:
                 # The done callback records failures; still release this job's keys.
                 pass

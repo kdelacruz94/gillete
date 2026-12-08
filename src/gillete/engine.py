@@ -44,8 +44,9 @@ class Engine:
     def shifted(self) -> bool:
         return self.shift_latched or bool(self.shift_holders)
 
-    def owner(self, control: str) -> str:
-        return f"{self.instance}:{self.generation}:{control}"
+    def owner(self, control: str, *, shifted: bool | None = None, kind: str = 'press') -> str:
+        layer = 's' if (self.shifted if shifted is None else shifted) else 'n'
+        return f"{self.instance}:{self.generation}:{layer}:{kind}:{control}"
 
     def resolve(self, control: str, shifted: bool | None = None) -> Action:
         shifted = self.shifted if shifted is None else shifted
@@ -60,10 +61,12 @@ class Engine:
             return True
         if control in self.pressed:
             return self.pressed[control].action.kind != "passthrough"
-        action = self.resolve(control)
-        owner = self.owner(control)
+        shifted = self.shifted
+        action = self.resolve(control, shifted)
+        owner_kind = 'macro' if action.kind in {'macro', 'turbo'} else 'press'
+        owner = self.owner(control, shifted=shifted, kind=owner_kind)
         native_pointer = {'left_click': 'BTN_LEFT', 'right_click': 'BTN_RIGHT', 'wheel_click': 'BTN_MIDDLE'}
-        preserve_pointer = (self.profile.resolve(self.model, control, self.shifted).kind == 'passthrough'
+        preserve_pointer = (self.profile.resolve(self.model, control, shifted).kind == 'passthrough'
                             and action.kind == 'keys' and action.keys == (native_pointer.get(control),))
         self.pressed[control] = Press(action, owner, preserve_pointer)
         if action.kind == "keys":
