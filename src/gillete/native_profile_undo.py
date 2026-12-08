@@ -3,7 +3,7 @@
 from copy import deepcopy
 
 from . import native_profile_transaction as tx
-from .onboard import Location, Programmer
+from .onboard import Location, Programmer, macro_references
 from .protocol import ProtocolError
 
 
@@ -22,9 +22,8 @@ def restore_affected(io, document, path):
     old_catalog = set(document['catalog_before']['ids'])
     current_ids = set(inventory['ids'])
     old = tx.originals(document['before'])
-    needed = {int.from_bytes(old[w][5:7], 'big') for w, target in preview.bindings.items()
-              if old[w][3:] != target and old[w][3] in (3, 4, 5, 15)
-              and int.from_bytes(old[w][5:7], 'big') in old_catalog}
+    groups = {(w.bank, w.control) for w, target in preview.bindings.items() if old[w][3:] != target}
+    needed = macro_references(old[w][3:] for w in old if (w.bank, w.control) in groups) & old_catalog
     if not needed <= current_ids:
         raise ProtocolError('An original macro dependency is missing; no mappings were restored')
     dependencies = [e for e in document.get('library_before', []) if e['id'] in needed]

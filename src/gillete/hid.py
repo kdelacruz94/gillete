@@ -35,7 +35,8 @@ def device_io():
     except OSError as error:
         if isinstance(error, TimeoutError) or error.errno in {
                 errno.ENOENT, errno.ENODEV, errno.ENXIO, errno.EIO, errno.ETIMEDOUT,
-                errno.EPIPE, errno.ENOTCONN, errno.ESHUTDOWN}:
+                errno.EPIPE, errno.ENOTCONN, errno.ESHUTDOWN, errno.EPROTO,
+                errno.EILSEQ, errno.EOVERFLOW}:
             raise DeviceUnavailable(f'Mouse transport unavailable: {error}') from error
         raise
 
@@ -49,14 +50,41 @@ def feature_ioctl(number: int, length: int = 91) -> int:
 
 
 class ReadOnlyHID:
-    def __init__(self, path: str, expected_product: int):
+    def __init__(self, path: str, expected_product: int, *, expected_usb_path: str | None = None,
+                 expected_interface: str | None = None):
         self.path = path
         self.product = expected_product
+        self.expected_usb_path = expected_usb_path
+        self.expected_interface = expected_interface
         self.fd: int | None = None
         self.reply_health = {'exchanges': 0, 'get_reports': 0, 'malformed_reports': 0,
                              'exchanges_with_malformed_reports': 0, 'setting_commands': 0}
         self.last_reply = None
         self.bad_report_observer = None  # Opt-in private diagnostics; no default raw-payload retention.
+
+    def _verify_fd_route(self):
+        if self.expected_usb_path is None and self.expected_interface is None:
+            return
+        sys_char = Path('/sys/dev/char')
+        if not sys_char.is_dir():
+            return
+        st = os.fstat(self.fd)
+        device_link = sys_char / f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}' / 'device'
+        try:
+            hid_dev = device_link.resolve(strict=True)
+        except OSError as error:
+            raise DeviceUnavailable(f'Mouse transport unavailable: {error}') from error
+        if self.expected_usb_path is not None:
+            try:
+                usb = Path(self.expected_usb_path).resolve(strict=True)
+            except OSError as error:
+                raise DeviceUnavailable(f'Mouse transport unavailable: {error}') from error
+            if not hid_dev.is_relative_to(usb):
+                raise ProtocolError('Device USB route changed before opening')
+        if self.expected_interface is not None:
+            interface = next((p for p in (hid_dev, *hid_dev.parents) if (p / 'bInterfaceNumber').is_file()), None)
+            if interface is None or (interface / 'bInterfaceNumber').read_text().strip() != self.expected_interface:
+                raise ProtocolError('Device interface changed before opening')
 
     def __enter__(self):
         if self.product not in (0x00B4, 0x00E7, 0x00E8):
@@ -73,6 +101,7 @@ class ReadOnlyHID:
             bus, vendor, product = struct.unpack("IHH", raw)
             if bus != 3 or vendor != 0x1532 or product != self.product:
                 raise ProtocolError("Device identity changed before opening")
+            self._verify_fd_route()
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
@@ -197,10 +226,10 @@ def snapshot_device(device) -> dict:
     V3 banks 0..5 accept binding reads on the observed receiver. Acceptance of
     reads does not establish independent storage or that writes are safe.
     """
-    if device.product_id not in CONFIG_INTERFACE:
+    if device.product_id not in READ_CONFIG_INTERFACE:
         raise ProtocolError("Configuration interface not yet verified for this transport")
     nodes = [i for i in device.interfaces if i["kind"] == "hidraw"
-             and i["number"] == CONFIG_INTERFACE[device.product_id]]
+             and i["number"] == READ_CONFIG_INTERFACE[device.product_id]]
     if len(nodes) != 1:
         raise ProtocolError("Configuration interface is missing or ambiguous")
     result = inspect_device(nodes[0]["path"], device.product_id)

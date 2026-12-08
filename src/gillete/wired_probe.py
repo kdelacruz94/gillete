@@ -17,7 +17,7 @@ from .firmware_probe import Probe
 from .hid import ReadOnlyHID
 from .model import MODELS
 from .onboard import durable_json
-from .protocol import Command, ProtocolError
+from .protocol import Command, DeviceUnavailable, ProtocolError
 from .settings import SPECS, validate_value
 
 
@@ -59,6 +59,8 @@ class WiredQueryHID(ReadOnlyHID):
     def __enter__(self):
         try:
             return super().__enter__()
+        except DeviceUnavailable:
+            raise
         except ProtocolError as error:
             raise RouteIdentityChanged(str(error)) from error
 

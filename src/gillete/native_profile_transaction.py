@@ -44,8 +44,9 @@ def require_recovery_space(document):
 
 
 def referenced_ids(before):
-    return sorted({int.from_bytes(raw[5:7], 'big') for entry in before['all_records']
-                   if (raw := bytes.fromhex(entry['raw']))[3] in (3, 4, 5, 15)})
+    return sorted({identifier for entry in before['all_records']
+                   if (raw := bytes.fromhex(entry['raw']))[3] in (3, 4, 5, 15)
+                   and (identifier := int.from_bytes(raw[5:7], 'big')) <= 0x7FFF})
 
 
 def originals(before):
@@ -218,7 +219,7 @@ def validate_recovery(document, path=None):
         if path is not None:
             child = Path(path).with_name('profile-binding-recovery.json')
             if child.exists():  # The parent is written first when a save is armed.
-                stored = read_journal(child)
+                stored = read_journal(child, nofollow=True)
                 if any(stored.get(k) != v for k, v in recovery(document, preview).items()):
                     raise ValueError('Binding recovery differs from parent profile originals')
         return preview
@@ -336,7 +337,9 @@ def apply(io, prepared, path, *, stopped=lambda: False):
     preview = validate_strict(prepared)
     require_recovery_space(prepared)
     require_reversible(prepared, preview)
-    if prepared.get('status') != 'prepared-read-only' or path.exists() or path.with_name('profile-bindings.json').exists():
+    if (prepared.get('status') != 'prepared-read-only' or path.exists()
+            or path.with_name('profile-bindings.json').exists()
+            or path.with_name('profile-binding-recovery.json').exists()):
         raise ProtocolError('Fresh profile preparation/journal required')
     if probe.normalized(probe.snapshot(state.ReadBudget(io, stopped))) != probe.normalized(prepared['before']):
         raise ProtocolError('Mouse changed since profile preparation')

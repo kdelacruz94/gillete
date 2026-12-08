@@ -45,11 +45,14 @@ class Controls:
                 self.io._exchange(Command(category, setter, before))
                 if self.read(category, getter, query) != before:
                     raise ProtocolError('Setting rollback readback mismatch')
+            except BaseException as error:
+                raise ProtocolError(f'Setting recovery required: {path}') from error
+            try:
                 document['status'] = 'rolled-back-readback-verified'
                 durable_json(path, document)
                 finished(path, document)
-            except BaseException as error:
-                raise ProtocolError(f'Setting recovery required: {path}') from error
+            except OSError:
+                pass  # The prepared journal already holds every original byte.
             raise
 
     def dpi(self, direction):
@@ -87,7 +90,10 @@ def restore_setting(io, path, document):
         raise ProtocolError('Unsupported device-setting recovery')
     if document.get('serial') != io.device_serial() or document.get('product') != io.product:
         raise ProtocolError('Setting journal belongs to another mouse')
-    before, query = bytes.fromhex(document['before']), bytes.fromhex(document['query'])
+    try:
+        before, query = bytes.fromhex(document['before']), bytes.fromhex(document['query'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProtocolError('Malformed device-setting recovery values') from error
     if signature[0] == 4:
         Stages.decode(before, io.product)
         if query != b'\1' + bytes(37):

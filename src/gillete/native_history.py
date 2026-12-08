@@ -26,16 +26,24 @@ def scan(directory, identity, *, stopped=lambda: False):
         if stopped(): raise InterruptedError('Native save-history review stopped')
         if time.monotonic() >= deadline:
             raise ProtocolError('Native save-history review exceeded its time limit')
-        if path.parent.is_symlink() or path.is_symlink():
-            raise ProtocolError('Native save-history links cannot establish managed-object ownership')
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ProtocolError('Native save history must contain regular receipt files')
-            with os.fdopen(descriptor, 'rb', closefd=False) as stream:
-                raw = stream.read(tx.MAX_JOURNAL_BYTES + 1)
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            raise ProtocolError('Native save-history links cannot establish managed-object ownership') from error
+        try:
+            try:
+                descriptor = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as error:
+                raise ProtocolError('Native save-history links cannot establish managed-object ownership') from error
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ProtocolError('Native save history must contain regular receipt files')
+                with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+                    raw = stream.read(tx.MAX_JOURNAL_BYTES + 1)
+            finally:
+                os.close(descriptor)
         finally:
-            os.close(descriptor)
+            os.close(dir_fd)
         if len(raw) > tx.MAX_JOURNAL_BYTES:
             raise ProtocolError('Oversized native save receipt; storage cleanup is blocked')
         try: document = json.loads(raw)

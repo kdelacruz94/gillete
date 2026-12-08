@@ -56,19 +56,32 @@ class SessionHID(ModeCaptureHID):
 
     def _exchange(self, command):
         if command.operation < 0x80:
-            candidates = []
-            for path in self.state.glob('mode-*.json'):
-                try:
-                    document = read_journal(path)
-                except FileNotFoundError:
-                    continue  # Pruned by another process since the glob; pruning only takes finished leases.
-                if (document.get('kind') == 'driver-mode' and document.get('product') == wired.PRODUCT
-                        and document.get('serial') == self.expected_serial
-                        and document.get('status') in ('prepared', 'driver-mode-active')):
-                    candidates.append(path)
-            if len(candidates) != 1:
-                raise ProtocolError('Exactly one active owned wired mode journal is required')
-            if self.claimed_journal is not None and candidates[0].resolve() != self.claimed_journal.resolve():
-                raise ProtocolError('Requested wired journal is not the active owned lease')
-            self.journal = candidates[0]
+            from .journals import _read as read_safe_journal
+            if self.claimed_journal is not None:
+                document = read_safe_journal(self.claimed_journal)
+                if (document is None or document.get('kind') != 'driver-mode'
+                        or document.get('product') != wired.PRODUCT
+                        or document.get('serial') != self.expected_serial
+                        or document.get('status') not in ('prepared', 'driver-mode-active')):
+                    raise ProtocolError('Requested wired journal is not the active owned lease')
+                self.journal = self.claimed_journal
+            else:
+                candidates = []
+                for path in self.state.glob('mode-*.json'):
+                    try:
+                        document = read_journal(path)
+                    except FileNotFoundError:
+                        continue  # Pruned since the glob; pruning only takes finished leases.
+                    except (OSError, ValueError, ProtocolError):
+                        continue  # Ignore unreadable or malformed sibling journals.
+                    if (document.get('kind') == 'driver-mode' and document.get('product') == wired.PRODUCT
+                            and document.get('serial') == self.expected_serial
+                            and document.get('status') in ('prepared', 'driver-mode-active')):
+                        candidates.append(path)
+                if command.payload == b'\0\0' and candidates:
+                    self.journal = sorted(candidates)[0]
+                elif len(candidates) != 1:
+                    raise ProtocolError('Exactly one active owned wired mode journal is required')
+                else:
+                    self.journal = candidates[0]
         return super()._exchange(command)

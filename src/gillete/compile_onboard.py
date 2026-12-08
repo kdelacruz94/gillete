@@ -49,8 +49,9 @@ def describe_function(function: bytes) -> str:
     if kind == 2 and size in (1, 2) and not (c or d or e):
         key = next((key for key, usage in USAGES.items() if usage == b), None)
         if key:
-            modifiers = [key for key, bit in MODIFIERS.items() if a & (1 << bit)]
-            return "+".join(friendly_key(k) for k in [*modifiers, key])
+            modifiers = [name for name, bit in MODIFIERS.items() if a & (1 << bit)]
+            parts = list(dict.fromkeys([*modifiers, key]))
+            return "+".join(friendly_key(k) for k in parts)
     if function == bytes((0x0C, 1, a, 0, 0, 0, 0)) and a in (1, 0x39):
         return "HyperShift (hold)"
     if kind == 1 and size == 1 and not (b or c or d or e):

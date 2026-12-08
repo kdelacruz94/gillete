@@ -9,7 +9,7 @@ from uuid import uuid4
 from .mapping_view import MODEL_NAMES
 from .model import Action, ConfigurationError, MODELS, Profile, object_fields
 from .onboard import durable_json
-from .profiles import Configuration, ProfileStore, Rule
+from .profiles import Configuration, ProfileStore, Rule, read_capped_bytes
 from .shortcuts import describe
 
 # Imported actions of these kinds type keys, scroll, run macros, launch
@@ -131,14 +131,18 @@ def parse_bundle(data):
 
 
 def read_bundle(path):
-    with path.open('rb') as file:
-        raw = file.read(ProfileStore.MAX_BYTES + 1)
-    if len(raw) > ProfileStore.MAX_BYTES:
-        raise ConfigurationError('Profile file is too large')
+    try:
+        raw = read_capped_bytes(path, ProfileStore.MAX_BYTES)
+    except ConfigurationError as error:
+        if 'size limit' in str(error):
+            raise ConfigurationError('Profile file is too large') from error
+        raise
     try:
         return parse_bundle(json.loads(raw))
     except RecursionError as error:
         raise ConfigurationError('Profile file is nested too deeply') from error
+    except (UnicodeError, ValueError, TypeError) as error:
+        raise ConfigurationError(f'Cannot load profile file: {error}') from error
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 from types import MappingProxyType
@@ -152,8 +153,12 @@ class Configuration:
         defaults, pinned = fields.get("defaults", {}), fields.get("pinned", {})
         if not isinstance(defaults, dict) or not isinstance(pinned, dict):
             raise ConfigurationError("Defaults/pins must be objects")
+        try:
+            parsed_rules = [Rule(**object_fields(r, set(Rule.__dataclass_fields__), "rule")) for r in rules]
+        except TypeError as error:
+            raise ConfigurationError(f"Malformed rule: {error}") from error
         result = cls({p.id: p for p in parsed}, defaults, pinned,
-                     [Rule(**object_fields(r, set(Rule.__dataclass_fields__), "rule")) for r in rules],
+                     parsed_rules,
                      fields.get("revision", 0), fields.get("startup_models", []),
                      StopShortcut.parse(fields.get('emergency_shortcut', DEFAULT_STOP)).label)
         result.validate()
@@ -199,18 +204,25 @@ def parse_prepared(data: bytes, source: Path | str = "profile file") -> Prepared
 
 
 def default_path() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "gillete/profiles.json"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")) / "gillete/profiles.json"
 
 
 MAX_BYTES = 4 * 1024 * 1024
 
 
 def read_capped_bytes(path: Path, limit: int = MAX_BYTES) -> bytes:
-    """Read a profile file, refusing an oversized one before reading it all."""
-    with Path(path).open("rb") as file:
-        if os.fstat(file.fileno()).st_size > limit:
+    """Read a profile file, refusing non-regular or oversized files before reading it all."""
+    descriptor = os.open(Path(path), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigurationError("Profile file must be a regular file")
+        if info.st_size > limit:
             raise ConfigurationError("Configuration exceeds size limit")
-        data = file.read(limit + 1)
+        with os.fdopen(descriptor, "rb", closefd=False) as file:
+            data = file.read(limit + 1)
+    finally:
+        os.close(descriptor)
     if len(data) > limit:
         raise ConfigurationError("Configuration exceeds size limit")
     return data
@@ -241,7 +253,7 @@ class ProfileStore:
     @contextmanager
     def _lock(self, timeout: float | None = None):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as lock:
             if timeout is None:
                 fcntl.flock(lock, fcntl.LOCK_EX)

@@ -86,16 +86,15 @@ def recover_leases(state: Path, product, open_transport, skip=()):
     mode first and writes normal mode only if the mouse is in driver mode. No
     binding journal is restored. Returns the lease names it opened the mouse for.
     """
+    from .journals import _read as read_safe_journal
     skip = {Path(p).name for p in skip}
     examined = []
     for path in sorted(Path(state).glob('mode-*.json')):
         if path.name in skip:
             continue
-        try:
-            document = read_journal(path)
-        except FileNotFoundError:
-            continue  # Pruned since the glob; pruning only removes finished leases.
-        if (document.get('kind') != 'driver-mode' or document.get('status') not in UNFINISHED
+        document = read_safe_journal(path)
+        if (document is None or document.get('kind') != 'driver-mode'
+                or document.get('status') not in UNFINISHED
                 or document.get('product') != product):
             continue
         with open_transport() as io:

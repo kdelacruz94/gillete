@@ -15,7 +15,7 @@ class EditorInstance(QObject):
 
     def __init__(self, config_path, parent=None, runtime=None):
         super().__init__(parent)
-        root = runtime or Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
+        root = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
         directory = root / 'gillete'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:

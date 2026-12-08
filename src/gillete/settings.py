@@ -5,7 +5,10 @@ selection is a one-based ordinal, independent of each record's identifier.
 Original opaque fields are retained. Coupled DPI values are recovered together.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
+import os
 from pathlib import Path
 
 from .onboard import durable_json
@@ -186,6 +189,14 @@ class SettingsTransaction:
         if self.read(values) != values:
             raise ProtocolError('Device settings readback mismatch')
 
+    @contextmanager
+    def _lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
     def record(self, document, status):
         from .journals import finished
         document['status'] = status
@@ -199,40 +210,48 @@ class SettingsTransaction:
         self.validate(proposed.after)
         if proposed.before.keys() != proposed.after.keys():
             raise ProtocolError('Settings plan fields differ')
-        if self.path.exists():
-            raise ProtocolError('Settings journal already exists; use a new path')
-        self.guard()
-        if self.read(proposed.before) != proposed.before:
-            raise ProtocolError('Mouse settings changed after inspection; prepare a new preview')
-        document = {'version': 1, 'kind': 'device-settings', 'product': self.io.product,
-                    'serial': self.serial, 'active_profile': self.active_profile,
-                    'power_cycle_verified': False, 'status': 'prepared',
-                    'before': {k: v.hex() for k, v in proposed.before.items()},
-                    'after': {k: v.hex() for k, v in proposed.after.items()},
-                    **({'owner': self.owner} if self.owner else {})}
-        durable_json(self.path, document)
-        try:
-            selected = set(proposed.changes)
-            if 'stages' in selected:
-                selected.add('dpi')
-            self.write(proposed.after, selected)
-            self.record(document, 'applied-readback-verified')
-        except BaseException as original:
+        with self._lock():
+            if self.path.exists():
+                raise ProtocolError('Settings journal already exists; use a new path')
+            self.guard()
+            if self.read(proposed.before) != proposed.before:
+                raise ProtocolError('Mouse settings changed after inspection; prepare a new preview')
+            document = {'version': 1, 'kind': 'device-settings', 'product': self.io.product,
+                        'serial': self.serial, 'active_profile': self.active_profile,
+                        'power_cycle_verified': False, 'status': 'prepared',
+                        'before': {k: v.hex() for k, v in proposed.before.items()},
+                        'after': {k: v.hex() for k, v in proposed.after.items()},
+                        **({'owner': self.owner} if self.owner else {})}
+            durable_json(self.path, document)
             try:
-                self.guard()
-                self.write(proposed.before)
-            except BaseException as recovery:
-                raise ProtocolError(f'Settings recovery required: {self.path}') from recovery
-            try:
-                self.record(document, 'rolled-back-readback-verified')
-            except OSError:
-                # The prepared journal already holds every original byte.
-                pass
-            raise original
-        return document
+                selected = set(proposed.changes)
+                if 'stages' in selected:
+                    selected.add('dpi')
+                self.write(proposed.after, selected)
+                self.record(document, 'applied-readback-verified')
+            except BaseException as original:
+                try:
+                    self.guard()
+                    self.write(proposed.before)
+                except BaseException as recovery:
+                    try:
+                        document['status'] = 'restore-required'
+                        document['restore_failure'] = str(recovery)
+                        durable_json(self.path, document)
+                    except OSError:
+                        pass
+                    raise ProtocolError(f'Settings recovery required: {self.path}') from recovery
+                try:
+                    self.record(document, 'rolled-back-readback-verified')
+                except OSError:
+                    # The prepared journal already holds every original byte.
+                    pass
+                raise original
+            return document
 
     def restore(self, document):
-        if (document.get('version') != 1 or document.get('kind') != 'device-settings'
+        if (type(document.get('version')) is not int or document.get('version') != 1
+                or document.get('kind') != 'device-settings'
                 or document.get('serial') != self.serial or document.get('product') != self.io.product
                 or document.get('active_profile') != self.active_profile):
             raise ProtocolError('Invalid settings recovery identity')
@@ -241,7 +260,8 @@ class SettingsTransaction:
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise ProtocolError('Malformed settings recovery values') from error
         self.validate(before)
-        self.guard()
-        self.write(before)
-        self.record(document, 'restored-readback-verified')
-        return document
+        with self._lock():
+            self.guard()
+            self.write(before)
+            self.record(document, 'restored-readback-verified')
+            return document

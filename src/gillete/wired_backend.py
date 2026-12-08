@@ -29,7 +29,14 @@ def node(device):
     matches = [d for d in discover() if d.product_id == wired.PRODUCT and d.usb_path == device.usb_path]
     if not matches: raise DeviceUnavailable('Wired V3 disconnected or moved; refresh devices')
     if len(matches) != 1: raise ProtocolError('Wired transport identity is ambiguous')
-    entries = wired.descriptors(matches[0])
+    try:
+        entries = wired.descriptors(matches[0])
+    except OSError as error:
+        raise DeviceUnavailable(f'Wired V3 disconnected during discovery: {error}') from error
+    except ProtocolError as error:
+        if 'Expected one wired HID for each interface' in str(error):
+            raise DeviceUnavailable('Wired V3 interfaces are still enumerating') from error
+        raise
     if (set(entries) != set(DESCRIPTORS) or any(
             hashlib.sha256(bytes.fromhex(entry['raw'])).hexdigest() != DESCRIPTORS[number]
             or entry['hid_driver'] != 'hid-generic' or entry['usb_driver'] != 'usbhid'

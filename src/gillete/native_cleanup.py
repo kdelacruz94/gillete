@@ -7,7 +7,9 @@ dependencies may be retired only through explicit review acknowledgement.
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import stat
 
 from . import native_profile_transaction as tx
 from . import native_history as history
@@ -42,18 +44,23 @@ def plain_receipts(directory, identity):
     result = []
     for path in sorted(Path(directory).glob('*.json')):
         try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            with path.open('rb') as stream:
-                raw = stream.read(tx.MAX_JOURNAL_BYTES + 1)
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    continue
+                with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+                    raw = stream.read(tx.MAX_JOURNAL_BYTES + 1)
+            finally:
+                os.close(descriptor)
             if len(raw) > tx.MAX_JOURNAL_BYTES:
                 continue
             document = json.loads(raw)
-            if (not isinstance(document, dict) or document.get('version') != 1 or document.get('kind') is not None
+            if (not isinstance(document, dict) or type(document.get('version')) is not int
+                    or document.get('version') != 1 or document.get('kind') is not None
                     or (document.get('product'), document.get('serial')) != (identity['product'], identity['serial'])):
                 continue
             identifiers = macro_references(bytes.fromhex(entry['before']) for entry in document['entries'])
-        except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             continue  # Not a readable plain receipt.
         if identifiers:
             result.append({'path': path.name, 'ids': identifiers})

@@ -67,7 +67,7 @@ class DesktopNotReady(ValueError):
 
 
 def socket_path():
-    return Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'gillete/control.sock'
+    return Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'gillete/control.sock'
 
 
 class Daemon:

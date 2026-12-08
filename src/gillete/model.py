@@ -35,6 +35,11 @@ STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', '
 # every other kind, before any recursive parsing, so stray values in older or
 # imported files are dropped instead of persisted or walked.
 ACTION_FIELD_KINDS = {
+    "keys": frozenset({"keys", "turbo"}),
+    "playback": frozenset({"macro", "turbo", "hypershift"}),
+    "count": frozenset({"macro", "turbo"}),
+    "interval_ms": frozenset({"macro", "turbo"}),
+    "press_ms": frozenset({"turbo"}),
     "target": frozenset({"profile", "dpi", "device"}),
     "argv": frozenset({"launch"}),
     "desktop_id": frozenset({"launch"}),

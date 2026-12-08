@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Protocol
 
@@ -91,7 +92,7 @@ class Programmer:
     @contextmanager
     def _lock(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
@@ -167,14 +168,18 @@ class Programmer:
             if self.path.exists():
                 raise ProtocolError("This journal already exists; restore it or choose a new transaction path")
             targets = dict(targets)
+            observations = {}
             # A normal write clears reply metadata changed by a shifted write.
             # Preserve its original function if this plan only edits the layer.
             for where in list(targets):
                 if where.layer == 1:
                     normal = Location(where.bank, where.control, 0)
                     if normal not in targets:
-                        targets[normal] = self.io.read_binding(normal.bank, normal.control, 0)
-            observations = {w: self._read(w) for w in targets}
+                        observations[normal] = self._read(normal)
+                        targets[normal] = observations[normal][0]
+            for where in targets:
+                if where not in observations:
+                    observations[where] = self._read(where)
             for where, (_, flag) in list(observations.items()):
                 if flag == 1:
                     companion = Location(where.bank, where.control, 1 - where.layer)
@@ -233,21 +238,42 @@ class Programmer:
         """
         with self._lock():
             self._identity()
-            with self.path.open("rb") as file:
-                raw = file.read(1024 * 1024 + 1)
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ProtocolError("Recovery journal must be a regular file")
+                with os.fdopen(descriptor, "rb", closefd=False) as file:
+                    raw = file.read(1024 * 1024 + 1)
+            finally:
+                os.close(descriptor)
             if len(raw) > 1024 * 1024:
                 raise ProtocolError("Oversized recovery journal")
-            document = json.loads(raw)
-            if document.get("version") != 1 or document.get("product") != self.io.product or document.get("serial") != self.serial:
+            try:
+                document = json.loads(raw)
+            except (UnicodeError, ValueError, RecursionError) as error:
+                raise ProtocolError(f"Malformed recovery journal: {error}") from error
+            if (not isinstance(document, dict) or type(document.get("version")) is not int
+                    or document.get("version") != 1 or document.get("kind") is not None
+                    or document.get("product") != self.io.product or document.get("serial") != self.serial):
                 raise ProtocolError("Recovery journal belongs to another device or format")
             entries = document.get("entries", [])
+            if not isinstance(entries, list):
+                raise ProtocolError("Malformed recovery journal entries")
             before = {}
             flags = {}
             for entry in entries:
-                where = Location(entry["bank"], entry["control"], entry["layer"])
-                if where in before:
-                    raise ProtocolError("Duplicate recovery location")
-                before[where] = bytes.fromhex(entry["before"])
+                if not isinstance(entry, dict):
+                    raise ProtocolError("Malformed recovery journal entry")
+                try:
+                    bank, control, layer = entry["bank"], entry["control"], entry["layer"]
+                    if any(type(v) is not int for v in (bank, control, layer)):
+                        raise ProtocolError("Invalid recovery location")
+                    where = Location(bank, control, layer)
+                    if where in before:
+                        raise ProtocolError("Duplicate recovery location")
+                    before[where] = bytes.fromhex(entry["before"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ProtocolError(f"Malformed recovery journal entry: {error}") from error
                 flag = entry.get("reply_flag_before")
                 if flag is not None and (type(flag) is not int or flag not in (0, 1)):
                     raise ProtocolError("Invalid recovery metadata")
@@ -258,7 +284,8 @@ class Programmer:
             # function was unchanged, so restores clear shifted reply metadata.
             if any(w.layer == 1 and Location(w.bank, w.control, 0) not in before for w in before):
                 raise ProtocolError("Recovery journal is missing a normal-layer companion")
-            if any(flag == 1 and Location(w.bank, w.control, 1 - w.layer) not in before
+            if any(flag == 1 and (Location(w.bank, w.control, 1 - w.layer) not in before
+                                  or flags.get(Location(w.bank, w.control, 1 - w.layer)) != 1)
                    for w, flag in flags.items()):
                 raise ProtocolError("Recovery journal is missing a reply-metadata companion")
             self._verify_macros(before.values(), document, dependencies)

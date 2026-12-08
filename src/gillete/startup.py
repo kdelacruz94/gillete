@@ -16,7 +16,7 @@ def desktop_argument(value):
 
 class AutostartEntry:
     def __init__(self, config_path, path=None, executable=None):
-        root = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))
+        root = Path(os.environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config'))
         self.path = path or root / 'autostart/org.gillete.Gillete.desktop'
         executable = executable or sys.executable
         if '=' in executable:

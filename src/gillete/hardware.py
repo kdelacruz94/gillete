@@ -9,18 +9,19 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import stat
 
 from .compile_onboard import CONTROL_IDS, OnboardPlan, compile_profile
 from .devices import Device, discover
 from .hid import BindingHID, CONFIG_INTERFACE
 from .model import Profile
-from .onboard import Location, Programmer, durable_json
-from .protocol import Command, DeviceUnavailable, ProtocolError
+from .onboard import Location, Programmer, durable_json, macro_references
+from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
 from .settings import SettingsDraft, SettingsTransaction, SPECS, plan as settings_plan, query as settings_query
 
 
 def journal_directory() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "gillete/onboard"
+    return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "gillete/onboard"
 
 
 def transport(device: Device) -> BindingHID:
@@ -38,7 +39,8 @@ def transport(device: Device) -> BindingHID:
         raise DeviceUnavailable('Mouse configuration interface is not available yet')
     if len(nodes) != 1:
         raise ProtocolError("Configuration interface is missing or ambiguous")
-    return BindingHID(nodes[0]["path"], device.product_id)
+    return BindingHID(nodes[0]["path"], device.product_id, expected_usb_path=device.usb_path,
+                      expected_interface=CONFIG_INTERFACE[device.product_id])
 
 
 def profile_slots(io) -> tuple[tuple[int, ...], int]:
@@ -140,6 +142,12 @@ def inspect(device: Device, bank: int | None = None) -> Snapshot:
         for name in SPECS:
             try:
                 settings[name] = io.execute(settings_query(name)).hex()
+            except DeviceUnavailable:
+                raise
+            except DeviceStatusError as error:
+                if error.status in (1, 4):
+                    raise
+                settings[name + "_error"] = str(error)
             except (OSError, ProtocolError) as error:
                 settings[name + "_error"] = str(error)
         metadata = {}
@@ -149,6 +157,12 @@ def inspect(device: Device, bank: int | None = None) -> Snapshot:
         for name, command in metadata_queries:
             try:
                 metadata[name] = io.execute(command).hex()
+            except DeviceUnavailable:
+                raise
+            except DeviceStatusError as error:
+                if error.status in (1, 4):
+                    raise
+                metadata[name + '_error'] = str(error)
             except (OSError, ProtocolError) as error:
                 metadata[name + '_error'] = str(error)
         snapshot = Snapshot(io.product, device.model, serial, bank, assigned, active, controls, records, settings, metadata)
@@ -192,22 +206,32 @@ def apply_settings(device: Device, snapshot: Snapshot, draft: SettingsDraft, jou
         return SettingsTransaction(io, journal, snapshot.serial, snapshot.active).apply(proposed)
 
 
-def read_journal(path: Path) -> dict:
-    with path.open("rb") as file:
-        raw = file.read(1024 * 1024 + 1)
+def read_journal(path: Path, *, nofollow: bool = False) -> dict:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (os.O_NOFOLLOW if nofollow else 0)
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ProtocolError("Recovery journal must be a regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as file:
+            raw = file.read(1024 * 1024 + 1)
+    finally:
+        os.close(descriptor)
     if len(raw) > 1024 * 1024:
         raise ProtocolError("Oversized recovery journal")
-    document = json.loads(raw)
-    if (not isinstance(document, dict) or document.get('version') != 1
-            and not (document.get('version') == 2 and document.get('kind') == 'native-macro-profile-transaction')):
+    try:
+        document = json.loads(raw)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ProtocolError(f"Malformed recovery journal: {error}") from error
+    version = document.get('version') if isinstance(document, dict) else None
+    if (not isinstance(document, dict) or type(version) is not int
+            or version != 1 and not (version == 2 and document.get('kind') == 'native-macro-profile-transaction')):
         raise ProtocolError("Unsupported recovery journal")
     return document
 
 
 def backup(snapshot: Snapshot, path: Path):
     """Save both layers of the inspected slot, including undecoded functions."""
-    if any(raw[3] in (3, 4, 5, 15) and raw[4] in (2, 3) and int.from_bytes(raw[5:7], 'big')
-           for raw in snapshot.records.values()):
+    if macro_references(raw[3:] for raw in snapshot.records.values()):
         raise ProtocolError('This slot references native macro data. Assignment-only backups cannot restore '
                             'that data; keep the full native profile recovery journal and exported Linux profile.')
     durable_json(path, {'version': 1, 'product': snapshot.product, 'serial': snapshot.serial,
