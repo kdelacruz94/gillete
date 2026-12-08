@@ -9,3 +9,4 @@ evidence/*.local.json
 evidence/*.local.lock
 evidence/*.local/
 pkg/
+docs/*.pdf

@@ -86,7 +86,10 @@ def recover_leases(state: Path, product, open_transport, skip=()):
     for path in sorted(Path(state).glob('mode-*.json')):
         if path.name in skip:
             continue
-        document = read_journal(path)
+        try:
+            document = read_journal(path)
+        except FileNotFoundError:
+            continue  # Pruned since the glob; pruning only removes finished leases.
         if (document.get('kind') != 'driver-mode' or document.get('status') not in UNFINISHED
                 or document.get('product') != product):
             continue

@@ -141,7 +141,10 @@ def control_packet(status, model, device, nonce, address):
 def recover_mode(device, before, state, *, hardware=None):
     hardware = hardware or Hardware()
     for path in sorted(state.glob('mode-*.json')):
-        document = read_journal(path)
+        try:
+            document = read_journal(path)
+        except FileNotFoundError:
+            continue  # Pruned since the glob; pruning only removes finished leases.
         if (document.get('serial') == before.serial and document.get('product') == before.product
                 and document.get('kind') == 'driver-mode' and document.get('status') != 'normal-mode-restored'):
             with hardware.transport(device) as io:
