@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from gillete import journals, service
-from gillete.device_session import DeviceSession, SessionInterrupted, retryable_session_error
+from gillete.device_session import DeviceSession, retryable_session_error
 from gillete.devices import Device
 from gillete.driver_mode import ModeLease
 from gillete.engine import Engine

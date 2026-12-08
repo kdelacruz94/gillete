@@ -1,5 +1,7 @@
 include README.md
 include PKGBUILD
+include requirements-build.txt
+include requirements-dev.txt
 recursive-include packaging *.rules *.desktop *.service *.py
 recursive-include docs *.md
 recursive-include tools *.py

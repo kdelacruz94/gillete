@@ -7,11 +7,11 @@
 # until Gillete is rebuilt.
 pkgname=gillete
 pkgver=@VERSION@
-pkgrel=6
+pkgrel=7
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')
-depends=('python>=@PYTHON@' 'python<@PYTHON_NEXT@' 'python-evdev' 'pyside6' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
+depends=('python>=@PYTHON@' 'python<@PYTHON_NEXT@' 'python-evdev' 'pyside6' 'qt6-imageformats' 'qt6-wayland' 'python-gobject' 'glib2>=2.84' 'dbus' 'hyprland' 'libxkbcommon>=1.11' 'xkeyboard-config>=2.43')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP') # Replaced with the generated archive's SHA256 by the builder.

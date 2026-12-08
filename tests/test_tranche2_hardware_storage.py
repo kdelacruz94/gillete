@@ -1,7 +1,6 @@
 from contextlib import contextmanager
 import errno
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,9 +8,8 @@ import pytest
 
 from gillete import compile_onboard, device_controls, driver_mode, hardware, hid, profile_transfer, profiles, stored_actions, wired_probe
 from gillete.model import Action, ConfigurationError, MODELS
-from gillete.onboard import Location, Programmer, durable_json
+from gillete.onboard import Programmer, durable_json
 from gillete.protocol import DeviceUnavailable, ProtocolError
-from gillete.settings import SettingsPlan, SettingsTransaction
 
 
 def test_hid_device_io_maps_xhci_usb_errnos_to_device_unavailable():

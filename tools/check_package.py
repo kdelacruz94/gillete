@@ -141,6 +141,9 @@ def main():
              'import pytest; raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests"]))'],
             cwd=source_root, env=environment)
         run([str(executable), '--config', str(stage / 'profiles.json'), 'validate'], env=environment)
+        reported = run([str(executable), '--version'], env=environment, stdout=subprocess.PIPE).stdout.strip()
+        expected_version = f"{version}-{pkgrel} ({head})"
+        assert reported == expected_version, f'Expected {expected_version!r}, got {reported!r}'
         gui_smoke = '''
 import sys
 from pathlib import Path

@@ -33,10 +33,17 @@ jobs:
       - name: Python packages
         run: |
           python -m pip install -r requirements-dev.txt
-          python -m pip install -e .
+          python -m pip install --no-deps -e .
       # tests/conftest.py gives every test a temporary HOME and XDG directories,
       # offscreen Qt, no session bus or compositor, and no picture downloads.
       - name: Tests
         run: python -m pytest -q
       - name: Lint
         run: ruff check
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build
+          python -m build --outdir dist-ci
+          python -m venv .wheel-smoke
+          .wheel-smoke/bin/python -m pip install --no-deps dist-ci/*.whl
+          .wheel-smoke/bin/gillete --version
