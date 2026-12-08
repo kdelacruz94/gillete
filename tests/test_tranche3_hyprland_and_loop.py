@@ -5,13 +5,6 @@ from types import SimpleNamespace
 from gillete.emergency import EmergencyShortcut
 from gillete.focus import HyprlandWatcher, ProfileCoordinator
 from gillete.profiles import Configuration, Window
-from gillete.stop_shortcut import StopShortcut
-
-
-def test_stop_shortcut_ignores_submap_bindings():
-    chord = StopShortcut.parse('Ctrl+Alt+Escape')
-    assert chord.matches({'modmask': chord.mask, 'key': 'Escape', 'submap': ''})
-    assert not chord.matches({'modmask': chord.mask, 'key': 'Escape', 'submap': 'resize'})
 
 
 def test_emergency_shortcut_install_recognizes_own_lua_bind_without_receipt(tmp_path):

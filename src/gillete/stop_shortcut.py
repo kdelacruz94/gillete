@@ -80,7 +80,6 @@ class StopShortcut:
         return {code + 8, code} if self.key == 'Pause' else {code + 8}
 
     def matches(self, binding):
-        return (not binding.get('submap')
-                and (binding.get('modmask') == self.mask or binding.get('ignoreMods') is True)
+        return ((binding.get('modmask') == self.mask or binding.get('ignoreMods') is True)
                 and (str(binding.get('key', '')).casefold() == self.key.casefold()
                      or binding.get('keycode') in self.keycodes))

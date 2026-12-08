@@ -65,7 +65,9 @@ class EmergencyShortcut:
                 or binding.get('dispatcher') == 'exec' and binding.get('arg') == self.command)
 
     def backend_of(self, binding):
-        return 'lua' if binding.get('description') == self.description else 'legacy'
+        if binding.get('dispatcher') == 'exec' and binding.get('arg') == self.command:
+            return 'legacy'
+        return 'lua'
 
     async def bind(self, shortcut):
         if self.backend == 'lua':
