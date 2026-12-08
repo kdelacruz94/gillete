@@ -20,6 +20,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -203,6 +204,8 @@ class DeviceImages:
         self.override = override if override is not None else override_dir()
         self.cache = cache if cache is not None else cache_dir()
         self.loaded: dict[tuple[str, str], QImage] = {}
+        self._lock = threading.Lock()
+        self.cancel = threading.Event()
         self.error = ''
 
     def path(self, model: str, view: str) -> Path | None:
@@ -219,12 +222,21 @@ class DeviceImages:
 
     def image(self, model: str, view: str) -> QImage | None:
         key = model, view
-        if key not in self.loaded:
-            path = self.path(model, view)
-            if path is None:
-                return None
-            self.loaded[key] = QImage(str(path))
-        return self.loaded[key]
+        with self._lock:
+            cached = self.loaded.get(key)
+        if cached is not None:
+            return cached
+        path = self.path(model, view)
+        if path is None:
+            return None
+        loaded = QImage(str(path))
+        with self._lock:
+            self.loaded[key] = loaded
+        return loaded
+
+    def clear_cache(self):
+        with self._lock:
+            self.loaded.clear()
 
     def available(self, model: str | None = None) -> bool:
         models = [model] if model else MODELS
@@ -241,14 +253,17 @@ class DeviceImages:
         """
         written, problems = [], []
         for key in self.missing():
+            if self.cancel.is_set():
+                break
             source = SOURCES[key]
             try:
                 data = (self.fetch or download)(source.url)
+                if self.cancel.is_set():
+                    break
                 written.append(self.save(key, process(data, source), source))
             except Exception as error:  # noqa: BLE001 - reported per picture below
                 problems.append((key, str(error) or type(error).__name__))
-        self.loaded.clear()
-        if problems:
+        if problems and not self.cancel.is_set():
             raise ImageError(failures(problems))
         return written
 

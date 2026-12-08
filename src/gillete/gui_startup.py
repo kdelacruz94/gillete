@@ -92,11 +92,23 @@ class StartupPanel(QWidget):
             QMessageBox.warning(self, 'Cannot change desktop startup', str(error))
         self.load_desktop()
 
+    def reload(self):
+        try:
+            config = self.store.read()
+        except (OSError, ValueError):
+            return
+        for model, box in self.mice.items():
+            box.setChecked(model in config.startup_models)
+        current = StopShortcut.parse(config.emergency_shortcut)
+        for modifier, box in self.stop_mods.items():
+            box.setChecked(modifier in current.modifiers)
+        self.stop_key.setCurrentText(current.key)
+
     def save_mice(self):
         try:
             config = self.store.read()
             config.startup_models = [m for m in MODELS if self.mice[m].isChecked()]
-            self.store.save(config, expected_revision=config.revision)
+            self.store.save(config, expected_revision=config.revision, lock_timeout=2.0)
             self.result.setText('Saved. Applies at the next service start; current software control is unchanged.')
             self.saved.emit()
         except (OSError, ValueError) as error:
@@ -108,7 +120,7 @@ class StartupPanel(QWidget):
                               self.stop_key.currentText()))
             config = self.store.read()
             config.emergency_shortcut = StopShortcut.parse(chord).label
-            self.store.save(config, expected_revision=config.revision)
+            self.store.save(config, expected_revision=config.revision, lock_timeout=2.0)
             self.stop_result.setText('Saved ' + config.emergency_shortcut + '. Stop and restart the background service to apply; no desktop binding changed now.')
             self.saved.emit()
         except (OSError, ValueError) as error:

@@ -126,7 +126,9 @@ class ServicePanel(QWidget):
     def send(self, command, model=None, quiet=False, profile=None):
         if self.job is not None:
             if not quiet:
-                self.pending.append((command, model, quiet, profile))
+                item = (command, model, quiet, profile)
+                if item not in self.pending:
+                    self.pending.append(item)
             return
         async def run():
             if command == 'pin':
@@ -170,6 +172,18 @@ class ServicePanel(QWidget):
                 self.updated.emit(None)
                 self.info.setPlainText('Profile preference saved locally. The background service is not running; software control was not activated.')
             self.command_finished.emit(command, data.status)
+            return
+        if command == 'shutdown':
+            self.last = None
+            self.last_error = ''
+            self.start_button.setEnabled(True)
+            for model in MODELS:
+                self.enable[model].setEnabled(False)
+                self.disable[model].setEnabled(False)
+                self.labels[model].setText(model.replace('_', ' ').title() + ' — service stopping')
+            self.info.setPlainText('Background service stopping…')
+            self.updated.emit(None)
+            self.command_finished.emit(command, None)
             return
         self.status(data)
         self.command_finished.emit(command, data)

@@ -69,7 +69,7 @@ def main(argv=None):
             from .hid import snapshot_device
             matches = [d for d in discover() if d.product_id == args.product]
             if len(matches) != 1:
-                raise ConfigurationError("Connect exactly one receiver of the requested model")
+                raise ConfigurationError("Connect exactly one receiver or cable of the requested model")
             if args.command == "snapshot":
                 print(json.dumps(snapshot_device(matches[0]), indent=2))
             else:

@@ -100,7 +100,7 @@ class Toast(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(8)
-        self.message = text()
+        self.message = text(wrap=True)
         layout.addWidget(self.message)
         self.dot = text('·', muted=True)
         layout.addWidget(self.dot)
@@ -127,6 +127,10 @@ class Toast(QFrame):
 
     def place(self):
         parent = self.parentWidget()
+        max_w = max(200, parent.width() - 32)
+        self.setMaximumWidth(max_w)
+        self.message.setMaximumWidth(max(120, max_w - 80))
+        self.adjustSize()
         self.move(max(8, (parent.width() - self.width()) // 2), parent.height() - self.height() - 22)
 
     def run_undo(self):

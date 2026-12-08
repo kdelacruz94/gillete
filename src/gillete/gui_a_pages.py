@@ -128,13 +128,15 @@ class RulesTable(QTableWidget):
     def rules(self):
         result = []
         for row in range(self.rowCount()):
+            choice = self.cellWidget(row, 0)
             try:
-                result.append(Rule(self.cellWidget(row, 0).currentData(), self.item(row, 1).text(),
+                result.append(Rule(choice.currentData(), self.item(row, 1).text(),
                                    self.item(row, 2).text(), self.item(row, 3).text(),
                                    self.cellWidget(row, 4).currentData(), int(self.item(row, 5).text()),
                                    self.cellWidget(row, 6).isChecked()))
             except ValueError as error:
-                raise ConfigurationError(f'Rule {row + 1}: {error}') from error
+                owner = choice.currentText() or str(choice.currentData() or '')
+                raise ConfigurationError(f'{owner} · Rule {row + 1}: {error}') from error
         return result
 
 
@@ -308,12 +310,16 @@ class ProfilesPage(QWidget):
         for row in range(self.rules.rowCount()):
             choice = self.rules.cellWidget(row, 0)
             identifier = choice.currentData()
-            choice.clear()
-            for profile in self.window.config.profiles.values():
-                choice.addItem(profile.name, profile.id)
-            if identifier not in self.window.config.profiles:
-                choice.addItem('Missing profile', identifier)
-            choice.setCurrentIndex(choice.findData(identifier))
+            choice.blockSignals(True)
+            try:
+                choice.clear()
+                for profile in self.window.config.profiles.values():
+                    choice.addItem(profile.name, profile.id)
+                if identifier not in self.window.config.profiles:
+                    choice.addItem('Missing profile', identifier)
+                choice.setCurrentIndex(choice.findData(identifier))
+            finally:
+                choice.blockSignals(False)
 
     def list_changed(self, current, _previous):
         if current is not None:
@@ -381,9 +387,15 @@ class ProfilesPage(QWidget):
             self.window.refresh()
 
     def rename(self):
-        name, ok = QInputDialog.getText(self, 'Rename profile', 'Name', text=self.current().name)
+        identifier = self.selected
+        if identifier not in self.window.config.profiles:
+            return
+        name, ok = QInputDialog.getText(self, 'Rename profile', 'Name', text=self.window.config.profiles[identifier].name)
         if ok and name.strip():
-            self.current().name = name.strip()
+            profile = self.window.config.profiles.get(identifier)
+            if profile is None:
+                return
+            profile.name = name.strip()
             self.window.save_config()
             self.window.refresh()
 
@@ -402,9 +414,14 @@ class ProfilesPage(QWidget):
             QMessageBox.warning(self, 'Cannot duplicate profile', str(error))
 
     def delete(self):
-        config, identifier = self.window.config, self.selected
-        name = config.profiles[identifier].name
+        identifier = self.selected
+        if identifier not in self.window.config.profiles:
+            return
+        name = self.window.config.profiles[identifier].name
         if QMessageBox.question(self, 'Delete profile', f'Delete {name}?') != QMessageBox.StandardButton.Yes:
+            return
+        config = self.window.config
+        if identifier not in config.profiles:
             return
         removed = config.profiles.pop(identifier)
         try:
@@ -414,7 +431,8 @@ class ProfilesPage(QWidget):
             QMessageBox.information(self, 'Profile is in use', str(error))
             return
         if not self.window.save_config():
-            config.profiles[identifier] = removed
+            if identifier not in self.window.config.profiles:
+                self.window.config.profiles[identifier] = removed
         self.window.refresh()
 
     def export_profile(self):

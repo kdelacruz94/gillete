@@ -131,6 +131,7 @@ class SettingsDialog(QDialog):
         self.review.clicked.connect(self.review_changes)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.link_axes.toggled.connect(self.link_toggled)
         self.count.valueChanged.connect(self.count_changed)
         self.active.valueChanged.connect(self.stage_selected)
         self.polling.currentIndexChanged.connect(self.changed)
@@ -139,6 +140,13 @@ class SettingsDialog(QDialog):
         for i, pair in enumerate(self.rows):
             for column, box in enumerate(pair):
                 box.valueChanged.connect(lambda value, r=i, c=column: self.pair_changed(self.rows[r], c, value, r))
+        self.changed()
+
+    def link_toggled(self, checked):
+        if checked and self.dpi_available:
+            self.current[1].setValue(self.current[0].value())
+            for row in self.rows:
+                row[1].setValue(row[0].value())
         self.changed()
 
     def dpi_box(self, value):

@@ -90,6 +90,10 @@ class ButtonList(QTreeWidget):
             self.menu_requested.emit(control, self.viewport().mapToGlobal(rect.center()))
             event.accept()
             return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and control:
+            self.itemClicked.emit(self.currentItem(), 0)
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event):
@@ -127,7 +131,6 @@ class CustomizePage(QWidget):
         list_layout.addWidget(self.missing)
         self.list = ButtonList()
         self.list.itemClicked.connect(self.list_clicked)
-        self.list.itemActivated.connect(self.list_clicked)  # Enter and Return.
         self.list.menu_requested.connect(self.context_menu)
         list_layout.addWidget(self.list, 1)
         layout.addWidget(self.list_panel)
@@ -212,7 +215,17 @@ class CustomizePage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self.tab.window.images is not None and self.tab.profile_id() is not None:
-            self.refresh()
+            self.refresh_stage_only()
+
+    def refresh_stage_only(self):
+        tab = self.tab
+        model, profile = tab.model, tab.profile()
+        if profile is None or not tab.window.images.available(model):
+            return
+        labels = tab.window.labels(profile, model)
+        shown = {control: pair[int(self.shifted)] for control, pair in labels.items()}
+        self.stage.set_content(model, self.view, tab.window.images.image(model, self.view),
+                               shown, self.options(self.view), shifted=self.shifted)
 
     def refresh(self):
         tab = self.tab

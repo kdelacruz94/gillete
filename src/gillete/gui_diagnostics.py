@@ -84,9 +84,25 @@ class DiagnosticsPanel(QWidget):
         table.horizontalHeader().setSectionResizeMode(len(headings) - 1, QHeaderView.ResizeMode.Stretch)
         return table
 
-    def refresh_devices(self):
+    def apply_devices(self, devices, uinput_access=None):
         previous = self.selector.currentData()
         previous = device_key(previous) if previous is not None else None
+        self.devices = list(devices)
+        if uinput_access is not None:
+            self.uinput_access = uinput_access
+        elif self.uinput_access is None:
+            self.uinput_access = os.access('/dev/uinput', os.W_OK)
+        self.discovery_error = ''
+        self.selector.blockSignals(True)
+        self.selector.clear()
+        for device in self.devices:
+            self.selector.addItem(label(device), device)
+        index = next((i for i, device in enumerate(self.devices) if device_key(device) == previous), 0)
+        self.selector.setCurrentIndex(index if self.devices else -1)
+        self.selector.blockSignals(False)
+        self.render()
+
+    def refresh_devices(self):
         try:
             devices = discover()
             uinput_access = os.access('/dev/uinput', os.W_OK)
@@ -97,17 +113,8 @@ class DiagnosticsPanel(QWidget):
             self.selector.clear()
             self.render()
             return
-        self.devices, self.uinput_access = devices, uinput_access
-        self.discovery_error = ''
         self.render_journals()
-        self.selector.blockSignals(True)
-        self.selector.clear()
-        for device in devices:
-            self.selector.addItem(label(device), device)
-        index = next((i for i, device in enumerate(devices) if device_key(device) == previous), 0)
-        self.selector.setCurrentIndex(index if devices else -1)
-        self.selector.blockSignals(False)
-        self.render()
+        self.apply_devices(devices, uinput_access)
 
     def set_service_state(self, state, error=''):
         self.service, self.service_error = state, error

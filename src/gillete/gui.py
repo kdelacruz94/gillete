@@ -569,11 +569,12 @@ class MainWindow(TrayMenu, QMainWindow):
             event.ignore()
         else:
             super().closeEvent(event)
+            QApplication.instance().quit()
 
     def save_config(self, *, rules=False):
         """Save the profiles; False when nothing was saved. rules marks a save of the rule table."""
         try:
-            self.store.save(self.config, expected_revision=self.config.revision)
+            self.store.save(self.config, expected_revision=self.config.revision, lock_timeout=2.0)
         except ConflictError:
             return self.reload_from_disk(warn=not rules, saving_rules=rules) and rules
         except (ValueError, OSError) as error:
@@ -1060,12 +1061,24 @@ def start(store=None, *, background=False, start_service=False, layout=None):
         if start_service:
             QTimer.singleShot(0, window.service.start_service)
         return app.exec()
+    except (OSError, ValueError, RuntimeError) as error:
+        import os
+        if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+            QMessageBox.critical(None, 'Gillete could not start', str(error))
+        raise
     finally:
+        # Release single-instance ownership before waiting on non-hardware
+        # background threads so relaunching does not stall behind a download.
+        instance.close()
         # Dispose of the top-level widget before QApplication's shutdown walk.
         # Signal callbacks can otherwise keep its Python wrapper alive while
         # Qt is destroying its children (observed with Python 3.14/PySide 6.12).
         import shiboken6
         if window is not None:
+            if getattr(window, 'discovery_timer', None) is not None:
+                window.discovery_timer.stop()
+            if getattr(window, 'images', None) is not None and hasattr(window.images, 'cancel'):
+                window.images.cancel.set()
             window.service.shutdown_ui()
             if window.application_job is not None:
                 window.application_job.wait()
@@ -1076,5 +1089,4 @@ def start(store=None, *, background=False, start_service=False, layout=None):
             if getattr(window, 'discovery_job', None) is not None:
                 window.discovery_job.wait()
             shiboken6.delete(window)
-        instance.close()
         shiboken6.delete(instance)

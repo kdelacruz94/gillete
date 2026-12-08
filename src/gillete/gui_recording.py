@@ -123,15 +123,19 @@ class RecordingDialog(QDialog):
         if device not in self.sources or self.recorder is None:
             return  # A queued callback may belong to a discarded recording.
         try:
-            for event in device.read():
-                if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
-                    raise RuntimeError("Input was dropped; discard this recording and retry.")
-                if event.type == ecodes.EV_KEY and event.code == ecodes.KEY_F12:
-                    if event.value == 1:
-                        self.finish(stop_time=event.timestamp())
-                        return
-                    continue
-                self.collect(device, event)
+            while True:
+                batch = list(device.read())
+                if not batch:
+                    break
+                for event in batch:
+                    if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
+                        raise RuntimeError("Input was dropped; discard this recording and retry.")
+                    if event.type == ecodes.EV_KEY and event.code == ecodes.KEY_F12:
+                        if event.value == 1:
+                            self.finish(stop_time=event.timestamp())
+                            return
+                        continue
+                    self.collect(device, event)
         except BlockingIOError:
             pass
         except (OSError, ValueError, RuntimeError) as error:
@@ -163,10 +167,14 @@ class RecordingDialog(QDialog):
             # out of timestamp order, especially during multi-device chords.
             for device in self.sources:
                 try:
-                    for event in device.read():
-                        if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
-                            raise ValueError("Input dropped during recording")
-                        self.collect(device, event)
+                    while True:
+                        batch = list(device.read())
+                        if not batch:
+                            break
+                        for event in batch:
+                            if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
+                                raise ValueError("Input dropped during recording")
+                            self.collect(device, event)
                 except BlockingIOError:
                     pass
             self.cleanup()

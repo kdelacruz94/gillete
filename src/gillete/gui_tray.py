@@ -21,8 +21,13 @@ class TrayMenu:
             self.tray = QSystemTrayIcon(QIcon.fromTheme("input-mouse"), self)
             self.tray.setToolTip("Gillete — profile editor (service not active)")
             self.tray.setContextMenu(self.tray_menu)
+            self.tray.activated.connect(self._tray_activated)
             self.tray.show()
             QApplication.instance().setQuitOnLastWindowClosed(False)
+
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.open_from_tray()
 
     def open_from_tray(self):
         self.showNormal()
@@ -62,7 +67,9 @@ class TrayMenu:
                 action.triggered.connect(lambda _checked=False, m=model, p=identifier: self.select_pin(m, p))
             submenu.addSeparator()
             state = self.service.last['devices'][model] if self.service.last else None
-            active_name = config.profiles.get(state['profile']).name if state and state['profile'] in config.profiles else ''
+            active_id = state['profile'] if state else None
+            active_name = (config.profiles[active_id].name if active_id in config.profiles
+                           else (active_id or ''))
             submenu.addAction('Active: ' + active_name if state and state['active'] else summary.headline).setEnabled(False)
             enabled = state and (state['requested'] or state['active'])
             command = 'disable' if enabled else 'enable'

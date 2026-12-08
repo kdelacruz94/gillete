@@ -76,22 +76,33 @@ class SavePreview(QDialog):
                            else 'Follows the profile; unassigned HyperShift actions inherit normal standalone actions.')
             table.item(row, 4).setToolTip(explanation + ('\n' + value.hex(' ') if value is not None else ''))
         layout.addWidget(table)
+        has_standalone = plan.issues and parent is not None and hasattr(parent.window(), 'edit_standalone')
         if plan.issues:
             issues = QTextEdit()
             issues.setReadOnly(True)
-            issues.setPlainText("Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n"
-                                "Standalone mappings is in the classic window: choose Quit editor in the tray menu, "
-                                "then run: gillete gui --layout classic\n\n"
-                                + "\n".join(plan.issues))
+            hint = ("Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n\n"
+                    if has_standalone else
+                    "Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n"
+                    "Standalone mappings is in the classic window: choose Quit editor in the tray menu, "
+                    "then run: gillete gui --layout classic\n\n")
+            issues.setPlainText(hint + "\n".join(plan.issues))
             layout.addWidget(issues)
         elif not changes:
             layout.addWidget(QLabel("No stored assignments would change."))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.standalone_button = None
+        if has_standalone:
+            self.standalone_button = buttons.addButton("Standalone mappings…", QDialogButtonBox.ButtonRole.ActionRole)
+            self.standalone_button.clicked.connect(lambda: self._open_standalone(parent, snapshot.model, profile.id))
         self.save_button = save = buttons.addButton("Save to Mouse", QDialogButtonBox.ButtonRole.AcceptRole)
         save.setEnabled(plan.writable and bool(changes))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _open_standalone(self, parent, model, profile_id):
+        if parent.window().edit_standalone(model, profile_id):
+            self.reject()
 
 
 class HardwarePanel(QWidget):
@@ -181,11 +192,37 @@ class HardwarePanel(QWidget):
         self.verify_button.setToolTip('Read-only verification for the two validated receiver routes; wired support is pending.')
         self.snapshot_changed.emit(None)
 
+    def apply_devices(self, devices):
+        if self.busy:
+            return
+        previous = self.devices.currentData()
+        prev_key = (previous.model, previous.product_id, previous.usb_path) if previous is not None else None
+        new_keys = [(d.model, d.product_id, d.usb_path) for d in devices]
+        current_keys = [(d.model, d.product_id, d.usb_path)
+                        for i in range(self.devices.count())
+                        if (d := self.devices.itemData(i)) is not None]
+        if new_keys == current_keys:
+            return
+        self.devices.blockSignals(True)
+        self.devices.clear()
+        for device in devices:
+            self.devices.addItem(f"{device.name} — {device.transport}", device)
+        if prev_key in new_keys:
+            self.devices.setCurrentIndex(new_keys.index(prev_key))
+        else:
+            self.invalidate()
+            self.slots.clear()
+            self.slots.addItem("Active onboard slot", None)
+            self.info.clear()
+        self.devices.blockSignals(False)
+        self.reconcile()
+
     def refresh_devices(self):
         self.invalidate()
         self.devices.clear()
         self.slots.clear()
         self.slots.addItem("Active onboard slot", None)
+        self.info.clear()
         for device in discover():
             self.devices.addItem(f"{device.name} — {device.transport}", device)
         if not self.busy:
@@ -210,6 +247,9 @@ class HardwarePanel(QWidget):
         name = MODEL_NAMES[model]
         if self.snapshot is not None and self.snapshot.model != model:
             self.invalidate()
+            self.slots.clear()
+            self.slots.addItem("Active onboard slot", None)
+            self.info.clear()
             self.status.setText(f'Read the {name} first.')
         current = self.devices.currentData()
         if current is None or current.model != model:
@@ -217,10 +257,16 @@ class HardwarePanel(QWidget):
                           if getattr(self.devices.itemData(i), 'model', None) == model), -1)
             if index < 0:
                 self.invalidate()
+                self.slots.clear()
+                self.slots.addItem("Active onboard slot", None)
+                self.info.clear()
                 self.setEnabled(False)
                 self.status.setText(f'Connect the {name} to read or change its settings.')
                 return
             self.devices.setCurrentIndex(index)
+            self.slots.clear()
+            self.slots.addItem("Active onboard slot", None)
+            self.info.clear()
             self.status.setText(f'Read the {name} first.')
         self.setEnabled(True)
 
@@ -238,12 +284,15 @@ class HardwarePanel(QWidget):
             return
         self.status.setText(message)
         self.setEnabled(False)
-        self.job = HardwareJob((lambda: operation(self.job.progress.emit)) if progress else operation, self)
-        self.job.progress.connect(self.status.setText)
-        self.job.succeeded.connect(success)
-        self.job.failed.connect(self.failed)
-        self.job.finished.connect(self.finished)
-        self.job.start()
+        job = HardwareJob(operation, self)
+        if progress:
+            job.operation = lambda: operation(job.progress.emit)
+        self.job = job
+        job.progress.connect(self.status.setText)
+        job.succeeded.connect(success)
+        job.failed.connect(self.failed)
+        job.finished.connect(self.finished)
+        job.start()
 
     def finished(self):
         self.job.deleteLater()
@@ -266,6 +315,8 @@ class HardwarePanel(QWidget):
                          lambda: hardware.inspect(device, bank), self.loaded)
 
     def loaded(self, snapshot):
+        if self.bound_model is not None and snapshot.model != self.bound_model:
+            return
         self.slots.blockSignals(True)
         self.slots.clear()
         for bank in snapshot.assigned:
@@ -337,7 +388,8 @@ class HardwarePanel(QWidget):
                 hardware.backup(self.snapshot, Path(name))
                 self.status.setText('Slot backup saved, including unrecognized Synapse assignments.')
             except (OSError, ValueError) as error:
-                self.failed(str(error))
+                self.status.setText('Backup failed: ' + str(error))
+                QMessageBox.warning(self, 'Backup failed', str(error))
 
     def save_mouse(self):
         if self.snapshot is None:
@@ -382,6 +434,8 @@ class HardwarePanel(QWidget):
                 return
             self.native_save_pending = False
             timer.deleteLater()
+            if not self.admits(device):
+                return
             self.run_job(f'Saving native macro profile… Recovery journal: {path}',
                          lambda: save_review(device, prepared, path), lambda result: self.saved(result, path))
         timer.timeout.connect(save)
@@ -421,6 +475,8 @@ class HardwarePanel(QWidget):
                 return
             self.native_save_pending = False
             timer.deleteLater()
+            if not self.admits(device):
+                return
             progress = QProgressDialog('Preparing managed cleanup…', 'Stop after current check', 0, 0, self.window())
             progress.setWindowTitle('Delete selected unused native macros')
             progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -515,7 +571,8 @@ class HardwarePanel(QWidget):
                     raise ValueError("Journal has no assignment list")
                 summary = f"Restore {len(entries)} journaled assignments on {device.name}?"
         except (OSError, ValueError) as error:
-            self.failed(str(error))
+            self.status.setText('Could not open recovery journal: ' + str(error))
+            QMessageBox.warning(self, 'Cannot restore journal', str(error))
             return
         answer = QMessageBox.question(self, "Restore original mouse assignments",
                                       summary + '\n' +

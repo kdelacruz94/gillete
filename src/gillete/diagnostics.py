@@ -75,10 +75,15 @@ def findings(device, devices, *, uinput_access=None, service=None, service_error
                             'Readable nodes may still be owned by another remapper.'))
     rows.append(Finding('Generated input', 'Accessible' if uinput_access is True else 'Access missing' if uinput_access is False else 'Unknown',
                         '/dev/uinput must be writable for software mappings. No virtual keyboard or mouse was created by this check.'))
-    if any(row.status == 'Access missing' for row in rows):
-        rows.append(Finding('Permission guidance', 'Action needed',
-                            'Use the scoped Gillete udev rule with an active desktop session, then refresh. '
-                            'A disconnected node can also lose access. Run the editor as your normal user.'))
+    missing_access = {row.name for row in rows if row.status == 'Access missing'}
+    if missing_access:
+        hints = []
+        if 'Mouse configuration' in missing_access:
+            hints.append('Use the scoped Gillete udev rule with an active desktop session, then refresh.')
+        if missing_access & {'Software input', 'Generated input'}:
+            hints.append('Add your user to the input group (for /dev/input/event* and /dev/uinput) and log back in.')
+        hints.append('A disconnected node can also lose access. Run the editor as your normal user.')
+        rows.append(Finding('Permission guidance', 'Action needed', ' '.join(hints)))
 
     if not service:
         rows.extend((Finding('Background service', 'Not reachable' if service_error else 'Not checked', service_error or 'No current service status is available.'),

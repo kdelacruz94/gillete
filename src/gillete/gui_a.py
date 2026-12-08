@@ -183,6 +183,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     def devices_found(self, devices):
         self.discovered = list(devices)
+        self.diagnostics.apply_devices(self.discovered)
+        if not self.hardware.busy:
+            self.hardware.apply_devices(self.discovered)
         for tab in self.mice.values():
             tab.refresh_status()
         self.show_states(self.service.last)
@@ -225,7 +228,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         otherwise they are reloaded. rules marks a save of the rule table, which settles its own draft.
         """
         try:
-            self.store.save(self.config, expected_revision=self.config.revision)
+            self.store.save(self.config, expected_revision=self.config.revision, lock_timeout=2.0)
         except ConflictError:
             if replay is not None and self.replay_saved(replay):
                 return True
@@ -245,7 +248,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             fresh = self.store.read()
             if not replay(fresh):
                 return False
-            self.store.save(fresh, expected_revision=fresh.revision)
+            self.store.save(fresh, expected_revision=fresh.revision, lock_timeout=2.0)
         except (ValueError, OSError):
             return False
         self.adopt(fresh)
@@ -279,7 +282,24 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         page.loaded_rules = list(self.config.rules)
         if not keep:
             page.rules.load(self.config.rules)
+        if hasattr(self, 'startup'):
+            self.startup.reload()
         return saved
+
+    def edit_standalone(self, model, profile_id):
+        from .gui_standalone import StandaloneDialog
+        profile = self.config.profiles.get(profile_id)
+        if profile is None:
+            return False
+        dialog = StandaloneDialog(profile, model, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        def apply_standalone(target):
+            if dialog.layers.normal or dialog.layers.shifted:
+                target.standalone[model] = dialog.layers
+            else:
+                target.standalone.pop(model, None)
+        return self.change_profile(profile_id, apply_standalone, 'Saved standalone mappings')
 
     def change_profile(self, identifier, change, message, baseline=None, models=()):
         """Apply one edit to a profile, save it, and offer Undo.
@@ -461,6 +481,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if self.image_job is not None:
             return
         self.images.error = ''
+        self.images.cancel.clear()
         self.image_job = HardwareJob(self.images.fetch_missing, self)
         self.image_job.succeeded.connect(lambda _paths: self.images_ready(''))
         self.image_job.failed.connect(self.images_ready)
@@ -470,7 +491,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     def images_ready(self, error):
         self.images.error = error
-        self.images.loaded.clear()
+        self.images.clear_cache()
 
     def image_job_finished(self):
         self.image_job.deleteLater()
@@ -537,6 +558,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             event.ignore()
         else:
             super().closeEvent(event)
+            QApplication.instance().quit()
 
     def confirm_quit(self):
         """Ask about unsaved window rules; False keeps the window open."""
