@@ -9,9 +9,15 @@ from contextlib import contextmanager
 import ctypes as C
 from ctypes.util import find_library
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import re
 from evdev import ecodes
+
+
+@lru_cache(maxsize=1)
+def _xkbcommon_path():
+    return find_library('xkbcommon')
 
 
 MAX_TEXT = 1024 * 1024
@@ -26,7 +32,7 @@ class Names(C.Structure):
 class XKB:
     """Small typed binding; all allocated C objects have explicit lifetimes."""
     def __init__(self):
-        path = find_library('xkbcommon')
+        path = _xkbcommon_path()
         if not path:
             raise RuntimeError('libxkbcommon is required for virtual function keys')
         self.lib = C.CDLL(path)

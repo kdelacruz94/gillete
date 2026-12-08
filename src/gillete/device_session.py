@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from uuid import uuid4
+import weakref
 
 from evdev import InputDevice, ecodes
 
@@ -265,18 +266,20 @@ class DeviceSession:
     async def launch(self, action):
         label = action.desktop_id or action.argv[0]
         try:
-            process = start_detached(launch_command(action))
+            process = await asyncio.to_thread(lambda: start_detached(launch_command(action)))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.action_error = f'Cannot launch {label}: {error}'
             return
         self.action_error = ''
         loop = asyncio.get_running_loop()
         waiter = loop.create_future()
+        owner_ref = weakref.ref(self)
 
         def finished(status):
             waiter.set_result(status)
-            if status:
-                self.action_error = f'{label} exited with status {status}'
+            session = owner_ref()
+            if status and session is not None:
+                session.action_error = f'{label} exited with status {status}'
 
         def reap():
             status = process.wait()
@@ -466,14 +469,14 @@ class DeviceSession:
                 raise
             if self.stop_requested.is_set():
                 return
-            self.io = self.open_transport()
-            self.io.__enter__()
+            self.io = await self.hardware_call(self.open_transport)
+            await self.hardware_call(self.io.__enter__)
             if await self.hardware_call(self.io.device_serial) != self.snapshot.serial:
                 raise ProtocolError('Mouse identity changed after inspection')
             await self.verify_required_macros(self.preflight)
             if self.stop_requested.is_set():
                 return
-            self.open_inputs()
+            await self.hardware_call(self.open_inputs)
             self.lease = ModeLease(self.io, self.state / f'mode-{uuid4().hex}.json', owner='service')
             await self.hardware_call(self.lease.enter)
             if self.stop_requested.is_set():

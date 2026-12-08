@@ -110,7 +110,7 @@ class KeyboardMap:
             self.source_path = Path(self.source_value).expanduser()
             if not self.source_path.is_absolute():
                 raise RuntimeError('Use an absolute inherited kb_file path before enabling Gillete; no layout was substituted')
-            source, self.source_hash = self.read_source(self.source_path)
+            source, self.source_hash = await asyncio.to_thread(self.read_source, self.source_path)
         self.compiled = await asyncio.to_thread(compile_keymap, self.rules, marker=self.marker, source=source)
         current = await self.keyboard()
         if (current is None or current['address'] != self.address or self.current_rules(current) != self.rules
@@ -142,9 +142,9 @@ class KeyboardMap:
                 or keyboard.get('active_keymap') not in self.compiled.layout_names
                 or await self.global_source() != self.source_value):
             raise KeyboardLost('Gillete function-key map was not retained by Hyprland')
-        if self.read_source(self.path)[1] != self.file_hash:
+        if (await asyncio.to_thread(self.read_source, self.path))[1] != self.file_hash:
             raise RuntimeError('Gillete virtual keymap file changed')
-        if self.source_path and self.read_source(self.source_path)[1] != self.source_hash:
+        if self.source_path and (await asyncio.to_thread(self.read_source, self.source_path))[1] != self.source_hash:
             raise RuntimeError('Inherited custom keymap changed; restart software control to rebuild it')
 
     async def watch(self):

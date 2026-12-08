@@ -16,7 +16,8 @@ RestartSec=5
 TimeoutStopSec=20
 KillMode=mixed
 UMask=0077
-NoNewPrivileges=yes
+# Do not set NoNewPrivileges=yes: mouse-launched apps run in a child --scope
+# and irreversibly inherit PR_SET_NO_NEW_PRIVS, breaking sudo/pkexec/Flatpak.
 
 [Install]
 WantedBy=graphical-session.target

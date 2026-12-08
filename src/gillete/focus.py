@@ -231,7 +231,7 @@ async def query_windows() -> list[Window]:
 class HyprlandWatcher:
     def __init__(self, coordinator: ProfileCoordinator, runtime: Path | None = None, signature: str | None = None):
         self.coordinator = coordinator
-        self.runtime = runtime or Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
+        self.runtime = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
         self.signature = signature if signature is not None else os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
         self.last_error = ""
 
@@ -261,6 +261,8 @@ class HyprlandWatcher:
                     reader, writer = await asyncio.open_unix_connection(str(self.socket_path()), limit=131072)
                     await self.monitor(reader)
                 except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as error:
+                    if isinstance(error, (ConnectionRefusedError, FileNotFoundError)):
+                        self.signature = ""
                     self.last_error = str(error)
                     await self.coordinator.unavailable()
                     await asyncio.sleep(1)
@@ -303,7 +305,14 @@ class HyprlandWatcher:
                 if kind is not None:
                     value = line[len(kind):].rstrip(b'\n')
                     identity = value if kind == b'activewindowv2>>' else value.split(b',', 1)[0]
-                    moved, focused[kind] = identity != focused[kind], identity
+                    if focused[kind] is None and self.coordinator.available:
+                        current = (self.coordinator.window.address.removeprefix('0x').encode()
+                                   if kind == b'activewindowv2>>'
+                                   else self.coordinator.window.app_class.encode())
+                        moved = identity != current
+                    else:
+                        moved = identity != focused[kind]
+                    focused[kind] = identity
                 if kind is not None or line.startswith((b'windowtitle>>', b'windowtitlev2>>')):
                     await self.coordinator.focus_event(moved=moved)
                     refresh.set()

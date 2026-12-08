@@ -636,7 +636,7 @@ class Daemon:
                 self.last_retry_log.pop(model, None)
             if task.done():
                 await self.collect_session(model, task)
-        devices = discover()
+        devices = await asyncio.to_thread(discover)
         await self.recover_modes(devices)
         if not self.coordinator.available:
             for session in self.sessions.values():
@@ -794,11 +794,23 @@ class Daemon:
             await self.reload_config()
             await asyncio.sleep(.5)
 
+    async def _terminate_subprocess(self, process):
+        if process is None or process.returncode is not None:
+            return
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), 3)
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
     async def watch_sleep(self):
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
-                'dbus-monitor', '--system', "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                'dbus-monitor', '--system',
+                "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16384)
             while line := await process.stdout.readline():
                 text = line.strip()
@@ -819,9 +831,7 @@ class Daemon:
             self.requested.clear()
             for session in self.sessions.values():
                 session.stop_requested.set()
-            if process is not None and process.returncode is None:
-                process.terminate()
-                await process.wait()
+            await self._terminate_subprocess(process)
 
     async def busctl(self, *args):
         process = await asyncio.create_subprocess_exec(
@@ -890,7 +900,7 @@ class Daemon:
                 self.seat_query = await self.desktop_session()
                 process = await asyncio.create_subprocess_exec(
                     'dbus-monitor', '--system',
-                    f"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{self.seat_query}'",
+                    f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{self.seat_query}'",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16384)
                 while line := await process.stdout.readline():
                     if b'member=NameAcquired' in line:
@@ -905,9 +915,7 @@ class Daemon:
                 self.seat_query = None
                 if not self.seat_active:
                     self.seat_active, self.seat_changed_at = True, time.monotonic()
-                if process is not None and process.returncode is None:
-                    process.terminate()
-                    await process.wait()
+                await self._terminate_subprocess(process)
             await asyncio.sleep(5)
 
     async def run(self, path=None):

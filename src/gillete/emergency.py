@@ -31,7 +31,7 @@ class EmergencyShortcut:
         self.binding = None
         self.variants = {}  # label -> binding of each variant Gillete bound
         self.skipped = []  # variant labels left to another program's bind
-        self.receipt = receipt or Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'gillete/emergency.json'
+        self.receipt = receipt or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'gillete/emergency.json'
         self.command = shlex.join(['/usr/bin/env', f'PYTHONPATH={Path(__file__).resolve().parent.parent}',
                                    sys.executable, '-m', 'gillete.cli', 'control', 'stop-actions'])
         self.description = 'Gillete emergency stop ' + hashlib.sha256(self.command.encode()).hexdigest()[:16]
@@ -197,9 +197,8 @@ class EmergencyShortcut:
         await self.recover_previous()
         matches = await self.matches()
         if matches:
-            if (len(matches) == 1 and matches[0].get('dispatcher') == 'exec' and matches[0].get('arg') == self.command
-                    and matches[0].get('key') == self.shortcut.key and not matches[0].get('keycode')):
-                self.backend, self.binding = 'legacy', matches[0]
+            if len(matches) == 1 and self.owns(matches[0]):
+                self.backend, self.binding = self.backend_of(matches[0]), matches[0]
                 self.installed = True
                 self.journal('installed')
                 await self.install_variants()
@@ -249,10 +248,11 @@ class EmergencyShortcut:
             self.binding, self.backend = binding, receipt['backend']
             self.installed = True
         matches = await self.matches()
-        if self.binding in matches and len(matches) != 1:
+        owned_matches = [b for b in matches if b == self.binding or self.owns(b)]
+        if owned_matches and len(matches) != 1:
             raise RuntimeError('Emergency shortcut now shares a desktop binding; retained its ownership receipt for recovery')
         await self.remove_variants(self.shortcut, self.backend)
-        if len(matches) == 1 and matches[0] == self.binding:
+        if len(matches) == 1 and owned_matches:
             await self.unbind(self.shortcut, self.backend)
             if await self.matches():
                 raise RuntimeError('Emergency shortcut removal was not verified; retained its ownership receipt')
