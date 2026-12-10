@@ -498,6 +498,10 @@ python -m pytest -q
 ruff check
 ```
 
+`python tools/check.py` runs the linter at the pinned version and then the
+suite, which is what CI runs. To run it before every commit, arm the hook once
+per clone with `git config core.hooksPath .githooks`.
+
 `tests/conftest.py` gives every test a temporary HOME and XDG directories,
 offscreen Qt, no session bus or compositor and no picture downloads, so the
 suite never touches the running service, your profiles or a mouse. CI
