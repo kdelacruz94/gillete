@@ -36,6 +36,15 @@ UNSET = ('DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'WAYLAND_DIS
          'GILLETE_DEVICE_IMAGES', 'GILLETE_LAYOUT')
 
 
+def inherited_git_variables(environ):
+    """Git exports its repository to a hook: GIT_DIR, GIT_INDEX_FILE and more.
+
+    A test that runs git with those inherited commits into the repository that
+    started the suite, not into its temporary one, so no test keeps any.
+    """
+    return sorted(name for name in environ if name.startswith('GIT_'))
+
+
 @pytest.fixture(autouse=True)
 def hermetic(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp('home')
@@ -51,7 +60,7 @@ def hermetic(tmp_path_factory, monkeypatch):
     # Python subprocesses import the tree under test, not whatever copy an
     # editable install in the interpreter's environment points at.
     monkeypatch.setenv('PYTHONPATH', os.pathsep.join(filter(None, (str(SOURCE), os.environ.get('PYTHONPATH')))))
-    for name in UNSET:
+    for name in (*UNSET, *inherited_git_variables(os.environ)):
         monkeypatch.delenv(name, raising=False)
     attempts = []
 

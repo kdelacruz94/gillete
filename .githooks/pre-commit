@@ -1,0 +1,13 @@
+#!/bin/sh
+# Gillete pre-commit gate: the linter and the test suite CI runs.
+# Arm once per clone: git config core.hooksPath .githooks
+set -eu
+
+root="$(git rev-parse --show-toplevel)"
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        exec "$candidate" "$root/tools/check.py"
+    fi
+done
+echo 'pre-commit: no python interpreter found; refusing the commit.' >&2
+exit 1
