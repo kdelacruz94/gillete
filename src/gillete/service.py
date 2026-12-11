@@ -19,7 +19,11 @@ import struct
 import time
 
 from . import build_identity
+from .activity import ActivityWatch
+from .device_prefs import FILE_NAME as DEVICE_PREFERENCES, DevicePreferences
 from .device_session import DeviceSession, SessionInterrupted, recover_device_mode
+from .onboard import durable_json
+from .settings import SettingsDraft
 from .devices import discover
 from .diagnostics import transport_identity
 from .emergency import BindCollision, EmergencyShortcut
@@ -35,6 +39,16 @@ SEAT_GRACE_SECONDS = 15
 MODE_RECOVERY_BACKOFF = 30
 RETRY_BASE_SECONDS = 5
 RETRY_MAX_SECONDS = 30
+# A failed session's mouse is watched for input (see activity.py). Watched, a
+# mouse that is asleep, off or had a button held is retried on its first
+# report, this soon after the failure (growing to WAKE_RETRY_MAX_SECONDS while
+# attempts keep failing), and other failures after the usual backoff once it
+# has been used. With no report, a watched mouse is retried only on this long
+# fallback: every attempt is a burst of radio exchanges, and exchanges with an
+# idle mouse can keep it from going to sleep.
+WAKE_RETRY_SECONDS = 1
+WAKE_RETRY_MAX_SECONDS = 5
+IDLE_RETRY_MAX_SECONDS = 300
 # How long a disable request waits for the session's cleanup before replying.
 # The cleanup itself keeps running under the supervisor.
 DISABLE_REPLY_SECONDS = 10
@@ -60,6 +74,28 @@ KEYMAP_RETRY_SECONDS = 120
 
 # Never log window titles, classes or launch argv.
 logger = logging.getLogger(__name__)
+
+
+SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep'})
+
+
+def settings_view(raw, model, product):
+    """Decoded live settings for the editor: hex as read, plus plain values."""
+    from .settings import DPI_MAX, Stages, decode_dpi, decode_polling
+    view = {'model': model, 'product': product, 'settings': raw, 'dpi_max': DPI_MAX[product],
+            # The wired V3's setting writes are not validated yet.
+            'writable': product != 0xE7}
+    try:
+        view['dpi'] = list(decode_dpi(bytes.fromhex(raw['dpi']), product))
+        stages = Stages.decode(bytes.fromhex(raw['stages']), product)
+        view['stages'] = {'active': stages.active, 'values': [list(v) for v in stages.values]}
+    except (KeyError, ValueError) as error:
+        raise ValueError('The mouse returned DPI values Gillete does not recognize: ' + str(error)) from error
+    try:
+        view['polling'] = decode_polling(bytes.fromhex(raw['polling']), product)
+    except (KeyError, ValueError):
+        view['polling'] = None
+    return view
 
 
 class DesktopNotReady(ValueError):
@@ -97,6 +133,22 @@ class Daemon:
         self.retry_at = {}
         self.retry_counts = {}
         self.last_retry_log = {}
+        # Retrying on activity: the earliest time a report from the mouse may
+        # start a session, the passive watches, and when each mouse's current
+        # outage began (to log how long reconnecting took).
+        self.wake_at = {}
+        self.activity = ActivityWatch()
+        self.down_since = {}
+        # Consecutive failures of sessions that input from the mouse started;
+        # only these lengthen the wait for the next one (a long sleep does not).
+        self.woken_failures = {}
+        self.woken = set()
+        # The last full read of each mouse, reused when the same mouse
+        # reconnects (DeviceSession.inspect_mouse).
+        self.snapshots = {}
+        self.preferences = DevicePreferences(store.path.parent / DEVICE_PREFERENCES)
+        self.preferences.load()
+        self.preferences_lock = asyncio.Lock()
         # Leftover driver-mode recovery per discovered device, keyed by (model,
         # product, USB path): the journal-directory state last scanned, lease
         # names already checked, and the last failure with its retry time.
@@ -299,6 +351,9 @@ class Daemon:
                                     'transport': routes.get(model),
                                     'retry_in_ms': (int(max(0, self.retry_at.get(model, 0) - now) * 1000)
                                                     if model in self.requested and model not in self.sessions else 0),
+                                    'retry_on_input': (model in self.requested and model not in self.sessions
+                                                       and model in self.wake_at),
+                                    'waking': bool(getattr(self.sessions.get(model), 'waking', False)),
                                     'action_error': getattr(self.sessions.get(model), 'action_error', ''),
                                     'active_macros': sum(not job.done() for job in self.sessions[model].engine.macros.jobs.values()) if self.sessions.get(model) and self.sessions[model].engine else 0,
                                     'mode': (None if config is None else
@@ -309,7 +364,9 @@ class Daemon:
                                        and self.sessions[model].input_trace is not None else {})} for model in MODELS}}
 
     def check_request(self, data):
-        if not isinstance(data, dict) or set(data) - {'command', 'model', 'profile', 'config_path'}:
+        if not isinstance(data, dict) or set(data) - {'command', 'model', 'profile', 'config_path', 'settings'}:
+            raise ValueError('Invalid service request')
+        if 'settings' in data and not isinstance(data['settings'], dict):
             raise ValueError('Invalid service request')
         if data.get('config_path') is not None and data['config_path'] != str(self.store.path.resolve()):
             raise ValueError('A service using a different profile file is already running; stop it before switching configurations')
@@ -442,8 +499,10 @@ class Daemon:
             return self.status()
         if self.shutdown.is_set() and command != 'shutdown':
             raise ValueError('The service is shutting down')
-        if command in {'enable', 'disable', 'pin', 'select-profile'} and model not in MODELS:
+        if command in {'enable', 'disable', 'pin', 'select-profile', *SETTINGS_COMMANDS} and model not in MODELS:
             raise ValueError('Unknown mouse model')
+        if command in SETTINGS_COMMANDS:
+            return await self.settings_command(command, model, data.get('settings') or {})
         if command in {'enable', 'pin', 'select-profile'}:
             self.refuse_without_configuration()
         if command == 'enable':
@@ -469,11 +528,16 @@ class Daemon:
             self.retry_at[model] = 0
             self.retry_counts.pop(model, None)
             self.last_retry_log.pop(model, None)
+            # An explicit enable reads the mouse in full: its memory may have
+            # been changed while it was disabled.
+            self.snapshots.pop(model, None)
+            self.forget_outage(model)
         elif command == 'disable':
             self.startup_pending.discard(model)
             self.requested.discard(model)
             self.retry_counts.pop(model, None)
             self.last_retry_log.pop(model, None)
+            self.forget_outage(model)
             if model in self.sessions:
                 self.sessions[model].stop_requested.set()
                 try:
@@ -496,6 +560,63 @@ class Daemon:
         else:
             raise ValueError('Unknown service command')
         return self.status()
+
+    def live_session(self, model):
+        session = self.sessions.get(model)
+        if (session is None or not session.ready
+                or (model in self.tasks and self.tasks[model].done())):
+            raise ValueError('Gillete is not connected to this mouse right now. Move it to wake it, '
+                             'or take it over on the Status tab.')
+        return session
+
+    async def settings_command(self, command, model, request):
+        """DPI and polling through the running session (see device_controls)."""
+        if command == 'dpi-keep':
+            keep = request.get('keep')
+            if type(keep) is not bool:
+                raise ValueError('Choose whether to keep the DPI')
+            pair = None
+            if keep and model in self.sessions and self.sessions[model].ready:
+                session = self.live_session(model)
+                pair = settings_view(await session.read_settings(), model, session.device.product_id)['dpi']
+            self.preferences.set_keep(model, keep, pair)
+            await self.save_preferences()
+            return {'model': model, **self.preference_view(model)}
+        session = self.live_session(model)
+        if command == 'settings-apply':
+            reviewed, draft = request.get('reviewed'), request.get('draft')
+            if (not isinstance(reviewed, dict) or not isinstance(draft, dict)
+                    or set(draft) - {'dpi', 'stages', 'active', 'polling'}
+                    or any(not isinstance(v, str) for v in reviewed.values())):
+                raise ValueError('Invalid settings change')
+            pairs = lambda value: None if value is None else tuple(tuple(v) if isinstance(v, list) else v for v in value)
+            change = SettingsDraft(dpi=pairs(draft.get('dpi')),
+                                   stages=None if draft.get('stages') is None else tuple(pairs(v) for v in draft['stages']),
+                                   active=draft.get('active'), polling=draft.get('polling'))
+            await session.apply_settings(reviewed, change)
+        view = settings_view(await session.read_settings(), model, session.device.product_id)
+        if command == 'settings-apply' and self.preferences.remember(model, view['dpi']):
+            await self.save_preferences()
+        return {**view, **self.preference_view(model)}
+
+    def preference_view(self, model):
+        entry = self.preferences.entry(model)
+        return {'keep_dpi': entry['keep_dpi'], 'saved_dpi': list(entry['dpi']) if entry['dpi'] else None}
+
+    def remember_dpi(self, model, pair):
+        """A mapped DPI button set this DPI: put it back after the next reconnect."""
+        if self.preferences.remember(model, pair):
+            task = asyncio.create_task(self.save_preferences())
+            self.pin_tasks.add(task)
+            task.add_done_callback(self.pin_tasks.discard)
+
+    async def save_preferences(self):
+        async with self.preferences_lock:
+            document = self.preferences.document()
+            try:
+                await asyncio.to_thread(durable_json, self.preferences.path, document)
+            except OSError as error:
+                logger.warning('Device preferences could not be saved: %s', error)
 
     async def client(self, reader, writer):
         try:
@@ -572,6 +693,7 @@ class Daemon:
             self.retry_counts.pop(item, None)
             self.last_retry_log.pop(item, None)
             self.retry_at[item] = 0
+            self.wake_at.pop(item, None)
 
     async def collect_session(self, model, task):
         if self.tasks.get(model) is not task:
@@ -607,15 +729,33 @@ class Daemon:
             if model not in self.requested:
                 self.retry_counts.pop(model, None)
                 self.last_retry_log.pop(model, None)
+                self.forget_outage(model)
                 logger.info('%s: session dropped: %s', model, self.errors[model])
             elif session.retryable:
                 count = self.retry_counts.get(model, 0) + 1
                 self.retry_counts[model] = count
+                now = time.monotonic()
+                self.down_since.setdefault(model, now)
                 delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (count - 1))
-                self.retry_at[model] = time.monotonic() + delay
+                pace = getattr(session, 'retry_pace', 'backoff')
+                device = getattr(session, 'device', None)
+                woken = self.woken_failures[model] = (self.woken_failures.get(model, 0) + 1
+                                                      if model in self.woken else 0)
+                if pace == 'now' and count == 1:
+                    delay = 0
+                    self.wake_at.pop(model, None)
+                elif device is not None and self.activity.arm(model, device):
+                    # Watched: a report from the mouse starts the retry.
+                    self.wake_at[model] = now + (min(WAKE_RETRY_MAX_SECONDS, WAKE_RETRY_SECONDS * 2 ** max(0, woken - 3))
+                                                 if pace != 'backoff' else delay)
+                    delay = min(IDLE_RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (count - 1))
+                else:
+                    self.wake_at.pop(model, None)
+                self.retry_at[model] = now + delay
                 log = logger.debug if self.last_retry_log.get(model) == self.errors[model] else logger.info
                 self.last_retry_log[model] = self.errors[model]
-                log('%s: session will retry in %d s: %s', model, delay, self.errors[model])
+                log('%s: session will retry %s: %s', model,
+                    'when the mouse is used again' if model in self.wake_at else f'in {delay} s', self.errors[model])
             else:
                 self.retry_counts.pop(model, None)
                 self.last_retry_log.pop(model, None)
@@ -625,7 +765,15 @@ class Daemon:
             self.retry_counts.pop(model, None)
             self.last_retry_log.pop(model, None)
             self.retry_at[model] = 0
+            self.forget_outage(model)
             logger.info('%s: session stopped', model)
+
+    def forget_outage(self, model):
+        self.wake_at.pop(model, None)
+        self.down_since.pop(model, None)
+        self.woken_failures.pop(model, None)
+        self.woken.discard(model)
+        self.activity.disarm(model)
 
     async def supervise_once(self):
         await self.start_preferences()
@@ -634,6 +782,10 @@ class Daemon:
                 self.errors.pop(model, None)
                 self.retry_counts.pop(model, None)
                 self.last_retry_log.pop(model, None)
+                self.wake_at.pop(model, None)
+                self.woken_failures.pop(model, None)
+                if model in self.down_since:
+                    logger.info('%s: session ready again after %.1f s', model, time.monotonic() - self.down_since.pop(model))
             if task.done():
                 await self.collect_session(model, task)
         devices = await asyncio.to_thread(discover)
@@ -649,8 +801,14 @@ class Daemon:
             if (model in self.sessions or self.suspended or not self.seat_active or not self.sleep_monitor_ready
                     or not self.coordinator.available or self.coordinator.focus_pending):
                 continue
-            if time.monotonic() < self.retry_at.get(model, 0):
-                continue
+            now = time.monotonic()
+            woken = False
+            if now < self.retry_at.get(model, 0):
+                wake = self.wake_at.get(model)
+                if wake is None or now < wake or not self.activity.active(model):
+                    continue
+                woken = True
+                logger.debug('%s: the mouse sent input; retrying now', model)
             matches = [d for d in devices if d.model == model]
             if len(matches) != 1:
                 self.errors[model] = 'Connect exactly one transport for this mouse' if matches else 'Mouse not connected'
@@ -658,7 +816,12 @@ class Daemon:
             session = (self.session_factory or DeviceSession)(matches[0], self.coordinator, journal_directory(),
                                                               self.request_pin, trace_controls=self.trace_controls,
                                                               seat_active=lambda: self.seat_active)
+            self.activity.disarm(model)
+            (self.woken.add if woken else self.woken.discard)(model)
             session.quiet_retry_error = self.last_retry_log.get(model, '')
+            session.snapshot_cache = self.snapshots
+            session.dpi_target = lambda model=model: self.preferences.restore_target(model)
+            session.dpi_changed = lambda pair, model=model: self.remember_dpi(model, pair)
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
             log = logger.debug if model in self.last_retry_log else logger.info
@@ -752,6 +915,8 @@ class Daemon:
         for key in set(self.mode_recovery) - keys:
             # A replugged mouse is checked again from scratch.
             self.clear_mode_error(self.mode_recovery.pop(key), key[0])
+            self.snapshots.pop(key[0], None)
+            self.activity.disarm(key[0])
             self.reset_retry(key[0])
 
     def clear_mode_error(self, record, model):
@@ -819,6 +984,8 @@ class Daemon:
                     self.sleep_monitor_ready = True
                 if text == b'boolean true':
                     self.suspended = True
+                    # Another system may run before the resume (hibernation).
+                    self.snapshots.clear()
                     await self.release_engines('Suspend release failed: ')
                     for session in self.sessions.values():
                         session.stop_requested.set()
@@ -971,6 +1138,7 @@ class Daemon:
                 self.requested.clear()
             for session in self.sessions.values():
                 session.stop_requested.set()
+            self.activity.close_all()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
             # Admitted profile switches settle (bounded by the file-lock wait).
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)
@@ -985,7 +1153,7 @@ class Daemon:
             os.close(lock_fd)
 
 
-async def request(command, *, model=None, profile=None, path=None, config_path=None):
+async def request(command, *, model=None, profile=None, path=None, config_path=None, settings=None):
     reader, writer = await asyncio.open_unix_connection(str(path or socket_path()), limit=1024 * 1024)
     try:
         data = {'command': command}
@@ -993,6 +1161,8 @@ async def request(command, *, model=None, profile=None, path=None, config_path=N
             data['model'] = model
         if profile is not None:
             data['profile'] = profile
+        if settings is not None:
+            data['settings'] = settings
         if config_path is not None:
             data['config_path'] = str(Path(config_path).resolve())
         writer.write((json.dumps(data) + '\n').encode())

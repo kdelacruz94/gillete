@@ -1187,3 +1187,60 @@ def test_held_hypershift_on_wheel_up_is_refused_with_the_availability_message(ap
         assert not window.toast.undo.isVisibleTo(window)
     finally:
         close(window)
+
+
+# ---- DPI card -------------------------------------------------------------------------------
+
+def dpi_view(dpi=(800, 800), active=2, keep=True, saved=None):
+    return {'model': V2, 'product': 0xB4, 'writable': True, 'dpi_max': 30000, 'dpi': list(dpi), 'polling': 1000,
+            'stages': {'active': active, 'values': [[400, 400], [800, 800], [1800, 1800]]},
+            'settings': {'dpi': '01', 'stages': '01', 'polling': '01'}, 'keep_dpi': keep, 'saved_dpi': saved}
+
+
+def wait_for_job(app, card):
+    import time
+    deadline = time.monotonic() + 3
+    while card.job is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.005)
+    assert card.job is None
+
+
+def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeypatch):
+    from gillete import gui_a_dpi
+    calls, replies = [], [dpi_view(), dpi_view((1800, 1800), 3, saved=[1800, 1800]),
+                          {'model': V2, 'keep_dpi': False, 'saved_dpi': [1800, 1800]}]
+
+    async def request(command, **kwargs):
+        calls.append((command, kwargs.get('settings')))
+        return replies.pop(0)
+    monkeypatch.setattr(gui_a_dpi, 'request', request)
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        card = window.mice[V2].dpi_card
+        assert 'isn’t controlling' in card.summary.text() and not card.exact.isEnabled()
+        window.service.last = status()
+        window.service_status(window.service.last)
+        assert calls == []  # Nothing is read until the Performance page is shown.
+        window.mice[V2].show_sub('perf')
+        wait_for_job(app, card)
+        assert calls == [('settings-read', None)]
+        assert card.summary.text() == 'Now: 800 DPI · stage 2 of 3 · polling 1000 Hz'
+        assert [b.text() for b in card.stage_buttons] == ['400', '800', '1800']
+        assert card.stage_buttons[1].isChecked() and card.keep.isChecked()
+        card.stage_buttons[2].click()
+        wait_for_job(app, card)
+        assert calls[-1] == ('settings-apply', {'reviewed': dpi_view()['settings'], 'draft': {'dpi': [1800, 1800]}})
+        assert card.summary.text().startswith('Now: 1800 DPI · stage 3 of 3')
+        assert '1800 DPI' in card.keep_note.text()
+        card.keep.click()
+        wait_for_job(app, card)
+        assert calls[-1] == ('dpi-keep', {'keep': False})
+        assert not card.keep.isChecked() and card.keep_note.text().startswith('Off')
+        window.service.last = status()
+        window.service.last['devices'][V2]['active'] = False
+        window.service_status(window.service.last)
+        assert card.view is None and 'isn’t controlling' in card.summary.text()
+        assert len(calls) == 3  # Status updates never read the mouse.
+    finally:
+        close(window)

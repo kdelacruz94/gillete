@@ -237,7 +237,9 @@ class ServicePanel(QWidget):
         for model, name in zip(MODELS, ('Naga V2 HyperSpeed', 'Naga V3 Pro')):
             state = data['devices'][model]
             retry = state.get('retry_in_ms', 0)
-            phase = ('active' if state['active'] else
+            phase = ('waking up' if state['active'] and state.get('waking') else
+                     'active' if state['active'] else
+                     'reconnects when the mouse is used' if state['requested'] and state.get('retry_on_input') else
                      f'retrying in {(retry + 999) // 1000}s' if state['requested'] and retry else
                      'waiting to reconnect' if state['requested'] and state['error'] else
                      'starting' if state['requested'] else

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHea
                                QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from .gui_a_dpi import DpiCard
 from .gui_a_parts import Choice, card, host, push, restyle, text
 from .gui_a_style import FROM_MOUSE, HYPERSHIFT, MUTED
 from .gui_photo import PhotoStage
@@ -379,10 +380,12 @@ class MouseTab(QWidget):
         return scroll
 
     def performance_cards(self):
-        frame, layout = card('DPI and polling', 'Read the mouse, then choose Edit DPI and polling. '
-                                                'Every change is shown for review before it is written.')
+        self.dpi_card = DpiCard(self)
+        frame, layout = card('Read the mouse directly', 'For when Gillete is not controlling this mouse: '
+                                                        'read it, then choose Edit DPI and polling. Every change '
+                                                        'is shown for review before it is written.')
         layout.addWidget(self.perf_host)
-        return [frame]
+        return [self.dpi_card.frame, frame]
 
     def memory_cards(self):
         slots = ('The Naga V2 has one profile slot.' if self.model == MODELS[0] else
@@ -445,6 +448,8 @@ class MouseTab(QWidget):
     def show_sub(self, key):
         self.subtabs.select(key)
         self.pages.setCurrentIndex([k for k, _ in self.SUBTABS].index(key))
+        if key == 'perf':
+            self.dpi_card.refresh()
         self.list_toggle.setVisible(key == 'cust' and self.window.images.available(self.model))
         self.window.place_panels(self)
 
@@ -521,6 +526,7 @@ class MouseTab(QWidget):
         self.owner.setToolTip(summary.detail)
         self.hand_back.setVisible(state is not None and controlled)
         self.take_over.setVisible(state is not None and not controlled)
+        self.dpi_card.status_changed(self.subtabs.current == 'perf' and self.isVisible())
 
     @staticmethod
     def banner_message(summary, link):

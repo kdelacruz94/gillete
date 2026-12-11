@@ -9,6 +9,7 @@ In nushell, prefix external commands with `^` (for example `^cp -a`).
 | What | Where |
 |---|---|
 | Profiles and settings | `~/.config/gillete/profiles.json` (`$XDG_CONFIG_HOME/gillete`) |
+| DPI to put back on reconnect | `~/.config/gillete/devices.json` (missing until a DPI is set through Gillete) |
 | Recovery journals and save receipts | `~/.local/state/gillete/` (`$XDG_STATE_HOME/gillete`) |
 | Start with desktop entry | `~/.config/autostart/org.gillete.Gillete.desktop` |
 | Background service | user unit `gillete.service` (`/usr/lib/systemd/user/gillete.service`) |
@@ -170,7 +171,11 @@ minor upgrade while Gillete is installed. Upgrade in one sitting:
    and `session_active`.
 2. **Power and battery.** `Device timeout` means the receiver could not reach
    the mouse: it is off, asleep, out of range or out of battery. Switch it on,
-   move it to wake it, or charge it.
+   move it to wake it, or charge it. While `retry_on_input` is true the service
+   reconnects as soon as the mouse sends anything; `retry_in_ms` is then only
+   the fallback. The log line `session ready again after N s` gives how long a
+   reconnect took, and `mouse answered again after waking` marks a wake the
+   session rode out without reconnecting.
 3. **Receiver placement.** Use a front port or the extension cable, away from
    USB 3 ports and hubs, which interfere with 2.4 GHz receivers.
 4. **Another program owns the mouse.** Stop other remappers and Razer tools
