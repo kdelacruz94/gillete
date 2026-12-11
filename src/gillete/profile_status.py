@@ -40,6 +40,8 @@ def connection(status, model, discovered) -> str:
 
 
 def retrying(state) -> str:
+    if state.get('retry_on_input'):
+        return ' (reconnects when you move the mouse)'
     milliseconds = state.get('retry_in_ms') or 0
     return f' (retrying in {(milliseconds + 999) // 1000} s)' if milliseconds > 0 else ''
 
@@ -60,6 +62,9 @@ def mouse_state(status, model, discovered=()) -> MouseState:
             return MouseState('error', 'Profile file problem: ' + problem,
                               'Gillete keeps remapping this mouse with the profiles it loaded before.')
         failed = state.get('action_error') or ''
+        if state.get('waking'):
+            return MouseState('active', 'Remapped by Gillete', 'Waking up: buttons are mapped again as soon '
+                                                               'as the mouse answers; the pointer already moves.')
         return MouseState('active', 'Remapped by Gillete', 'Last action failed: ' + failed if failed else '')
     if problem:
         return MouseState('error', 'Stopped: ' + problem, 'Gillete can’t use the profile file until it is fixed.')

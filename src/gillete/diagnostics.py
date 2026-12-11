@@ -111,7 +111,8 @@ def findings(device, devices, *, uinput_access=None, service=None, service_error
         detail = 'The running service did not report its USB route. Restart it before relying on transport-specific ownership information.'
     elif state.get('requested'):
         retry = state.get('retry_in_ms', 0)
-        phase, ownership = (f'Retry in {(retry + 999) // 1000}s' if retry else 'Waiting to start'), 'Not tested'
+        phase, ownership = ('Retry when the mouse is used' if state.get('retry_on_input') else
+                            f'Retry in {(retry + 999) // 1000}s' if retry else 'Waiting to start'), 'Not tested'
         detail = 'Software control is requested; the service has not reported an active transport.'
     else:
         phase, ownership = 'Disabled', 'Not tested'

@@ -86,8 +86,11 @@ the service state and **Stop all**, which stops every running macro and repeat.
 
 - A mouse tab has four pages. **Customize** shows the mouse's photo (or a button
   list); click a button to edit its Normal or HyperShift action in the profile
-  chosen at the top. **Performance** reads the mouse and opens **Edit DPI and
-  polling**. **Mouse memory** shows what is stored on the mouse, with **Save to
+  chosen at the top. **Performance** shows the mouse's DPI while Gillete
+  controls it: pick a stage or type an exact DPI, change the stages and polling
+  rate, and choose whether Gillete puts that DPI back whenever the mouse
+  reconnects. Its second card reads a mouse Gillete is not controlling and opens
+  **Edit DPI and polling**. **Mouse memory** shows what is stored on the mouse, with **Save to
   Mouse**, restore from a recovery journal, a Linux profile created from a read,
   and the native macro tools. **Status** shows the connection, who controls the
   mouse (**Take it over**, **Hand back to input-remapper…**) and the read-only
@@ -297,9 +300,21 @@ conflicts instead of stopping another application.
 If focus monitoring disconnects, new mapped input is blocked and normal mouse
 mode is restored. Reconnection waits for monitoring to return; macros do not
 resume automatically.
-When a mouse disappears or its reply times out, the service waits five seconds
-before trying a new session. Software control shows the retry countdown or the
-reason it is waiting. Reconnection requires one transport for that model and
+A wireless mouse waking from sleep sends input before its receiver answers
+queries, sometimes for several seconds. The session keeps running through that:
+the pointer moves at once, new presses are held back until the mouse confirms
+it is still in driver mode (at most 15 seconds), and then mapping resumes with
+no reconnect. A mouse that comes back in normal mode (it was switched off and
+on) reconnects at once.
+When a session does end because the mouse stopped answering, the service
+watches the mouse's input nodes, read-only, and starts a new session as soon as
+the mouse sends anything (about a second after it wakes). With no input it
+retries only rarely, backing off to five minutes, because every attempt is a
+burst of radio traffic that can keep an idle mouse from sleeping. A reconnect of
+the same mouse reuses its last full read (a few queries instead of one per
+stored button); enabling a mouse, a replug or a suspend reads it in full again.
+Software control shows "reconnects when the mouse is used", the retry countdown
+or the reason it is waiting. Reconnection requires one transport for that model and
 working desktop monitoring; any retained mode lease is recovered before new
 input ownership. Mapping, permission, ownership and recovery errors stop automatic
 activation and remain visible until addressed. A device retry never resends an
@@ -453,6 +468,12 @@ rates of 125/500/1000 Hz. Review the before/after values before saving. Current
 DPI and the stage table are preserved separately, including existing Synapse
 values that differ. Settings saves reject stale previews and keep recovery
 journals for the entire affected group. Physical settings acceptance is ongoing.
+The **DPI** card above it does the same through the running service, without
+disabling the mouse. With **Put this DPI back whenever the mouse reconnects**
+on (the default), the last DPI set there or by a mapped DPI button is kept in
+`~/.config/gillete/devices.json` and set again at the start of every session.
+That undoes DPI changes the mouse's own buttons made while Gillete was not in
+control. Nothing is written when the mouse already has that DPI.
 The same read shows reported battery level and firmware when those queries
 succeed; unavailable values are identified explicitly.
 

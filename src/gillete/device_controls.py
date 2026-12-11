@@ -5,13 +5,15 @@ does not call them or write settings. Durable recovery covers uncertain writes.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from .onboard import durable_json
 from .device_action_support import decode_wheel_mode
 from .journals import SERVICE, finished
 from .protocol import Command, ProtocolError
-from .settings import SettingsPlan, SettingsTransaction, Stages, encode_dpi, query
+from .settings import (SPECS, SettingsPlan, SettingsTransaction, Stages, decode_dpi, encode_dpi,
+                       plan as plan_settings, query, validate_pair)
 
 
 class Controls:
@@ -56,6 +58,7 @@ class Controls:
             raise
 
     def dpi(self, direction):
+        """Step the DPI stage; returns the (x, y) DPI the mouse is now set to."""
         if direction not in ('up', 'down'):
             raise ProtocolError('Unknown DPI direction')
         before = {name: self.io.execute(query(name)) for name in ('stages', 'dpi')}
@@ -63,9 +66,59 @@ class Controls:
         target = min(len(stages.values), max(1, stages.active + (1 if direction == 'up' else -1)))
         after = {'stages': b'\1' + bytes((target,)) + before['stages'][2:],
                  'dpi': encode_dpi(before['dpi'], stages.values[target - 1], self.io.product)}
+        self.transaction(SettingsPlan(before, after))
+        return stages.values[target - 1]
+
+    def set_dpi(self, pair):
+        """Put the mouse at this (x, y) DPI; returns whether anything was written.
+
+        A stage with exactly this value becomes the selected stage, so the
+        mouse's own DPI buttons step from it. Otherwise only the current DPI
+        changes and the stage table is left as it is. Nothing is written when
+        the mouse is already at this DPI.
+        """
+        product = self.io.product
+        self.require_writable()
+        target = validate_pair(pair, product)
+        before = {name: self.io.execute(query(name)) for name in ('stages', 'dpi')}
+        stages = Stages.decode(before['stages'], product)
+        if decode_dpi(before['dpi'], product) == target:
+            return False
+        match = next((i for i, value in enumerate(stages.values, 1) if value == target), None)
+        after = {'stages': (before['stages'] if match is None or match == stages.active
+                            else b'\1' + bytes((match,)) + before['stages'][2:]),
+                 'dpi': encode_dpi(before['dpi'], target, product)}
+        self.transaction(SettingsPlan(before, after))
+        return True
+
+    def require_writable(self):
+        if self.io.product == 0xE7:
+            raise ProtocolError('Wired DPI and polling writes still need hardware validation')
+
+    def transaction(self, plan):
         path = self.state / f'settings-{uuid4().hex}.json'
-        SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=3,
-                            owner=SERVICE).apply(SettingsPlan(before, after))
+        return SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=3,
+                                   owner=SERVICE).apply(plan)
+
+    def read_settings(self):
+        """The live DPI, stage table and polling rate, as the hex a Snapshot stores."""
+        return {name: self.io.execute(query(name)).hex() for name in SPECS}
+
+    def apply_settings(self, reviewed, draft):
+        """Apply a reviewed SettingsDraft in driver mode.
+
+        `reviewed` is the read the change was prepared from. The transaction
+        re-reads the mouse first and refuses if it no longer matches.
+        """
+        self.require_writable()
+        if set(reviewed) - set(SPECS):
+            raise ProtocolError('Unknown device setting')
+        if draft.dpi is not None and draft.stages is None and draft.active is None and draft.polling is None:
+            # Just a DPI: the same as a DPI the service puts back, including
+            # selecting the stage that holds it.
+            return self.set_dpi(draft.dpi)
+        prepared = SimpleNamespace(product=self.io.product, settings=dict(reviewed))
+        return self.transaction(plan_settings(prepared, draft))
 
     def native(self, target):
         if self.io.product not in (0xE7, 0xE8):
