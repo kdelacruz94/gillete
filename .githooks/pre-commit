@@ -6,7 +6,7 @@ set -eu
 root="$(git rev-parse --show-toplevel)"
 for candidate in python3 python; do
     if command -v "$candidate" >/dev/null 2>&1; then
-        exec "$candidate" "$root/tools/check.py"
+        exec "$candidate" "$root/tools/check.py" --staged
     fi
 done
 echo 'pre-commit: no python interpreter found; refusing the commit.' >&2
