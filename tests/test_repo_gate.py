@@ -13,6 +13,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -139,3 +140,37 @@ def test_a_hook_environment_does_not_reach_the_suite(tmp_path):
         cwd=Path(__file__).parent, env=hook, capture_output=True, text=True, check=False,
     )
     assert done.returncode == 0, done.stdout[-2000:]
+
+
+def test_hook_checks_only_the_selected_index(tmp_path):
+    repo = tmp_path
+    # Use Git's alternate index just as a path-limited commit does.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_INDEX_FILE"] = str(repo / ".git" / "selected")
+    git = ["git", "-c", "core.hooksPath=.githooks"]
+    subprocess.run([*git, "init", "--template=", "-q"], cwd=repo, env=env, check=True)
+    (repo / ".githooks").mkdir()
+    shutil.copy(ROOT / ".githooks/pre-commit", repo / ".githooks/pre-commit")
+    scripts = repo / "tools"
+    scripts.mkdir()
+    # The staged entry point is a small probe, so this cannot recurse into the suite.
+    entry = scripts / "check.py"
+    entry.write_text(
+        'from pathlib import Path\n'
+        'import os\n'
+        "assert 'GIT_INDEX_FILE' not in os.environ\n"
+        "assert Path(__file__).resolve().parents[1].joinpath('input').read_text() == 'good', 'wrong candidate'\n"
+        "print('candidate verified')\n", encoding="utf-8")
+    subprocess.run([*git, "add", "."], cwd=repo, env=env, check=True)
+    shutil.copy(ROOT / "tools/check.py", entry)
+    for staged, disk, expected in (("bad", "good", "wrong candidate"), ("good", "bad", "candidate verified")):
+        target = repo / "input"
+        target.write_text(staged, encoding="utf-8")
+        subprocess.run([*git, "add", "input"], cwd=repo, env=env, check=True)
+        target.write_text(disk, encoding="utf-8")
+        run = subprocess.run([*git, "hook", "run", "pre-commit"], cwd=repo, env=env,
+                             capture_output=True, text=True, check=False)
+        output = run.stdout + run.stderr
+        assert expected in output, output[-1500:]
+        assert (run.returncode == 0) == (staged == "good")
+        assert target.read_text(encoding="utf-8") == disk

@@ -11,11 +11,13 @@ Arm it as a pre-commit hook once per clone:
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,10 +60,41 @@ def run_step(label, command):
         raise SystemExit(f'check: FAILED at {label!r} (exit {done.returncode})')
 
 
+def checkout_tree(tree: bytes, dest: Path, env: dict[str, str]) -> None:
+    """Give tests their own tracked files and index, without the caller's refs."""
+    packed = subprocess.check_output(['git', 'pack-objects', '--stdout', '--revs'], cwd=ROOT, input=tree)
+    fmt = 'sha256' if len(tree.strip()) == 64 else 'sha1'
+
+    def git(*args: str, data: bytes | None = None) -> None:
+        subprocess.run(['git', *args], cwd=dest, env=env, input=data, check=True)
+
+    git('init', '-q', '--template=', f'--object-format={fmt}')
+    git('unpack-objects', '-q', data=packed)
+    git('read-tree', tree.decode('ascii').strip())
+    git('-c', 'core.autocrlf=false', 'checkout-index', '--all')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--lint-only', action='store_true', help='Run the linter and skip the test suite.')
+    parser.add_argument('--staged', action='store_true', help='Run the checks on the selected Git index.')
     args = parser.parse_args(argv)
+
+    if args.staged:
+        # Only the export should inherit Git's temporary index for commit --only.
+        git = ['git', 'write-tree']
+        tree = subprocess.check_output(git, cwd=ROOT)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        with tempfile.TemporaryDirectory(prefix='gillete-index-') as tmp:
+            snapshot = Path(tmp).resolve()
+            checkout_tree(tree, snapshot, env)
+            cmd = [sys.executable, '-B', 'tools/check.py']
+            if args.lint_only:
+                cmd.append('--lint-only')
+            subprocess.run(cmd, cwd=snapshot, env=env, check=True)
+        if subprocess.check_output(git, cwd=ROOT) != tree:
+            raise SystemExit('check: staged tree changed during verification. Run the gate again.')
+        return 0
 
     run_step('ruff', ruff_command(ruff_pin(), installed_ruff_version(), shutil.which('uv')))
     if not args.lint_only:
