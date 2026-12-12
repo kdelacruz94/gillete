@@ -121,6 +121,21 @@ def test_new_ids_cannot_collide_with_another_incoming_profile(monkeypatch):
     assert result.profiles['work'].name == 'Local Work'
 
 
+@pytest.mark.parametrize('activate_rules', [False, True])
+@pytest.mark.parametrize('allow_actions', [False, True])
+def test_import_rule_activation_and_input_actions_are_independent(activate_rules, allow_actions):
+    source = library()
+    bundle = transfer.parse_bundle(transfer.export_document(source, 'work'))
+    plan = transfer.plan_import(Configuration(), bundle)
+    result = plan.configuration(activate_rules=activate_rules, allow_actions=allow_actions)
+
+    # The second rule was disabled at export and must stay disabled.
+    assert [rule.enabled for rule in result.rules] == [activate_rules, False]
+    sequence_action = source.profiles['work'].common.normal['side_2']
+    assert result.profiles[plan.root].common.normal['side_2'] == (
+        sequence_action if allow_actions else Action('disabled'))
+
+
 def test_import_rule_activation_is_optional_and_preserves_source_disabled_state_and_ties():
     source = library()
     destination = Configuration()
