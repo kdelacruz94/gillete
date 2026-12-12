@@ -118,10 +118,15 @@ class DpiCard:
         if 'dpi' in view:
             self.show_view(view)
         elif self.view is not None:
-            self.view.update(keep_dpi=view.get('keep_dpi'), saved_dpi=view.get('saved_dpi'))
+            self.view.update(keep_dpi=view.get('keep_dpi'), saved_dpi=view.get('saved_dpi'),
+                             warning=view.get('warning'))
             self.show_view(self.view)
 
     def failed(self, error):
+        # A click changes a checkable button before the service replies.
+        # Leave only the last confirmed selection checked on failure.
+        if self.view is not None:
+            self.show_view(self.view)
         self.message.setText(error)
 
     def finished(self):
@@ -135,8 +140,8 @@ class DpiCard:
         self.send('settings-apply', {'reviewed': self.view['settings'], 'draft': draft}, message)
 
     # ---- actions ------------------------------------------------------------------------------
-    def choose_stage(self, pair):
-        self.apply({'dpi': list(pair)}, f'Setting {dpi_label(pair)}…')
+    def choose_stage(self, index, pair):
+        self.apply({'active': index, 'dpi': list(pair)}, f'Selecting stage {index} ({dpi_label(pair)})…')
 
     def set_exact(self):
         value = self.exact.value()
@@ -176,17 +181,19 @@ class DpiCard:
             return
         current, stages = tuple(view['dpi']), view['stages']
         polling = f" · polling {view['polling']} Hz" if view.get('polling') else ''
-        stage = (f" · stage {stages['active']} of {len(stages['values'])}"
-                 if tuple(stages['values'][stages['active'] - 1]) == current else ' · not one of the stages')
+        active = stages['active']
+        at_stage = tuple(stages['values'][active - 1]) == current
+        stage = (f" · stage {active} of {len(stages['values'])}" if at_stage
+                 else f' · custom DPI, stepping from stage {active}')
         self.summary.setText(f'Now: {dpi_label(current)}{stage}{polling}')
         for index, pair in enumerate(stages['values'], 1):
             button = QPushButton(dpi_label(pair).replace(' DPI', ''))
             button.setCheckable(True)
-            button.setChecked(tuple(pair) == current)
+            button.setChecked(at_stage and index == active)
             button.setProperty('seg', True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setToolTip(f'Stage {index}: {dpi_label(pair)}')
-            button.clicked.connect(lambda _checked=False, p=tuple(pair): self.choose_stage(p))
+            button.clicked.connect(lambda _checked=False, i=index, p=tuple(pair): self.choose_stage(i, p))
             restyle(button)
             self.stages_layout.addWidget(button)
             self.stage_buttons.append(button)
@@ -202,6 +209,8 @@ class DpiCard:
         else:
             note = 'Gillete puts back the next DPI you set here or with a mapped DPI button.'
         self.keep_note.setText(note)
-        if not view.get('writable', True):
+        if view.get('warning'):
+            self.message.setText(view['warning'])
+        elif not view.get('writable', True):
             self.message.setText('On the USB-C cable the DPI can be read but not yet changed here.')
         self.set_enabled(self.job is None)

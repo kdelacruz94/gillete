@@ -20,7 +20,7 @@ import time
 
 from . import build_identity
 from .activity import ActivityWatch
-from .device_prefs import FILE_NAME as DEVICE_PREFERENCES, DevicePreferences
+from .device_prefs import DevicePreferences, preference_path
 from .device_session import DeviceSession, SessionInterrupted, recover_device_mode
 from .onboard import durable_json
 from .settings import SettingsDraft
@@ -146,9 +146,10 @@ class Daemon:
         # The last full read of each mouse, reused when the same mouse
         # reconnects (DeviceSession.inspect_mouse).
         self.snapshots = {}
-        self.preferences = DevicePreferences(store.path.parent / DEVICE_PREFERENCES)
+        self.preferences = DevicePreferences(preference_path(store.path))
         self.preferences.load()
         self.preferences_lock = asyncio.Lock()
+        self.preference_warning = ''
         # Leftover driver-mode recovery per discovered device, keyed by (model,
         # product, USB path): the journal-directory state last scanned, lease
         # names already checked, and the last failure with its retry time.
@@ -188,7 +189,9 @@ class Daemon:
         self.publication_lock = self.coordinator.publication
         self.pin_tasks = set()
         self.config_token = None
-        self.config_digest = digest
+        # Only identify bytes that were successfully published. In particular,
+        # a repeated parse failure must not look like a return to a good file.
+        self.config_digest = digest if prepared is not None else None
         self.config_checked_at = 0.0
         self.clock = time.monotonic
 
@@ -303,13 +306,14 @@ class Daemon:
                     encoded = await save
                 except Exception:
                     raise asyncio.CancelledError from None
-                self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
                 await self.publish(prepared)
+                self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
+                self.config_error = ''
                 raise
             # The watcher re-reads the new file once and finds it is what was
             # just published, so it does not parse it again.
-            self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
             await self.publish(prepared)
+            self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
             self.config_error = ''
 
     def status(self):
@@ -337,6 +341,7 @@ class Daemon:
                 'emergency_shortcut_restart_required': bool(emergency and config
                                                             and self.emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
+                'preference_warning': self.preference_warning,
                 'owned_leases': sorted(str(s.lease.path) for m, s in self.sessions.items()
                                        if getattr(s, 'lease', None) and not (m in self.tasks and self.tasks[m].done())),
                 'devices': {model: {'requested': model in self.requested,
@@ -595,17 +600,18 @@ class Daemon:
                                    active=draft.get('active'), polling=draft.get('polling'))
             await session.apply_settings(reviewed, change)
         view = settings_view(await session.read_settings(), model, session.device.product_id)
-        if command == 'settings-apply' and self.preferences.remember(model, view['dpi']):
+        if command == 'settings-apply' and (self.preferences.remember(model, view['dpi']) or self.preference_warning):
             await self.save_preferences()
         return {**view, **self.preference_view(model)}
 
     def preference_view(self, model):
         entry = self.preferences.entry(model)
-        return {'keep_dpi': entry['keep_dpi'], 'saved_dpi': list(entry['dpi']) if entry['dpi'] else None}
+        return {'keep_dpi': entry['keep_dpi'], 'saved_dpi': list(entry['dpi']) if entry['dpi'] else None,
+                'warning': self.preference_warning}
 
     def remember_dpi(self, model, pair):
         """A mapped DPI button set this DPI: put it back after the next reconnect."""
-        if self.preferences.remember(model, pair):
+        if self.preferences.remember(model, pair) or self.preference_warning:
             task = asyncio.create_task(self.save_preferences())
             self.pin_tasks.add(task)
             task.add_done_callback(self.pin_tasks.discard)
@@ -614,9 +620,11 @@ class Daemon:
         async with self.preferences_lock:
             document = self.preferences.document()
             try:
-                await asyncio.to_thread(durable_json, self.preferences.path, document)
+                await asyncio.to_thread(self.preferences.save, document, writer=durable_json)
+                self.preference_warning = ''
             except OSError as error:
-                logger.warning('Device preferences could not be saved: %s', error)
+                self.preference_warning = f'DPI preferences are in effect for this session only. Could not save: {error}'
+                logger.warning('%s', self.preference_warning)
 
     async def client(self, reader, writer):
         try:
@@ -852,7 +860,7 @@ class Daemon:
         return data, hashlib.sha256(data).hexdigest()
 
     async def read_changed_config(self):
-        """The PreparedConfig if the profile file changed since it was last read, else None."""
+        """Return the candidate configuration and its digest, or None if unchanged."""
         now = self.clock()
         try:
             stat = self.store.path.stat()
@@ -868,13 +876,11 @@ class Daemon:
             raise ConfigurationError('Configuration exceeds size limit')
         data, digest = await asyncio.to_thread(self.read_profile_file)
         if digest == self.config_digest:
-            if self.coordinator.prepared is not None:
-                self.config_error = ''
+            self.config_error = ''
             return None
-        self.config_digest = digest
         if data is None:
-            return await asyncio.to_thread(prepare, Configuration())
-        return await asyncio.to_thread(parse_prepared, data, self.store.path)
+            return await asyncio.to_thread(prepare, Configuration()), digest
+        return await asyncio.to_thread(parse_prepared, data, self.store.path), digest
 
     async def recover_modes(self, devices):
         """Return mice with no live session to normal mode after a crash.
@@ -930,29 +936,25 @@ class Daemon:
 
     async def _reload_config(self):
         try:
-            prepared = await self.read_changed_config()
-            if prepared is None:
+            candidate = await self.read_changed_config()
+            if candidate is None:
                 return
-            # The file changed: publish it. Mice whose selected profile is
-            # unchanged keep running it (the coordinator compares tokens).
-            try:
-                self.validate_config(prepared)
-            except Exception:
-                # The rejection depends on the running mice, not only on the
-                # file: check the same file again at the next forced recheck.
-                self.config_digest = None
-                raise
+            prepared, digest = candidate
+            self.validate_config(prepared)
             inert = self.coordinator.prepared is None
             await self.publish(prepared)
             if inert:
                 self.apply_startup(prepared)
+            self.config_digest = digest
             self.config_error = ''
         except Exception as error:
             # A rejected change stops nothing: the mice keep the last good
             # configuration until a valid file is published. Any failure is
             # reported this way, so the watch task never dies.
-            self.config_error = 'Latest profile change was not applied: ' + (str(error) or type(error).__name__)
-            logger.exception('Latest profile change was not applied')
+            message = 'Latest profile change was not applied: ' + (str(error) or type(error).__name__)
+            if self.config_error != message:
+                self.config_error = message
+                logger.exception('Latest profile change was not applied')
 
     async def watch_config(self):
         while not self.shutdown.is_set():

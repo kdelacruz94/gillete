@@ -108,6 +108,18 @@ def _recover_step(path, document):
     return f'Restore it with: {command} (or Restore from recovery journal on the mouse page)'
 
 
+def native_status(path, document):
+    """Older Undo operations only marked the child before restoring bindings."""
+    status = document.get('status')
+    if status == 'saved-readback-verified':
+        child = _read(path.with_name('profile-binding-recovery.json'))
+        # Even a verified child leaves parent-level verification and cleanup.
+        if (child and child.get('version') == 1 and isinstance(child.get('entries'), list)
+                and child.get('status') in ('restore-required', 'restored-readback-verified')):
+            return 'recovery-required'
+    return status
+
+
 def scan_interrupted(directory, owned_leases=()):
     """Non-terminal journals in the managed layouts, with each kind's next step.
 
@@ -132,11 +144,13 @@ def scan_interrupted(directory, owned_leases=()):
                 result.append(_entry(path, document, _recover_step(path, document)))
     for path in _paths(directory, '*/profile.json'):
         document = _read(path)
-        status = document and document.get('status')
-        if (document and document.get('kind') == 'native-macro-profile-transaction' and isinstance(status, str)
-                and (status in ('armed', 'saving-profile-bindings', 'deleting-owned-unreferenced-asset',
-                                'recovery-required') or status.startswith(('allocating-', 'uploading-')))):
-            result.append(_entry(path, document, NATIVE_STEP))
+        if not document or document.get('kind') != 'native-macro-profile-transaction':
+            continue
+        status = native_status(path, document)
+        if isinstance(status, str) and (status in ('armed', 'saving-profile-bindings',
+                                                  'deleting-owned-unreferenced-asset', 'recovery-required')
+                                         or status.startswith(('allocating-', 'uploading-'))):
+            result.append(_entry(path, dict(document, status=status), NATIVE_STEP))
     for path in _paths(directory, '*/cleanup.json'):
         document = _read(path)
         status = document and document.get('status')

@@ -86,7 +86,9 @@ class ImportPreview(QDialog):
                     item.setToolTip('This action launches a program, runs a macro or sends a power or system key.')
                 self.actions.setItem(row, column, item)
         self.allow_actions = QCheckBox(ALLOW_ACTIONS)
+        self.allow_actions.setEnabled(not self.plan.activation_issue)
         self.actions_caption = QLabel()
+        self.actions_caption.setTextFormat(Qt.TextFormat.PlainText)
         self.actions_caption.setWordWrap(True)
         self.allow_actions.toggled.connect(lambda _: self.update_actions_caption())
         self.update_actions_caption()
@@ -97,6 +99,10 @@ class ImportPreview(QDialog):
     def update_actions_caption(self):
         count = self.actions.rowCount()
         noun = 'button action' + ('' if count == 1 else 's')
+        if self.plan.activation_issue:
+            self.actions_caption.setText(f'{count} imported {noun} will be saved disabled. '
+                                         + self.plan.activation_issue)
+            return
         self.actions_caption.setText(f'{count} imported {noun} will be imported as they are.'
                                      if self.allow_actions.isChecked() else
                                      f'{count} imported {noun} will be saved disabled. '

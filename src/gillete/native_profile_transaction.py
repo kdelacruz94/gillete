@@ -414,6 +414,10 @@ def undo(io, path, *, preserve_unrelated=False):
     validate_recovery(document, path)
     if type(preserve_unrelated) is not bool:
         raise ProtocolError('Undo scope must be an explicit boolean')
+    # The binding child can finish before native asset cleanup. Keep the
+    # parent discoverable throughout, including a process exit during either.
+    document['status'] = 'recovery-required'
+    durable_json(path, document)
     try:
         if preserve_unrelated:
             from .native_profile_undo import restore_affected

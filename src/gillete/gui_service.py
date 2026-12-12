@@ -254,6 +254,8 @@ class ServicePanel(QWidget):
                 lines.append(f"{name}: {state['action_error']}")
         if data['configuration_error']:
             lines.append('Configuration: ' + data['configuration_error'])
+        if data.get('preference_warning'):
+            lines.append(data['preference_warning'])
         self.info.setPlainText('\n'.join(lines))
         self.updated.emit(data)
 

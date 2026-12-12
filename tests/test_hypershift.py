@@ -1,11 +1,12 @@
 import asyncio
+from dataclasses import replace
 
 from evdev import ecodes as E
 
 from gillete.engine import Engine
 from gillete.hypershift import availability
 from gillete.macros import KeyLedger, RecordingOutput
-from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile
+from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile, sequence
 from gillete.reports import Frame
 from gillete.runtime import Router
 from gillete.stored_actions import unresolved
@@ -43,6 +44,20 @@ def test_shared_profiles_respect_model_specific_controls_and_trigger_overrides()
     only_v3 = Profile('v3', 'V3', Layers(shifted={'ring_finger': Action('keys', keys=('KEY_A',))}))
     assert not availability(only_v3, MODELS[0], saved_defaults(MODELS[0])).issues
     assert availability(only_v3, MODELS[1], saved_defaults(MODELS[1])).issues
+
+
+def test_wheel_pulses_refuse_held_macros_and_turbo_on_either_layer_and_respect_overrides():
+    profile = Profile('p', 'P', Layers(normal={'side_1': Action('hypershift', playback='held')}))
+    profile.common.normal['wheel_up'] = replace(sequence(('KEY_A',)), playback='held')
+    profile.common.shifted['wheel_down'] = Action('turbo', keys=('KEY_B',), playback='held')
+    issues = availability(profile, MODELS[0]).issues
+    assert len(issues) == 2
+    assert 'Wheel Up' in issues[0] and 'macro' in issues[0]
+    assert 'Wheel Down' in issues[1] and 'turbo' in issues[1]
+    profile.overrides[MODELS[0]] = Layers(normal={'wheel_up': sequence(('KEY_C',))},
+                                         shifted={'wheel_down': Action('turbo', keys=('KEY_D',), playback='toggle')})
+    assert not availability(profile, MODELS[0]).issues
+    assert availability(profile, MODELS[1]).issues == issues
 
 
 def test_held_scroll_cannot_activate_layer_but_software_toggle_can_and_cancel_resets_it():

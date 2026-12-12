@@ -26,7 +26,7 @@ from test_wired_probe import Mouse, fake_sysfs
 
 
 # Never a window on the desktop that runs the tests.
-os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src'
 

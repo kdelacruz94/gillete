@@ -240,7 +240,13 @@ def test_uncertain_device_setting_is_rolled_back_and_journal_is_recoverable(tmp_
     document = json.loads(path.read_text())
     assert document['status'] == 'rolled-back-readback-verified'
     io.current = b'\1\2'
-    restore_setting(io, path, document)
+    from gillete.journals import scan_interrupted
+    io.fail = True
+    with pytest.raises(TimeoutError):
+        restore_setting(io, path, document)
+    assert [entry['path'] for entry in scan_interrupted(tmp_path)] == [str(path)]
+    restore_setting(io, path, json.loads(path.read_text()))
+    assert not scan_interrupted(tmp_path)
     assert io.current == b'\1\0'
 
 
@@ -860,6 +866,28 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
         del broken.cancel
         await daemon.coordinator.detach('first')
         await daemon.coordinator.detach('second')
+    asyncio.run(check())
+
+
+def test_reload_error_survives_forced_rechecks_until_original_bytes_return(tmp_path):
+    from gillete.service import CONFIG_RECHECK_SECONDS
+    async def check():
+        store = keys_store(tmp_path)
+        original = store.path.read_bytes()
+        daemon = Daemon(store)
+        now = 1
+        daemon.clock = lambda: now
+        good = daemon.coordinator.prepared
+        store.path.write_text('{"version":')
+        for _ in range(3):
+            await daemon.reload_config()
+            assert daemon.status()['configuration_error']
+            assert daemon.coordinator.prepared is good
+            now += CONFIG_RECHECK_SECONDS + 1
+        store.path.write_bytes(original)
+        await daemon.reload_config()
+        assert not daemon.status()['configuration_error']
+        assert daemon.coordinator.prepared is good
     asyncio.run(check())
 
 

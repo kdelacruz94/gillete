@@ -262,6 +262,7 @@ class SettingsTransaction:
         self.validate(before)
         with self._lock():
             self.guard()
+            self.record(document, 'restore-required')
             self.write(before)
             self.record(document, 'restored-readback-verified')
             return document

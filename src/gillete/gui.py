@@ -36,7 +36,7 @@ from .gui_launch import InstalledApplicationPicker
 from .gui_standalone import StandaloneDialog
 from .applications import desktop_application
 from .focus import query_windows
-from .hypershift import availability, resolve_action
+from .hypershift import PULSE_CONTROLS, availability, resolve_action
 from .model import Action, ConfigurationError, Layers, MODEL_CONTROLS, MODELS, Profile, STANDALONE_KINDS, Step, sequence
 from .mapping_view import (MODEL_NAMES, editing_action, explicit_action, rows as mapping_rows,
                            scoped_profile, view as mapping_view)
@@ -115,8 +115,10 @@ class ActionDialog(QDialog):
         self.playback = QComboBox()
         for label, mode in [("Once", "once"), ("Fixed count", "count"),
                             ("While held", "held"), ("Toggle on/off", "toggle")]:
+            if mode == 'held' and control in PULSE_CONTROLS and not standalone_model:
+                continue
             self.playback.addItem(label, mode)
-        self.playback.setCurrentIndex(self.playback.findData(action.playback))
+        self.playback.setCurrentIndex(max(0, self.playback.findData(action.playback)))
         form.addRow("Playback", self.playback)
         self.count = spin(action.count, 1, 1000000)
         self.interval = spin(action.interval_ms, 0 if action.kind == 'macro' else 1)
@@ -236,7 +238,8 @@ class ActionDialog(QDialog):
         self.interval.setMinimum(0 if kind == 'macro' else 1)
         self.press.setEnabled(kind == "turbo")
         if kind in {"turbo", "hypershift"} and self.playback.currentData() not in {"held", "toggle"}:
-            self.playback.setCurrentIndex(self.playback.findData("held"))
+            default = 'toggle' if self.control in PULSE_CONTROLS and not self.standalone_model else 'held'
+            self.playback.setCurrentIndex(self.playback.findData(default))
         for widget, visible in (
                 (self.keys, kind in {'keys', 'turbo'}), (self.target, kind == 'profile'),
                 (self.scroll_axis, kind == 'scroll'), (self.scroll_amount, kind == 'scroll'),
@@ -361,7 +364,6 @@ class ActionDialog(QDialog):
                                  axis=self.scroll_axis.currentData(), value=self.scroll_amount.value())
             if self.standalone_model and kind != 'passthrough':
                 from .compile_onboard import encode_action
-                from .hypershift import PULSE_CONTROLS
                 encode_action(self.action, self.standalone_model)
                 if kind == 'hypershift' and self.control in PULSE_CONTROLS:
                     raise ConfigurationError('Held HyperShift needs a button that can stay pressed')
@@ -718,7 +720,7 @@ class MainWindow(TrayMenu, QMainWindow):
                                     'Edit its Normal assignment to change the trigger.')
             return
         action = editing_action(profile, model, control, column == 2, scope)
-        dialog = ActionDialog(action, self.config.profiles, self, model=model, snapshot=snapshot)
+        dialog = ActionDialog(action, self.config.profiles, self, model=model, control=control, snapshot=snapshot)
         name = 'Shared mapping' if scope == 'common' else MODEL_NAMES[model] + ' override'
         dialog.setWindowTitle(name + ' — ' + control.replace('_', ' ').title() + (' · HyperShift' if column == 2 else ' · Normal'))
         current = mapping_view(profile, model, control, column == 2, stored)
@@ -1080,13 +1082,9 @@ def start(store=None, *, background=False, start_service=False, layout=None):
             if getattr(window, 'images', None) is not None and hasattr(window.images, 'cancel'):
                 window.images.cancel.set()
             window.service.shutdown_ui()
-            if window.application_job is not None:
-                window.application_job.wait()
-            if window.hardware.job is not None:
-                window.hardware.job.wait()
-            if getattr(window, 'image_job', None) is not None:
-                window.image_job.wait()
-            if getattr(window, 'discovery_job', None) is not None:
-                window.discovery_job.wait()
+            # The event loop has stopped. Join every worker that deleting the
+            # window would destroy, including jobs owned by either DPI card.
+            for job in window.findChildren(HardwareJob):
+                job.wait()
             shiboken6.delete(window)
         shiboken6.delete(instance)

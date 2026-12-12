@@ -204,7 +204,12 @@ receiver, crash), list them:
 gillete recover --list
 ```
 
-It names each journal and its next step, and restores nothing. Restoring with
+The list includes interrupted settings restores and native profile Undo.
+For native Undo, follow the parent profile receipt listed even if a binding
+record in the same folder already shows verified bindings. Keep the entire
+folder until verification and cleanup finish.
+
+The command names each journal and its next step, and restores nothing. Restoring with
 `gillete recover --product <product> <journal>`, where the product is the
 receiver's or mouse's USB product ID in hex (such as `00b4`), writes to the
 mouse's saved memory, so run it only after reading what `--list` says.

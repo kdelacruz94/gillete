@@ -154,6 +154,8 @@ def restore_setting(io, path, document):
     elif io.product not in (0xE7, 0xE8) or query != b'\1\0' or before not in (b'\1\0', b'\1\1', b'\1\2'):
         raise ProtocolError('Invalid wheel-mode recovery')
     category, setter, getter = signature
+    document['status'] = 'restore-required'
+    durable_json(path, document)
     io._exchange(Command(category, setter, before))
     if io.execute(Command(category, getter, query)) != before:
         raise ProtocolError('Setting restore readback mismatch')

@@ -8,6 +8,7 @@ import stat
 import time
 
 from . import native_profile_transaction as tx
+from .journals import native_status
 from .protocol import ProtocolError
 
 
@@ -59,7 +60,7 @@ def scan(directory, identity, *, stopped=lambda: False):
         if (before.get('product'), before.get('serial')) != (identity['product'], identity['serial']):
             continue
         preview = tx.validate_recovery(document, path)
-        if document.get('status') not in FINISHED:
+        if native_status(path, document) not in FINISHED:
             raise ProtocolError('Finish or recover the interrupted native save before cleanup: ' + name)
         records.append({'path': name, 'profile': document['profile']['name'],
                         'catalog_ids': sorted(document['catalog_before']['ids']),

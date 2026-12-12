@@ -8,6 +8,15 @@ from .model import MODEL_CONTROLS
 PULSE_CONTROLS = frozenset({'wheel_up', 'wheel_down'})
 
 
+def pulse_playback_issue(control, action):
+    """One scroll detent is pressed and released in the same input frame."""
+    if (control in PULSE_CONTROLS and action is not None and action.kind in ('macro', 'turbo')
+            and action.playback == 'held'):
+        return (f'{control.replace("_", " ").title()}: held {action.kind} playback ends with each scroll event. '
+                'Choose Toggle on/off or assign a button that can be held.')
+    return ''
+
+
 def resolve_action(profile, model, control, shifted=False, stored=None):
     normal = profile.resolve(model, control)
     if normal.kind == 'passthrough' and stored is not None:
@@ -64,6 +73,13 @@ def availability(profile, model, stored=None):
     triggers, unknown, issues = [], [], []
     for control in MODEL_CONTROLS[model]:
         action = resolve_action(profile, model, control, stored=stored)
+        if control in PULSE_CONTROLS:
+            issue = pulse_playback_issue(control, action)
+            if issue:
+                issues.append(issue)
+            alternate = resolve_action(profile, model, control, shifted=True, stored=stored)
+            if alternate != action and (issue := pulse_playback_issue(control, alternate)):
+                issues.append('HyperShift · ' + issue)
         if action is None or action.kind == 'passthrough':
             unknown.append(control)
         elif action.kind == 'hypershift':

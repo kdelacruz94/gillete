@@ -67,6 +67,39 @@ raise SystemExit(start(ProfileStore(root / 'profiles.json')))
         process.communicate()
 
 
+def test_quit_joins_in_flight_dpi_jobs_on_both_mouse_pages(tmp_path, env):
+    # A running QThread destroyed with its card aborts the process. Exercise
+    # the production event loop and teardown in a disposable child.
+    script = '''
+import asyncio, resource
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gillete import gui, gui_a_dpi, gui_diagnostics, gui_hardware
+from gillete.model import MODELS
+gui_diagnostics.discover = gui_hardware.discover = lambda: []
+finished = set()
+async def slow(command, model, **kwargs):
+    await asyncio.sleep(.25)
+    finished.add(model)
+    return {}
+gui_a_dpi.request = slow
+app = QApplication([])
+def check():
+    window = next(w for w in app.topLevelWidgets() if isinstance(w, gui.window_class()))
+    for tab in window.mice.values():
+        tab.dpi_card.send('settings-read')
+    QTimer.singleShot(10, window.request_quit)
+QTimer.singleShot(0, check)
+QTimer.singleShot(4000, lambda: app.exit(2))
+result = gui.start()
+assert finished == set(MODELS)
+raise SystemExit(result)
+'''
+    result = subprocess.run([sys.executable, '-c', script], env=env, cwd=tmp_path, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_classic_layout_opens_when_no_editor_is_running(tmp_path, env):
     # The documented way to reach classic-only features: quit the editor from the
     # tray, then run `gillete gui --layout classic`.

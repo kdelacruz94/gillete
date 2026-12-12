@@ -61,7 +61,7 @@ def used_when(config, identifier):
 
 
 class RulesTable(QTableWidget):
-    """Every window rule; only the selected profile's rows are shown."""
+    """Show the selected profile's rules and any drafts whose owner was removed."""
     COLUMNS = ('Profile', 'App class', 'Window title', 'Program', 'Mouse', 'Priority', 'On')
 
     def __init__(self, page):
@@ -109,6 +109,7 @@ class RulesTable(QTableWidget):
         self.blockSignals(False)
         for signal in (choice.currentIndexChanged, mouse.currentIndexChanged, enabled.toggled):
             signal.connect(lambda *_: self.page.update_dirty())
+        choice.activated.connect(lambda _: self.page.show_profile())
         self.page.update_dirty()
         return row
 
@@ -119,8 +120,14 @@ class RulesTable(QTableWidget):
         self.page.update_dirty()
 
     def show_only(self, identifier):
+        missing = False
         for row in range(self.rowCount()):
-            self.setRowHidden(row, self.cellWidget(row, 0).currentData() != identifier)
+            owner = self.cellWidget(row, 0).currentData()
+            orphan = owner not in self.page.window.config.profiles
+            missing |= orphan
+            self.setRowHidden(row, owner != identifier and not orphan)
+        # After a deletion elsewhere the user can reassign or remove the draft.
+        self.setColumnHidden(0, not missing)
 
     def visible_rows(self):
         return [row for row in range(self.rowCount()) if not self.isRowHidden(row)]
@@ -416,6 +423,12 @@ class ProfilesPage(QWidget):
     def delete(self):
         identifier = self.selected
         if identifier not in self.window.config.profiles:
+            return
+        # An unfinished row may not parse as a Rule yet. Check its owner
+        # directly and keep drafts for the other profiles intact.
+        if any(self.rules.cellWidget(row, 0).currentData() == identifier for row in range(self.rules.rowCount())):
+            QMessageBox.information(self, 'Profile is in use',
+                                    'Remove this profile’s window rules and save the rules before deleting it.')
             return
         name = self.window.config.profiles[identifier].name
         if QMessageBox.question(self, 'Delete profile', f'Delete {name}?') != QMessageBox.StandardButton.Yes:

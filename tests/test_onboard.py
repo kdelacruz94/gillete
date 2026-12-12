@@ -371,6 +371,20 @@ def interrupted_fixture(directory):
     return owned, expected
 
 
+@pytest.mark.parametrize('child_status', ['restore-required', 'restored-readback-verified'])
+def test_legacy_native_undo_with_an_unfinished_parent_is_listed_once(tmp_path, child_status):
+    from gillete.journals import scan_interrupted
+    directory = tmp_path / 'native-older'
+    directory.mkdir()
+    path = directory / 'profile.json'
+    write_journal(path, version=2, kind='native-macro-profile-transaction', status='saved-readback-verified')
+    write_journal(directory / 'profile-binding-recovery.json', status=child_status, product=0xE8, entries=[])
+    found = scan_interrupted(tmp_path)
+    assert [(entry['path'], entry['status']) for entry in found] == [(str(path), 'recovery-required')]
+    write_journal(path, version=2, kind='native-macro-profile-transaction', status='affected-bindings-restored')
+    assert not scan_interrupted(tmp_path)
+
+
 def test_interrupted_scan_lists_each_non_terminal_journal_with_its_kinds_next_step(tmp_path):
     from gillete.journals import scan_interrupted
     owned, expected = interrupted_fixture(tmp_path)

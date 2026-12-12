@@ -88,6 +88,26 @@ def test_cancel_after_assets_upload_restores_without_binding_any_macro(tmp_path)
     assert not any(c.category == 2 for c in mouse.writes)
 
 
+@pytest.mark.parametrize('scoped', [True, False])
+def test_undo_is_discoverable_before_the_first_binding_write_and_until_verified(tmp_path, monkeypatch, scoped):
+    from gillete.journals import scan_interrupted
+    mouse, prepared = setup(tmp_path / 'native-save')
+    tx.apply(mouse, prepared, mouse.journal)
+    assert not scan_interrupted(tmp_path)
+    write = mouse.write_binding
+    during = []
+
+    def observe(*args):
+        during.append(scan_interrupted(tmp_path))
+        write(*args)
+    monkeypatch.setattr(mouse, 'write_binding', observe)
+    tx.undo(mouse, mouse.journal, preserve_unrelated=scoped)
+    assert during
+    for results in during:
+        assert [entry['path'] for entry in results] == [str(mouse.journal)]
+    assert not scan_interrupted(tmp_path)
+
+
 def test_undo_reloads_parent_and_is_repeatable_without_redeleting_assets(tmp_path):
     mouse, prepared = setup(tmp_path)
     tx.apply(mouse, prepared, mouse.journal)

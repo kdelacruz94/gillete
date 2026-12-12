@@ -358,9 +358,14 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         identifier, before = self.undo_state
         self.undo_state = None
-        if identifier not in self.config.profiles:
+        profile = self.config.profiles.get(identifier)
+        if profile is None:
             return
-        self.config.profiles[identifier] = before
+        # Only assignment edits offer this Undo. A later rename can have
+        # been saved while the button was still visible.
+        profile.common = before.common
+        profile.overrides = before.overrides
+        profile.standalone = before.standalone
         # A failed save already put back the saved or reloaded profiles.
         if self.save_config():
             self.refresh()
@@ -416,7 +421,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
         model = use.model or MODELS[0]
-        dialog = ActionDialog(use.action, self.config.profiles, self, model=model)
+        dialog = ActionDialog(use.action, self.config.profiles, self, model=model, control=use.control)
         where = 'both mice' if use.model is None else MODEL_NAMES[use.model]
         dialog.setWindowTitle(f'{NAMES[use.control]} · {"HyperShift" if use.shifted else "Standard"} · '
                               f'{profile.name} · {where}')

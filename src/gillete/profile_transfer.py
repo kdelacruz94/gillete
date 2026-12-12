@@ -6,6 +6,7 @@ import json
 import shlex
 from uuid import uuid4
 
+from .hypershift import pulse_playback_issue
 from .mapping_view import MODEL_NAMES
 from .model import Action, ConfigurationError, MODELS, Profile, object_fields
 from .onboard import durable_json
@@ -154,6 +155,7 @@ class ImportedAction:
     label: str
     highlighted: bool
     location: tuple  # (profile ID, section, model or None, 'normal' or 'shifted', control).
+    issue: str = ''
 
 
 def highlighted(action):
@@ -186,7 +188,8 @@ def imported_actions(profiles):
                     if action.kind in INPUT_KINDS:
                         found.append(ImportedAction(profile.name, name + (' · HyperShift' if layer == 'shifted' else ''),
                                                     control, action_label(action),
-                                                    highlighted(action), (profile.id, section, model, layer, control)))
+                                                    highlighted(action), (profile.id, section, model, layer, control),
+                                                    pulse_playback_issue(control, action)))
     return tuple(sorted(found, key=lambda entry: not entry.highlighted))
 
 
@@ -199,8 +202,14 @@ class ImportPlan:
     existing_links: tuple[str, ...]
     actions: tuple[ImportedAction, ...] = ()
 
+    @property
+    def activation_issue(self):
+        return next((f'{entry.profile} · {entry.layer} · {entry.issue}' for entry in self.actions if entry.issue), '')
+
     def configuration(self, *, activate_rules=False, allow_actions=False):
         """The configuration to save; imported input actions stay disabled unless allowed."""
+        if allow_actions and self.activation_issue:
+            raise ConfigurationError(self.activation_issue)
         result = deepcopy(self.base)
         result.rules.extend(replace(rule, enabled=rule.enabled and activate_rules) for rule in self.rules)
         if not allow_actions:
@@ -240,6 +249,7 @@ def plan_import(config, bundle):
                       tuple(replace(rule, profile=identifiers[rule.profile]) for rule in bundle.rules),
                       tuple(config.profiles[identifier].name for identifier in sorted(external)),
                       imported_actions(result.profiles[identifier] for _, _, identifier in choices))
-    for allow_actions in (False, True):  # Validate both proposed saves before review.
-        plan.configuration(allow_actions=allow_actions)
+    plan.configuration()
+    if not plan.activation_issue:
+        plan.configuration(allow_actions=True)
     return plan

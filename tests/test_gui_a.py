@@ -1038,6 +1038,23 @@ def test_an_edit_whose_profile_was_removed_while_the_editor_was_open_is_not_save
         close(window)
 
 
+def test_undo_reverts_the_binding_but_keeps_a_later_rename(app, isolated, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    answer_edits(monkeypatch, KEY('A'))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('Renamed', True))
+    try:
+        assert window.edit_control(V2, 'side_1', False, 'default')
+        window.profiles_page.rename()
+        assert store.read().profiles['default'].name == 'Renamed'
+        window.toast.undo.click()
+        saved = store.read().profiles['default']
+        assert saved.name == 'Renamed'
+        assert saved.resolve(V2, 'side_1') == KEY('LEFTCTRL', 'W')
+    finally:
+        close(window)
+
+
 def test_edits_after_an_outside_save_to_another_button_keep_it_and_undo_keeps_it(app, isolated, monkeypatch):
     window, store, _ = open_window(isolated, config_with(everyday()))
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: pytest.fail('warned: ' + args[2]))
@@ -1151,6 +1168,36 @@ def test_saving_a_rule_draft_after_an_outside_rule_edit_asks_which_rules_to_keep
         close(window)
 
 
+@pytest.mark.parametrize('outside', [False, True])
+def test_deleting_a_profile_cannot_strand_invisible_draft_rules(app, isolated, monkeypatch, outside):
+    window, store, _ = open_window(isolated, config_with(everyday(), Profile('draft', 'Draft')))
+    page = window.profiles_page
+    messages = []
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args: messages.append(args[2]))
+    answer_rule_question(monkeypatch, QMessageBox.StandardButton.Yes)
+    try:
+        page.add_rule()
+        page.rules.item(0, 1).setText('firefox')
+        page.selected = 'draft'
+        window.refresh()
+        page.add_rule()  # Still blank. Deletion must also handle an invalid draft.
+        if outside:
+            save_elsewhere(store, lambda config: config.profiles.pop('draft'))
+            window.reload_from_disk()
+            assert not page.rules.isColumnHidden(0) and 1 in page.rules.visible_rows()
+            choice = page.rules.cellWidget(1, 0)
+            choice.setCurrentIndex(choice.findData('default'))
+        else:
+            page.delete()
+            assert messages and 'draft' in store.read().profiles and page.rules.visible_rows() == [1]
+        page.rules.item(1, 1).setText('editor')
+        assert page.save_rules()
+        assert store.read().rules == [Rule('default', app_class='firefox'),
+                                      Rule('default' if outside else 'draft', app_class='editor')]
+    finally:
+        close(window)
+
+
 def test_a_rule_draft_started_from_the_saved_rules_survives_an_outside_profile_save(app, isolated, monkeypatch):
     rules = [Rule('default', app_class='firefox')]
     window, store, _ = open_window(isolated, config_with(everyday(), rules=rules))
@@ -1206,6 +1253,54 @@ def wait_for_job(app, card):
     assert card.job is None
 
 
+@pytest.mark.parametrize('values', [((400, 400), (800, 800), (1800, 1800)),
+                                   ((1800, 1800), (800, 800), (1800, 1800))])
+def test_stage_selection_uses_its_index_even_if_current_dpi_matches(app, isolated, values):
+    import asyncio
+    from gillete.service import Daemon
+    from test_wake_and_dpi import LiveSession, SettingsMouse
+    window, store, _ = open_window(isolated, config_with(everyday()))
+    mouse = SettingsMouse(active=1, dpi=(1800, 1800), values=values)
+    daemon = Daemon(store)
+    daemon.sessions[V2] = LiveSession(mouse, isolated)
+    card = window.mice[V2].dpi_card
+
+    def send(command, settings, message):
+        card.received(asyncio.run(daemon.settings_command(command, V2, settings)))
+    try:
+        card.send = send
+        card.show_view(asyncio.run(daemon.settings_command('settings-read', V2, {})))
+        assert not card.stage_buttons[2].isChecked()
+        card.stage_buttons[2].click()
+        assert mouse.stages().active == 3 and mouse.dpi() == (1800, 1800)
+        assert [button.isChecked() for button in card.stage_buttons] == [False, False, True]
+        assert 'stage 3 of 3' in card.summary.text()
+        assert daemon.sessions[V2].controls.dpi('down') == (800, 800)
+    finally:
+        close(window)
+
+
+def test_dpi_card_keeps_the_last_verified_stage_after_refusal_and_shows_save_warnings(app, isolated, monkeypatch):
+    from gillete import gui_a_dpi
+    async def refuse(*args, **kwargs):
+        raise ValueError('Mouse settings changed after inspection')
+    monkeypatch.setattr(gui_a_dpi, 'request', refuse)
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        card = window.mice[V2].dpi_card
+        card.received(dpi_view())
+        card.stage_buttons[2].click()
+        wait_for_job(app, card)
+        assert [button.isChecked() for button in card.stage_buttons] == [False, True, False]
+        assert 'changed after inspection' in card.message.text()
+        card.received({'keep_dpi': False, 'saved_dpi': None, 'warning': 'Session only'})
+        assert card.message.text() == 'Session only' and not card.keep.isChecked()
+        card.received({'keep_dpi': True, 'saved_dpi': [800, 800], 'warning': ''})
+        assert not card.message.text() and card.keep.isChecked()
+    finally:
+        close(window)
+
+
 def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeypatch):
     from gillete import gui_a_dpi
     calls, replies = [], [dpi_view(), dpi_view((1800, 1800), 3, saved=[1800, 1800]),
@@ -1230,7 +1325,8 @@ def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeyp
         assert card.stage_buttons[1].isChecked() and card.keep.isChecked()
         card.stage_buttons[2].click()
         wait_for_job(app, card)
-        assert calls[-1] == ('settings-apply', {'reviewed': dpi_view()['settings'], 'draft': {'dpi': [1800, 1800]}})
+        assert calls[-1] == ('settings-apply', {'reviewed': dpi_view()['settings'],
+                                               'draft': {'active': 3, 'dpi': [1800, 1800]}})
         assert card.summary.text().startswith('Now: 1800 DPI · stage 3 of 3')
         assert '1800 DPI' in card.keep_note.text()
         card.keep.click()

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .model import MODELS
 from .onboard import durable_json
+from .profiles import read_capped_bytes
 from .settings import DPI_MAX
 
 
@@ -26,6 +27,12 @@ MAX_BYTES = 64 * 1024
 # The largest DPI either supported mouse accepts; each mouse's own limit is
 # checked when the DPI is written to it.
 DPI_LIMIT = max(DPI_MAX.values())
+
+
+def preference_path(profile_path: Path):
+    """Keep the original location for profiles.json, isolate alternate stores."""
+    name = FILE_NAME if profile_path.name == 'profiles.json' else f'{profile_path.name}.{FILE_NAME}'
+    return profile_path.with_name(name)
 
 
 def default_entry():
@@ -42,27 +49,31 @@ class DevicePreferences:
         self.path = Path(path)
         self.entries = None
 
+    def read_mice(self):
+        try:
+            raw = read_capped_bytes(self.path, MAX_BYTES)
+        except FileNotFoundError:
+            return {}
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or set(data) != {'version', 'mice'}
+                or type(data['version']) is not int or data['version'] != VERSION
+                or not isinstance(data['mice'], dict)):
+            raise ValueError('unrecognized contents')
+        return data['mice']
+
     def load(self):
         """Read the file once; a missing or damaged file means the defaults."""
         if self.entries is not None:
             return self.entries
         self.entries = {model: default_entry() for model in MODELS}
         try:
-            raw = self.path.read_bytes()
-            if len(raw) > MAX_BYTES:
-                raise ValueError('file too large')
-            data = json.loads(raw)
-            if not isinstance(data, dict) or data.get('version') != VERSION or not isinstance(data.get('mice'), dict):
-                raise ValueError('unrecognized contents')
-            for model, entry in data['mice'].items():
+            for model, entry in self.read_mice().items():
                 if model not in MODELS or not isinstance(entry, dict):
                     continue
                 if valid_pair(entry.get('dpi')):
                     self.entries[model]['dpi'] = tuple(entry['dpi'])
                 if type(entry.get('keep_dpi')) is bool:
                     self.entries[model]['keep_dpi'] = entry['keep_dpi']
-        except FileNotFoundError:
-            pass
         except (OSError, ValueError, RecursionError) as error:
             logger.warning('Device preferences in %s were not read (%s); using defaults', self.path, error)
         return self.entries
@@ -95,6 +106,10 @@ class DevicePreferences:
                 'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None, 'keep_dpi': entry['keep_dpi']}
                          for model, entry in self.load().items()}}
 
-    def save(self):
-        """Worker thread: write the file atomically."""
-        durable_json(self.path, self.document())
+    def save(self, document=None, *, writer=durable_json):
+        """Check the destination again in the worker, even if load used defaults."""
+        try:
+            self.read_mice()
+        except (ValueError, RecursionError) as error:
+            raise OSError(f'Refusing to replace {self.path}: {error}') from error
+        writer(self.path, self.document() if document is None else document)

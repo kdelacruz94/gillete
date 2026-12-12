@@ -38,6 +38,21 @@ def app(app):
             shiboken6.delete(window)
 
 
+def test_wheel_assignment_editor_omits_held_playback_and_saves_toggle_turbo(app):
+    dialog = ActionDialog(Action('keys', keys=('KEY_A',)), {}, control='wheel_up')
+    try:
+        dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
+        assert dialog.playback.findData('held') == -1
+        assert dialog.playback.currentData() == 'once'
+        dialog.kind.setCurrentIndex(dialog.kind.findData('turbo'))
+        assert dialog.playback.currentData() == 'toggle'
+        dialog.save()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        assert dialog.action.kind == 'turbo' and dialog.action.playback == 'toggle'
+    finally:
+        shiboken6.delete(dialog)
+
+
 def test_scroll_and_dpi_editors_preserve_assignments(app):
     for action in (Action('scroll', axis='REL_HWHEEL', value=-2), Action('dpi', target='down')):
         dialog = ActionDialog(action, {})

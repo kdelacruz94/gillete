@@ -386,7 +386,7 @@ class DeviceSession:
             issues.extend(f'{profile.name}: {issue}'
                           for issue in availability(profile, self.device.model, self.engine.stored).issues)
         if issues:
-            raise ProtocolError('HyperShift configuration needs attention: ' + '; '.join(issues))
+            raise ProtocolError('Button or HyperShift configuration needs attention: ' + '; '.join(issues))
         for profile in profiles:
             issues.extend(f'{profile.name}: {issue}' for issue in
                           device_action_issues(profile, self.device.model, self.engine.stored, self.snapshot))
@@ -509,19 +509,25 @@ class DeviceSession:
     def waking(self):
         return self.resync is not None and not self.resync.done()
 
+    def finish_resync(self):
+        if self.resync is not None and self.resync.done():
+            resync, self.resync = self.resync, None
+            resync.result()
+
     async def process_frames(self, router):
         previous = time.monotonic()
         while not self.stop_requested.is_set():
             timestamp, generation, frame = await self.frames.get()
             if self.stop_requested.is_set():
                 return
+            # A slow probe can finish while no reports arrive. Its result
+            # belongs to the previous wake, even if this is the very next frame.
+            self.finish_resync()
             if self.resync is None and (timestamp - previous > IDLE_GAP_SECONDS or self.needs_mode_check):
                 self.needs_mode_check = False
                 self.start_resync()
                 await asyncio.wait((self.resync,), timeout=WAKE_PROBE_SECONDS)
-            if self.resync is not None and self.resync.done():
-                resync, self.resync = self.resync, None
-                resync.result()
+                self.finish_resync()
             previous = timestamp
             async with self.coordinator.lock:
                 if self.stop_requested.is_set():

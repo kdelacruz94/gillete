@@ -29,6 +29,15 @@ def library():
     return config
 
 
+def test_bundle_with_held_wheel_playback_can_only_be_imported_disabled():
+    source = Profile('imported', 'Imported', Layers(shifted={
+        'wheel_down': Action('turbo', keys=('KEY_F7',), playback='held')}))
+    plan = transfer.plan_import(Configuration(), transfer.Bundle(source.id, {source.id: source}))
+    assert plan.configuration().profiles[source.id].common.shifted['wheel_down'] == Action('disabled')
+    with pytest.raises(ConfigurationError, match='Wheel Down'):
+        plan.configuration(allow_actions=True)
+
+
 def test_duplicate_rebases_all_self_switches_without_changing_other_profiles_or_actions():
     config = library()
     before = deepcopy(config.json())

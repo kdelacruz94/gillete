@@ -134,7 +134,11 @@ plain button list.
 The editor opens without grabbing a device or changing mouse settings. Local
 profiles save to `$XDG_CONFIG_HOME/gillete/profiles.json` or
 `~/.config/gillete/profiles.json`. Use `--config /path/to/profiles.json` before
-the subcommand to isolate experiments.
+the subcommand to isolate experiments. Each `profiles.json` uses the adjacent
+`devices.json` for DPI preferences. Other profile filenames get their own
+preference file, so `--config games.json` uses `games.json.devices.json`.
+After upgrading, set the desired DPI once for a custom filename. Gillete leaves
+the previously shared preferences in place for the default profile store.
 
 **Devices & diagnostics** separates connection/service checks, per-node
 permissions and feature-validation evidence. Select the receiver or cable by
@@ -165,6 +169,13 @@ The control selector also exposes every button on the selected model; choose
 Normal or HyperShift and click the physical control. In Program profiles,
 **Choose running application…** fills a rule from an open game or program;
 select **Save rules** to apply it. Title matching is optional.
+
+Scrolling produces a pulse for each wheel step. Use **Once**, **Fixed count**
+or **Toggle on/off** for scroll-triggered macros, and **Toggle on/off** for
+turbo. **While held** needs a physical button that stays down. Older profiles
+with held playback on wheel up or down need that assignment changed before
+software control can start. A bundle with such a mapping can still be imported
+with its input actions disabled.
 
 **Preview rules…** predicts each mouse's profile from the rules currently shown,
 including unsaved edits. Enter a window's class/title/executable or use **Load
@@ -473,7 +484,11 @@ disabling the mouse. With **Put this DPI back whenever the mouse reconnects**
 on (the default), the last DPI set there or by a mapped DPI button is kept in
 `~/.config/gillete/devices.json` and set again at the start of every session.
 That undoes DPI changes the mouse's own buttons made while Gillete was not in
-control. Nothing is written when the mouse already has that DPI.
+control. Reconnecting leaves a matching DPI alone. Choosing a numbered stage
+also selects that stage for subsequent DPI steps, even when multiple stages
+have the same value. If a local preference save fails, the service reports
+that the change applies only to this session. Correct the storage problem
+and set the preference again before restarting the service.
 The same read shows reported battery level and firmware when those queries
 succeed; unavailable values are identified explicitly.
 

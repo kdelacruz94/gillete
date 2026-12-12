@@ -66,6 +66,24 @@ def test_unchanged_settings_preserve_scalar_stage_mismatch_and_do_not_write(tmp_
     assert not (tmp_path / 'save.json').exists()
 
 
+@pytest.mark.parametrize('stop_at', [1, 2, 3])
+def test_interrupted_restore_stays_listed_until_retry_verifies_originals(tmp_path, stop_at):
+    from gillete.journals import scan_interrupted
+    mouse = Mouse()
+    original = dict(mouse.values)
+    path = tmp_path / 'settings-test.json'
+    transaction = SettingsTransaction(mouse, path, mouse.serial, 1)
+    saved = transaction.apply(plan(snapshot(mouse), SettingsDraft(dpi=(800, 900), active=2, polling=500)))
+    assert not scan_interrupted(tmp_path)
+    mouse.fail_at = len(mouse.writes) + stop_at
+    with pytest.raises(TimeoutError):
+        transaction.restore(saved)
+    assert [entry['path'] for entry in scan_interrupted(tmp_path)] == [str(path)]
+    transaction.restore(json.loads(path.read_text()))
+    assert mouse.values == original
+    assert not scan_interrupted(tmp_path)
+
+
 def test_table_edit_preserves_opaque_bytes_and_independent_scalar(tmp_path):
     mouse = Mouse()
     raw = bytearray(V2_STAGES)

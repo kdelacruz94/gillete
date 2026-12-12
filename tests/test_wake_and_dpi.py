@@ -141,6 +141,22 @@ def test_a_reviewed_settings_change_is_applied_in_driver_mode(tmp_path):
 
 # ---- Device preferences ------------------------------------------------------------------------
 
+def test_custom_profiles_have_independent_preferences_even_when_named_devices_json(tmp_path):
+    default = keys_store(tmp_path)
+    original = default.path.read_bytes()
+    custom = ProfileStore(tmp_path / 'devices.json')
+    custom.path.write_bytes(original)
+    other = ProfileStore(tmp_path / 'games.json')
+    asyncio.run(Daemon(custom).command({'command': 'dpi-keep', 'model': V2, 'settings': {'keep': False}}))
+    assert custom.path.read_bytes() == original
+    assert not Daemon(custom).preferences.entry(V2)['keep_dpi']
+    assert Daemon(other).preferences.entry(V2)['keep_dpi']
+    # Even the default store must leave an unrelated devices.json in place.
+    result = asyncio.run(Daemon(default).settings_command('dpi-keep', V2, {'keep': False}))
+    assert custom.path.read_bytes() == original
+    assert result['warning']
+
+
 def test_device_preferences_keep_the_dpi_by_default_and_survive_a_restart(tmp_path):
     path = tmp_path / 'devices.json'
     preferences = DevicePreferences(path)
@@ -275,6 +291,32 @@ def test_a_waking_mouse_keeps_its_session_and_its_pointer_moves(tmp_path, monkey
             writers['02'].send(RELEASE)
             await until(lambda: keys(session) == [1, 0])
             assert session.ready and not daemon.tasks[V2].done()
+        finally:
+            await finish(daemon, session, writers)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('second_mode', [DRIVER, NORMAL])
+def test_a_second_wake_checks_mode_even_if_the_first_probe_finished_between_frames(
+        tmp_path, monkeypatch, quick_wake, second_mode):
+    async def check():
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writers = await started(monkeypatch, daemon, tmp_path)
+        try:
+            asked = scripted_mode(session, [DeviceUnavailable('waking')] * 3 + [DRIVER, second_mode])
+            await asyncio.sleep(.3)
+            writers['00'].send(MOTION)
+            await until(lambda: len(asked) == 4 and not session.waking)
+            await asyncio.sleep(.3)
+            writers['02'].send(PRESS)
+            await until(lambda: len(asked) > 4 or keys(session))
+            assert len(asked) >= 5  # Normal mode can already have triggered a cleanup read.
+            if second_mode == NORMAL:
+                await asyncio.wait_for(daemon.tasks[V2], 2)
+                assert not keys(session)
+            else:
+                await until(lambda: keys(session) == [1])
         finally:
             await finish(daemon, session, writers)
     asyncio.run(check())
@@ -584,6 +626,29 @@ def test_a_mapped_dpi_button_updates_the_dpi_kept_for_reconnects(tmp_path):
         daemon.remember_dpi(V2, (800, 800))
         await asyncio.gather(*daemon.pin_tasks)
         assert DevicePreferences(tmp_path / 'devices.json').restore_target(V2) == (800, 800)
+    asyncio.run(check())
+
+
+def test_failed_dpi_save_warns_without_undoing_the_live_change_and_retries(tmp_path):
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        daemon = Daemon(store)
+        mouse = SettingsMouse()
+        daemon.sessions[V2] = LiveSession(mouse, tmp_path)
+        view = await daemon.settings_command('settings-read', V2, {})
+        # A file appeared after startup and must not be overwritten.
+        path = tmp_path / 'devices.json'
+        path.write_text('unrelated')
+        result = await daemon.settings_command('settings-apply', V2, {'reviewed': view['settings'],
+                                                                     'draft': {'dpi': [800, 800]}})
+        assert result['warning'] and result['dpi'] == [800, 800] and mouse.dpi() == (800, 800)
+        assert path.read_text() == 'unrelated'
+        assert (await daemon.settings_command('settings-read', V2, {}))['warning']
+        path.unlink()
+        daemon.remember_dpi(V2, (800, 800))
+        await asyncio.gather(*daemon.pin_tasks)
+        assert not (await daemon.settings_command('settings-read', V2, {}))['warning']
+        assert Daemon(store).preferences.restore_target(V2) == (800, 800)
     asyncio.run(check())
 
 
