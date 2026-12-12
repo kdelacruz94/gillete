@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView, QLabel,
                               QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
+from .gui_review import review_table, size_dialog, wrapping_caption
 from .compile_onboard import SoftwareOnly, encode_action
 from .hypershift import PULSE_CONTROLS
 from .model import Action, Layers, MODEL_CONTROLS, STANDALONE_KINDS
@@ -19,16 +20,16 @@ class StandaloneDialog(QDialog):
         self.layers = self.profile.standalone.setdefault(model, Layers())
         self.rows = [(control, shifted) for control in MODEL_CONTROLS[model] for shifted in (False, True)]
         self.setWindowTitle('Standalone mappings — ' + model.replace('_', ' ').title())
-        self.resize(1000, 650)
+        size_dialog(self, 1000, 650)
         layout = QVBoxLayout(self)
-        explanation = QLabel('Choose what this profile saves to the mouse when the Linux service is unavailable.\n'
-                             'Linux macros and other actions stay in the profile. Saving these choices is local; '
-                             'use Mouse memory & settings → Preview Save to Mouse to review and write them.\n'
-                             'An unassigned HyperShift action inherits the normal standalone action. '
-                             'Keep stored preserves the assignment currently on that mouse layer.')
-        explanation.setWordWrap(True)
+        explanation = QLabel(f'{profile.name} · Choose what works without the Linux service. These choices save locally. '
+                             'Use Preview Save to Mouse to review and write them.\n'
+                             'HyperShift inherits Standard unless assigned. Keep stored leaves that layer unchanged.')
+        explanation.setTextFormat(Qt.TextFormat.PlainText)
+        wrapping_caption(explanation)
         layout.addWidget(explanation)
         self.table = QTableWidget(len(self.rows), 5)
+        review_table(self.table, 'Standalone choices')
         self.table.setHorizontalHeaderLabels(['Control', 'Layer', 'Linux service action', 'Standalone action', 'Choice'])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)

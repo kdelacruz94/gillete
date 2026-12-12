@@ -37,17 +37,23 @@ class DpiCard:
         self.view = None
         self.job = None
         self.was_connected = False
-        self.frame, layout = card('DPI', 'Changes apply to the mouse right away. Gillete reads the mouse only '
-                                         'when this page opens or you choose Refresh.')
+        self.disconnected_during_request = False
+        self.frame, layout = card('Pointer sensitivity')
+        layout.setSpacing(13)
         self.summary = text(wrap=True)
         layout.addWidget(self.summary)
+        self.tip = text('Select a DPI stage to apply it immediately. Refresh to read changes made on the mouse.',
+                        muted=True, small=True, wrap=True)
+        layout.addWidget(self.tip)
         self.stages_row = QWidget()
         self.stages_layout = QHBoxLayout(self.stages_row)
         self.stages_layout.setContentsMargins(0, 0, 0, 0)
         self.stages_layout.setSpacing(6)
         self.stage_buttons = []
         layout.addWidget(self.stages_row)
-        exact = QHBoxLayout()
+        self.exact_row = QWidget()
+        exact = QHBoxLayout(self.exact_row)
+        exact.setContentsMargins(0, 0, 0, 0)
         exact.setSpacing(8)
         exact.addWidget(text('Exact DPI'))
         self.exact = QSpinBox()
@@ -55,11 +61,11 @@ class DpiCard:
         self.exact.setSingleStep(50)
         self.exact.setAccessibleName('Exact DPI')
         exact.addWidget(self.exact)
-        self.set_button = push('Set', self.set_exact, small=True)
+        self.set_button = push('Apply DPI', self.set_exact, primary=True)
         exact.addWidget(self.set_button)
         exact.addStretch(1)
-        layout.addLayout(exact)
-        self.keep = QCheckBox('Put this DPI back whenever the mouse reconnects')
+        layout.addWidget(self.exact_row)
+        self.keep = QCheckBox('Restore this DPI on reconnect')
         self.keep.setToolTip('While Gillete is not in control (the mouse just switched on or is still waking), '
                              'the mouse’s own DPI buttons change its DPI. Gillete sets it back when it reconnects.')
         self.keep.clicked.connect(self.keep_clicked)
@@ -74,7 +80,8 @@ class DpiCard:
         actions.addWidget(self.advanced)
         actions.addStretch(1)
         layout.addLayout(actions)
-        self.message = text(muted=True, small=True, wrap=True)
+        self.message = text(wrap=True)
+        self.message.setProperty('warning', True)
         layout.addWidget(self.message)
         self.show_view(None)
 
@@ -85,6 +92,8 @@ class DpiCard:
         if connected and not self.was_connected and visible:
             self.refresh()
         elif not connected and self.was_connected:
+            self.disconnected_during_request = self.job is not None
+            self.message.clear()
             self.show_view(None)
         self.was_connected = connected
 
@@ -100,6 +109,7 @@ class DpiCard:
         model = self.model
         self.job = HardwareJob(lambda: asyncio.run(request(command, model=model, settings=settings,
                                                            config_path=store.path)), self.frame)
+        self.disconnected_during_request = False
         self.job.succeeded.connect(self.received)
         self.job.failed.connect(self.failed)
         self.job.finished.connect(self.finished)
@@ -114,6 +124,8 @@ class DpiCard:
         self.send('settings-read')
 
     def received(self, view):
+        if self.disconnected_during_request:
+            return
         self.message.setText('')
         if 'dpi' in view:
             self.show_view(view)
@@ -123,6 +135,8 @@ class DpiCard:
             self.show_view(self.view)
 
     def failed(self, error):
+        if self.disconnected_during_request:
+            return
         # A click changes a checkable button before the service replies.
         # Leave only the last confirmed selection checked on failure.
         if self.view is not None:
@@ -133,6 +147,8 @@ class DpiCard:
         self.job.deleteLater()
         self.job = None
         self.set_enabled(True)
+        if self.disconnected_during_request and self.frame.isVisible() and self.connected():
+            self.refresh()
 
     def apply(self, draft, message):
         if self.view is None:
@@ -168,13 +184,19 @@ class DpiCard:
 
     def show_view(self, view):
         self.view = view
+        restyle(self.summary, metric=view is not None)
+        self.tip.setVisible(view is not None)
+        self.exact_row.setVisible(view is not None)
+        for widget in (self.keep, self.keep_note, self.advanced):
+            widget.setVisible(view is not None)
         for button in self.stage_buttons:
             self.stages_layout.removeWidget(button)
             button.deleteLater()
         self.stage_buttons = []
         if view is None:
-            self.summary.setText('Gillete isn’t controlling this mouse right now, so its DPI can’t be read here. '
-                                 'Move the mouse to wake it, or take it over on the Status tab, then choose Refresh.')
+            self.summary.setText('Gillete isn’t controlling this mouse. Use the direct settings below or '
+                                 'enable software control on Status.')
+            self.message.clear()
             self.stages_row.setVisible(False)
             self.keep_note.setText('')
             self.set_enabled(self.job is None)
@@ -186,6 +208,8 @@ class DpiCard:
         stage = (f" · stage {active} of {len(stages['values'])}" if at_stage
                  else f' · custom DPI, stepping from stage {active}')
         self.summary.setText(f'Now: {dpi_label(current)}{stage}{polling}')
+        self.tip.setText('Select a DPI stage to apply it immediately. Refresh to see changes made on the mouse.'
+                         if view.get('writable', True) else 'This connection supports reading DPI and polling only.')
         for index, pair in enumerate(stages['values'], 1):
             button = QPushButton(dpi_label(pair).replace(' DPI', ''))
             button.setCheckable(True)
@@ -193,13 +217,15 @@ class DpiCard:
             button.setProperty('seg', True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setToolTip(f'Stage {index}: {dpi_label(pair)}')
+            button.setAccessibleName(button.toolTip())
             button.clicked.connect(lambda _checked=False, i=index, p=tuple(pair): self.choose_stage(i, p))
             restyle(button)
-            self.stages_layout.addWidget(button)
+            self.stages_layout.addWidget(button, 1)
             self.stage_buttons.append(button)
         self.stages_row.setVisible(True)
         self.exact.setMaximum(view.get('dpi_max', 30000))
         self.exact.setValue(current[0])
+        self.set_button.setToolTip('Sets both axes. Use Stages and polling for separate X and Y values.')
         self.keep.setChecked(bool(view.get('keep_dpi')))
         saved = view.get('saved_dpi')
         if not view.get('keep_dpi'):

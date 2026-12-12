@@ -12,6 +12,7 @@ import asyncio
 from copy import deepcopy
 
 from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -19,8 +20,8 @@ from . import gui_diagnostics
 from .device_images import DeviceImages, downloads_enabled
 from .gui import RELOADED, ActionDialog, settle_rules
 from .gui_a_mouse import MouseTab, OTHER
-from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage
-from .gui_a_parts import Choice, Toast, push, text
+from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage, scrolled
+from .gui_a_parts import Choice, ElidedLabel, Toast, mouse_mark, push, restyle, text
 from .gui_a_style import SHEET, palette
 from .gui_diagnostics import DiagnosticsPanel
 from .gui_hardware import HardwareJob, HardwarePanel
@@ -80,22 +81,37 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         layout.setSpacing(0)
         bar = QFrame()
         bar.setObjectName('topbar')
-        bar.setFixedHeight(44)
+        bar.setMinimumHeight(54)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(12, 0, 12, 0)
-        brand = QLabel('Gillete')
-        brand.setStyleSheet('font-weight: 600; margin-right: 14px;')
+        row.setContentsMargins(18, 7, 18, 7)
+        mark = mouse_mark()
+        self.setWindowIcon(QIcon(mark))
+        logo = QLabel()
+        logo.setPixmap(mark.scaled(24, 24, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        row.addWidget(logo)
+        brand = text('Gillete', title=True)
         row.addWidget(brand)
-        self.tabs = Choice(TABS)
+        row.addSpacing(12)
+        self.brand = brand
+        brand.hide()
+        # Start compact so the layout can negotiate small initial window sizes.
+        self.tabs = Choice([(key, SHORT_MODEL.get(key, title)) for key, title in TABS])
+        self.tabs.ensurePolished()
+        self.tabs.setMinimumWidth(self.tabs.minimumSizeHint().width())
         self.tabs.changed.connect(self.show_tab)
         row.addWidget(self.tabs)
-        row.addStretch(1)
-        self.service_label = text(muted=True, small=True)
-        row.addWidget(self.service_label)
-        row.addSpacing(10)
+        self.service_label = ElidedLabel()
+        self.service_label.setProperty('small', True)
+        self.service_label.setMinimumWidth(88)
+        row.addWidget(self.service_label, 1)
         self.stop_button = push('Stop all', self.stop_all, small=True)
         self.stop_button.setToolTip('Stops every running macro and repeat, and releases held keys')
+        self.stop_button.setProperty('danger', True)
         row.addWidget(self.stop_button)
+        self.help_button = push('?', self.show_help, small=True)
+        self.help_button.setAccessibleName('Help and shortcuts')
+        self.help_button.setToolTip('Help and shortcuts  ·  F1')
+        row.addWidget(self.help_button)
         layout.addWidget(bar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -108,10 +124,17 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         for page in (self.profiles_page, self.macros_page, self.settings_page):
             self.pages.addWidget(page)
         self.toast = Toast(root)
+        self.shortcuts = []
+        for index, (key, title) in enumerate(TABS, 1):
+            shortcut = f'Ctrl+{index}'
+            self.tabs.buttons[key].setToolTip(f'{title}  ·  {shortcut}')
+            self.add_shortcut(shortcut, lambda k=key: self.show_tab(k))
+        self.add_shortcut('F1', self.show_help)
         self.install_tray()
         self.diagnostics.refresh_devices()
         self.discovered = list(self.diagnostics.devices)
-        self.diagnostics.refresh_button.clicked.connect(lambda: self.devices_found(self.diagnostics.devices))
+        self.diagnostics.refresh_button.clicked.connect(
+            lambda: self.devices_found(self.diagnostics.devices, self.diagnostics.discovery_error))
         # Mice without a session are found again every 10 s, so plugging,
         # unplugging and cable/receiver changes show up without a click.
         self.discovery_timer = QTimer(self)
@@ -128,7 +151,47 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             QTimer.singleShot(0, self.download_images)
 
     # ---- navigation and shared panels --------------------------------------------------------
+    def add_shortcut(self, keys, callback):
+        shortcut = QShortcut(QKeySequence(keys), self)
+        shortcut.activated.connect(callback)
+        self.shortcuts.append(shortcut)
+
+    def show_help(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Gillete help')
+        dialog.resize(610, min(670, dialog.screen().availableGeometry().height() - 56))
+        outer = QVBoxLayout(dialog)
+        content = QWidget()
+        outer.addWidget(scrolled(content))
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(12)
+        layout.addWidget(text('Getting started', title=True))
+        for heading, detail in (
+                ('1   Choose a mouse', 'Customize works offline. Select a profile to edit it. Saved changes '
+                 'take effect when the background service uses that profile.'),
+                ('2   Map a button', 'Choose Standard or HyperShift, then click a button. To use HyperShift, '
+                 'assign a Standard button to activate that layer.'),
+                ('3   Start remapping', 'Pause any other remapper. Start the service in Settings, then enable '
+                 'the mouse on Status. Program rules switch profiles unless you pin one.'),
+                ('Mouse memory', 'Saving a Linux profile is separate from writing to the mouse. Review the '
+                 'onboard changes before saving them.')):
+            layout.addWidget(text(heading, heading=True))
+            layout.addWidget(text(detail, muted=True, wrap=True))
+        layout.addWidget(text('Keyboard shortcuts', heading=True))
+        layout.addWidget(text('Ctrl+1 to 5    Open a mouse, Profiles, Macros or Settings\n'
+                              'Ctrl+F    Search buttons, profiles or macros on the current page\n'
+                              'Alt+L    Focus the button list on a mouse tab\n'
+                              'Enter    Edit a button     ·     Shift+F10    Open its menu\n'
+                              'Ctrl+S    Save program rules on Profiles', muted=True, wrap=True))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+        dialog.exec()
+        dialog.deleteLater()
+
     def show_tab(self, key):
+        previous = self.current_mouse()
         self.tabs.select(key)
         keys = [k for k, _ in TABS]
         self.pages.setCurrentIndex(keys.index(key))
@@ -136,6 +199,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             self.place_panels(self.mice[key])
         elif key == 'profiles':
             self.profiles_page.refresh()
+        elif key == 'macros' and previous:
+            self.macros_page.start_from(previous)
 
     def current_mouse(self):
         widget = self.pages.currentWidget()
@@ -149,11 +214,12 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             target.layout().addWidget(self.hardware)
         if sub in ('perf', 'mem'):
             # Bound even while a job runs: the binding applies when it finishes.
+            self.hardware.set_performance_view(sub == 'perf')
             self.hardware.bind(tab.model)
         if sub == 'status':
             if self.diagnostics.parentWidget() is not tab.checks_host:
                 tab.checks_host.layout().addWidget(self.diagnostics)
-            choose(self.diagnostics.selector, tab.model)
+            self.diagnostics.bind(tab.model)
 
     def hardware_profile(self):
         """The profile a mouse-memory write uses: the one picked on that mouse's tab."""
@@ -173,7 +239,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         self.discovery_job = HardwareJob(lambda: gui_diagnostics.discover(), self)
         self.discovery_job.succeeded.connect(self.devices_found)
-        self.discovery_job.failed.connect(lambda _error: self.devices_found([]))
+        self.discovery_job.failed.connect(lambda error: self.devices_found([], error))
         self.discovery_job.finished.connect(self.discovery_finished)
         self.discovery_job.start()
 
@@ -181,9 +247,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.discovery_job.deleteLater()
         self.discovery_job = None
 
-    def devices_found(self, devices):
+    def devices_found(self, devices, error=None):
         self.discovered = list(devices)
-        self.diagnostics.apply_devices(self.discovered)
+        self.diagnostics.apply_devices(self.discovered, error=error)
         if not self.hardware.busy:
             self.hardware.apply_devices(self.discovered)
         for tab in self.mice.values():
@@ -214,6 +280,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             tab.refresh()
 
     def refresh(self):
+        self.service.profile_names = {p.id: p.name for p in self.config.profiles.values()}
         for tab in self.mice.values():
             tab.load_profiles()
             tab.refresh()
@@ -358,6 +425,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         identifier, before = self.undo_state
         self.undo_state = None
+        for tab in self.mice.values():
+            tab.undo_button.hide()
         profile = self.config.profiles.get(identifier)
         if profile is None:
             return
@@ -372,7 +441,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             self.toast.show_message('Undone')
 
     # ---- editing -----------------------------------------------------------------------------
-    def edit_control(self, model, control, shifted, identifier, anchor=None):
+    def edit_control(self, model, control, shifted, identifier, anchor=None, *, start_macro=False):
         profile = self.config.profiles[identifier]
         snapshot, stored = self.hardware.snapshot, self.stored(model)
         normal = resolve_action(profile, model, control, stored=stored)
@@ -384,6 +453,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         layer = 'HyperShift' if shifted else 'Standard'
         dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
                               control=control, model=model, snapshot=snapshot)
+        if start_macro and dialog.kind.currentData() != 'macro':
+            dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
+            dialog.playback.setCurrentIndex(dialog.playback.findData('once'))
         dialog.setWindowTitle(f'{NAMES[control]} · {layer} · {profile.name} · {SHORT_MODEL[model]}')
         current = mapping_view(profile, model, control, shifted, stored)
         note = QLabel(f'{MODEL_NAMES[model]} only. Now: {current.description}'
@@ -412,6 +484,17 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         baseline = model, 'shifted' if shifted else 'normal', control, value
         return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),
                                    f'{NAMES[control]} → {text_now}', baseline, models=(model,))
+
+    def reset_override(self, model, control, shifted, identifier):
+        profile = self.config.profiles.get(identifier)
+        if profile is None:
+            return False
+        previous = explicit(profile, model, control, shifted)
+        if previous is None:
+            return False
+        baseline = model, 'shifted' if shifted else 'normal', control, previous
+        return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, None),
+                                   f'{NAMES[control]} · Override removed', baseline, models=(model,))
 
     def copy_control(self, model, control, identifier):
         other = OTHER[model]
@@ -457,10 +540,12 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         """The top bar and the tray tooltip, from each mouse's state."""
         states = {model: self.mouse_state(model) for model in MODELS}
         if state is None:
-            self.service_label.setText('Service not running')
+            self.service_label.setText('Service unavailable' if self.service.last_error else 'Service not running')
         else:
             self.service_label.setText('Service running · ' + ' · '.join(
                 f'{SHORT_MODEL[m]} {LEVEL_WORDS[states[m].level]}' for m in MODELS))
+        restyle(self.service_label, error=any(s.level == 'error' for s in states.values()),
+                accent=all(s.level == 'active' for s in states.values()))
         self.service_label.setToolTip('\n'.join(f'{MODEL_NAMES[m]}: {states[m].headline}' for m in MODELS))
         if self.tray:
             lines = []
@@ -548,6 +633,10 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        compact = self.width() < 1120 or self.fontMetrics().height() > 21
+        self.brand.setVisible(self.width() >= 960)
+        for model in MODELS:
+            self.tabs.buttons[model].setText(SHORT_MODEL[model] if compact else MODEL_NAMES[model])
         if self.toast.isVisible():
             self.toast.place()
 
@@ -566,6 +655,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             QApplication.instance().quit()
 
     def confirm_quit(self):
+        return self.confirm_rules() and self.startup.confirm_quit()
+
+    def confirm_rules(self):
         """Ask about unsaved window rules; False keeps the window open."""
         page = self.profiles_page
         if not page.rules_dirty():
@@ -579,23 +671,13 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         return answer == buttons.Discard
 
 
-def choose(combo, model):
-    """Select the first entry of a device combo that belongs to this mouse."""
-    for index in range(combo.count()):
-        device = combo.itemData(index)
-        if device is not None and getattr(device, 'model', None) == model:
-            if index != combo.currentIndex():
-                combo.setCurrentIndex(index)
-            return
-
-
 def place_beside(dialog, anchor: QRect | None, window):
     """Open the editor next to the clicked label where the platform allows it."""
     if anchor is None:
         return
     dialog.resize(max(560, dialog.minimumSizeHint().width()), dialog.sizeHint().height())
     size = dialog.size()
-    screen = (window.screen() or QApplication.primaryScreen()).availableGeometry().united(window.frameGeometry())
+    screen = (window.screen() or QApplication.primaryScreen()).availableGeometry()
     x = anchor.right() + 12
     if x + size.width() > screen.right():
         x = anchor.left() - size.width() - 12

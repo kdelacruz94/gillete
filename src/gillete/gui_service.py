@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import subprocess
 import sys
 
-from PySide6.QtCore import QProcess, QTimer, Signal
+from PySide6.QtCore import QProcess, QTimer, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
 from .gui_hardware import HardwareJob
@@ -69,19 +69,27 @@ class ServicePanel(QWidget):
         self.last_error = ''
         self.pending = []
         layout = QVBoxLayout(self)
-        label = QLabel('Software control applies program profiles, macros, turbo and launches.\n'
-                       'Suspend any other remapper for a mouse before enabling it here. Stored bindings are preserved.\n'
-                       'Set the emergency shortcut in Startup. Live remapping is still undergoing hardware validation.')
+        self.profile_names = {}
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        label = QLabel('Runs program profiles, macros and repeat actions while the editor is closed. '
+                       'Pause other remappers before enabling a mouse. Live remapping is still being validated.')
         label.setWordWrap(True)
         layout.addWidget(label)
         tools = QHBoxLayout()
-        self.start_button = QPushButton('Start background service')
+        self.start_button = QPushButton('Start service')
+        self.start_button.setProperty('primary', True)
         self.start_button.clicked.connect(self.start_service)
         tools.addWidget(self.start_button)
-        stop = QPushButton('Stop all software actions')
+        self.stop_button = stop = QPushButton('Stop actions')
+        stop.setToolTip('Stop all software actions immediately, keeping the service running.')
         stop.clicked.connect(self.stop_actions)
         tools.addWidget(stop)
-        quit_button = QPushButton('Stop background service')
+        self.quit_button = quit_button = QPushButton('Stop service')
+        quit_button.setToolTip('Stop remapping on both mice until the service starts again.')
+        for button in (stop, quit_button):
+            button.setEnabled(False)
+        self.updated.connect(self.update_buttons)
         quit_button.clicked.connect(lambda: self.send('shutdown'))
         tools.addWidget(quit_button)
         layout.addLayout(tools)
@@ -90,21 +98,29 @@ class ServicePanel(QWidget):
             row = QHBoxLayout()
             self.labels[model] = QLabel(name + ' — disabled')
             self.labels[model].setWordWrap(True)
+            self.labels[model].setTextFormat(Qt.TextFormat.PlainText)
             row.addWidget(self.labels[model], 1)
-            for text, target, action in (('Enable software control', self.enable, 'enable'),
+            for text, target, action in (('Enable', self.enable, 'enable'),
                                          ('Disable', self.disable, 'disable')):
                 target[model] = QPushButton(text)
+                target[model].setAccessibleName(f'{text} software control for {name}')
                 target[model].setEnabled(False)
                 target[model].clicked.connect(lambda _checked=False, m=model, a=action: self.send(a, m))
                 row.addWidget(target[model])
             layout.addLayout(row)
         self.info = QTextEdit()
         self.info.setReadOnly(True)
+        self.info.setAccessibleName('Service details and errors')
+        self.info.setPlaceholderText('Start the service to check focus, suspend and emergency stop status.')
         layout.addWidget(self.info)
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
+
+    def update_buttons(self, status):
+        self.stop_button.setEnabled(status is not None)
+        self.quit_button.setEnabled(status is not None)
 
     def start_service(self):
         # Repeated desktop/manual launches reuse the current daemon. Only an
@@ -209,6 +225,8 @@ class ServicePanel(QWidget):
     def failed(self, error, quiet, command=''):
         self.last_error = error
         if quiet:
+            if self.last is not None:
+                self.info.setPlainText('Lost contact with the background service. ' + error)
             self.last = None
             self.start_button.setEnabled(True)
             for model in MODELS:
@@ -244,8 +262,9 @@ class ServicePanel(QWidget):
                      'waiting to reconnect' if state['requested'] and state['error'] else
                      'starting' if state['requested'] else
                      'waiting for desktop' if model in data.get('startup_pending', []) else 'disabled')
-            self.labels[model].setText(f"{name} — {phase} · {state['mode']}"
-                                       + (f" · profile {state['profile']}" if state['profile'] else ''))
+            profile = self.profile_names.get(state['profile'], state['profile'])
+            self.labels[model].setText(f"{name} · {phase}\n{state['mode'].title()}"
+                                       + (f" · {profile}" if profile else ''))
             self.enable[model].setEnabled(not state['requested'])
             self.disable[model].setEnabled(state['requested'] or state['active'])
             if state['error']:
@@ -256,7 +275,9 @@ class ServicePanel(QWidget):
             lines.append('Configuration: ' + data['configuration_error'])
         if data.get('preference_warning'):
             lines.append(data['preference_warning'])
-        self.info.setPlainText('\n'.join(lines))
+        details = '\n'.join(lines)
+        if self.info.toPlainText() != details:
+            self.info.setPlainText(details)
         self.updated.emit(data)
 
     def shutdown_ui(self):

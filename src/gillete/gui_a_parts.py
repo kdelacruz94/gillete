@@ -1,11 +1,47 @@
 """Small building blocks for the layout A window: labels, links, cards, tab strips, toast."""
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
+from .gui_a_style import ACCENT, BG, SHEET, palette
+
+
+def mouse_mark():
+    """Draw a small native-resolution mouse mark for the app and tray."""
+    image = QPixmap(64, 64)
+    image.fill(Qt.GlobalColor.transparent)
+    with QPainter(image) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(ACCENT))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(QRectF(11, 2, 42, 60), 21, 21)
+        painter.setPen(QPen(QColor(BG), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(32, 13), QPointF(32, 23))
+        painter.drawLine(QPointF(11, 32), QPointF(53, 32))
+    return image
+
+
+class ElidedLabel(QLabel):
+    """Keep the full plain text for assistive tools and elide it only while drawing."""
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setProperty('muted', True)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            area = self.contentsRect()
+            value = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width())
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, value)
+
 
 def restyle(widget, **properties):
+    if all(widget.property(name) == value for name, value in properties.items()):
+        return
     for name, value in properties.items():
         widget.setProperty(name, value)
     widget.style().unpolish(widget)
@@ -24,11 +60,11 @@ def text(value='', *, muted=False, small=False, heading=False, title=False, wrap
 
 def push(value, callback=None, *, small=False, primary=False, link=False):
     button = QPushButton(value)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
     for name, flag in (('small', small), ('primary', primary), ('link', link)):
         if flag:
             button.setProperty(name, True)
     if link:
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setFlat(True)
     if callback is not None:
         button.clicked.connect(lambda _checked=False: callback())
@@ -49,6 +85,23 @@ def card(title=None, subtitle=None):
     return frame, layout
 
 
+def test_window_layout(window, title, status):
+    """Keep readiness, the requested input and the observation log visually distinct."""
+    window.setPalette(palette())
+    window.setStyleSheet(SHEET)
+    window.setWindowIcon(QIcon(mouse_mark()))
+    layout = QVBoxLayout(window)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(14)
+    layout.addWidget(text(title, title=True))
+    status.setWordWrap(True)
+    status.setTextFormat(Qt.TextFormat.PlainText)
+    status.setProperty('heading', True)
+    status.setAccessibleName('Test status')
+    layout.addWidget(status)
+    return layout
+
+
 def host():
     """An empty slot that a shared panel is moved into when its page is shown."""
     widget = QWidget()
@@ -65,7 +118,7 @@ class Choice(QWidget):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(spacing if kind == 'tab' else 0)
+        layout.setSpacing(spacing if kind == 'tab' else 4)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons = {}

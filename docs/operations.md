@@ -190,7 +190,7 @@ minor upgrade while Gillete is installed. Upgrade in one sitting:
 6. **The log.** `journalctl --user -u gillete.service -b` shows why sessions
    stopped, retried or were dropped.
 7. **Stop runaway actions.** The emergency stop (Ctrl+Alt+Pause unless you
-   chose another in Settings, under **Startup and the stop-all shortcut**),
+   chose another in Settings, under **Startup and emergency stop**),
    **Stop all** in the tray, and `gillete control stop-actions` all stop every
    running macro and repeat.
 

@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHeaderView,
                               QLabel, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout)
 
+from .gui_review import review_table, safe_default, size_dialog
 from .native_cleanup import proposal
 
 
@@ -12,7 +13,7 @@ class NativeLibraryReview(QDialog):
         super().__init__(parent)
         self.prepared = prepared
         self.setWindowTitle('Native macro storage — review unused objects')
-        self.resize(1050, 660)
+        size_dialog(self, 1050, 660)
         layout = QVBoxLayout(self)
         inventory = prepared['catalog_before']
         caption = QLabel(f'{inventory["count"]} native macro objects. '
@@ -25,7 +26,8 @@ class NativeLibraryReview(QDialog):
         caption.setWordWrap(True)
         layout.addWidget(caption)
         self.table = table = QTableWidget(len(prepared['rows']), 5)
-        table.setHorizontalHeaderLabels(['Delete', 'Macro', 'Current use / ownership', 'Original recovery records', 'Estimated bytes'])
+        review_table(table, 'Native macro storage')
+        table.setHorizontalHeaderLabels(['Delete', 'Macro', 'Use / ownership', 'Recovery records', 'Est. bytes'])
         table.setEditTriggers(table.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         for index, row in enumerate(prepared['rows']):
@@ -58,6 +60,7 @@ class NativeLibraryReview(QDialog):
         layout.addWidget(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.delete_button = buttons.addButton('Delete selected unused macros', QDialogButtonBox.ButtonRole.AcceptRole)
+        safe_default(buttons, self.delete_button)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

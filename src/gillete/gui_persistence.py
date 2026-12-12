@@ -5,6 +5,7 @@ import time
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from .gui_review import size_dialog
 from .devices import discover
 from .gui_hardware import HardwareJob
 from .persistence import Verification
@@ -21,7 +22,7 @@ class PersistenceDialog(QDialog):
         self.seconds = seconds
         self.deadline = None
         self.setWindowTitle('Verify saved bindings after restart')
-        self.resize(720, 370)
+        size_dialog(self, 720, 370)
         layout = QVBoxLayout(self)
         heading = QLabel(f'{device.name} — {device.transport}\n'
                          'This check reads saved and active button assignments. It changes no mouse settings.\n'
@@ -48,6 +49,7 @@ class PersistenceDialog(QDialog):
         layout.addWidget(self.receipt)
         row = QHBoxLayout()
         self.action = QPushButton('Start read-only check')
+        self.action.setProperty('primary', True)
         self.action.clicked.connect(self.advance)
         row.addWidget(self.action)
         self.close_button = QPushButton('Cancel')

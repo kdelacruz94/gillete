@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHeaderView, QLabel,
                               QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout)
 
+from .gui_review import change_filter, review_table, safe_default, size_dialog, wrapping_caption
 from .compile_onboard import CONTROL_IDS, describe_function
 from .model import MODEL_CONTROLS, MODELS
 from .native_profile_transaction import originals, validate
@@ -16,7 +17,7 @@ class NativeProfileReview(QDialog):
         super().__init__(parent)
         preview = validate(prepared)
         self.setWindowTitle('Native macro profile — ' + ('review changes' if allow_save else 'read-only review'))
-        self.resize(1100, 700)
+        size_dialog(self, 1100, 700)
         layout = QVBoxLayout(self)
         old = originals(prepared['before'])
         changes = {w: value for w, value in preview.bindings.items()
@@ -29,26 +30,30 @@ class NativeProfileReview(QDialog):
                          + ('Only Save to Mouse writes these persistent mappings. Original values are journaled for undo.'
                           if allow_save else 'This is a read-only review. Nothing has been uploaded or saved.'))
         heading.setTextFormat(Qt.TextFormat.PlainText)
-        heading.setWordWrap(True)
+        wrapping_caption(heading)
         layout.addWidget(heading)
         from .model import Profile
         profile = Profile.parse(prepared['profile'])
         assets = {a.identifier: a for a in preview.assets}
         rows = [(control, layer) for control in MODEL_CONTROLS[MODELS[1]] for layer in (0, 1)]
         self.table = table = QTableWidget(len(rows), 5)
+        review_table(table, 'Native macro assignments')
         table.setHorizontalHeaderLabels(['Control', 'Layer', 'Linux service action', 'Current mouse', 'Planned mouse'])
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        unchanged = []
         for row, (control, layer) in enumerate(rows):
             where = Location(1, CONTROL_IDS[MODELS[1]][control], layer)
             target = preview.bindings.get(where)
             asset = assets.get(int.from_bytes(target[2:4], 'big')) if target and target[0] in (3, 4, 5) else None
             proposed = f'Native macro: {asset.name}' if asset else describe_function(target) if target else 'Blocked'
-            if target == old[where][3:]: proposed += ' (unchanged)'
+            if target == old[where][3:]:
+                unchanged.append(row)
+                proposed += ' (unchanged)'
             values = (control.replace('_', ' ').title(), 'HyperShift' if layer else 'Normal',
                       describe(profile.resolve(MODELS[1], control, bool(layer))), describe_function(old[where][3:]), proposed)
             for column, value in enumerate(values): table.setItem(row, column, QTableWidgetItem(value))
-        layout.addWidget(table)
+        self.change_filter = change_filter(layout, table, unchanged)
         self.notes = QTextEdit()
         self.notes.setReadOnly(True)
         from .native_profile_support import save_issues
@@ -63,6 +68,7 @@ class NativeProfileReview(QDialog):
         self.save_button = None
         if allow_save:
             self.save_button = buttons.addButton('Save to Mouse', QDialogButtonBox.ButtonRole.AcceptRole)
+            safe_default(buttons, self.save_button)
             self.save_button.setEnabled(not issues and bool(changes))
             buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)

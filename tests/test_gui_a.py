@@ -267,8 +267,8 @@ def test_pin_and_automatic_links_send_the_service_pin_command(app, isolated):
         assert tab.active.text() == 'Active now · no window rule matches firefox'
         assert not tab.pin_link.isVisibleTo(tab)
         tab.select_profile('wow')
-        assert tab.active.text() == 'Not active now · Everyday is (no rule matches firefox)'
-        assert tab.pin_link.text() == 'Use World of Warcraft on this mouse now'
+        assert tab.active.text() == 'In use · Everyday (no rule matches firefox)'
+        assert tab.pin_link.text() == 'Pin this profile'
         tab.pin_link.click()
         assert sent[-1] == (('pin', V2), {'profile': 'wow'})
         window.service.last = status('wow', 'pinned')
@@ -289,7 +289,7 @@ def test_active_line_explains_rules_defaults_and_no_focus():
     focus = {'address': '0x2', 'app_class': 'wow.exe', 'title': 'World of Warcraft', 'executable': ''}
     assert active_line(config, V2, 'wow', status('wow', focus=focus)).text == 'Active now · window title matches World of Warcraft'
     line = active_line(config, V2, 'default', status('wow', focus=focus))
-    assert line.text == 'Not active now · World of Warcraft is (window title matches World of Warcraft)' and line.link == 'pin'
+    assert line.text == 'In use · World of Warcraft (window title matches World of Warcraft)' and line.link == 'pin'
     empty = {'address': '', 'app_class': '', 'title': '', 'executable': ''}
     assert active_line(config, V2, 'default', status(focus=empty)).text == 'Active now · no window is focused'
     off = status()
@@ -410,7 +410,7 @@ def test_blocked_mouse_save_says_how_to_reach_standalone_mappings(app):
         assert not preview.save_button.isEnabled()
         message = preview.findChild(QTextEdit).toPlainText()
         assert message.startswith('Save blocked') and 'Standalone mappings' in message
-        assert 'Quit editor' in message and 'gillete gui --layout classic' in message
+        assert 'Mouse memory' in message and 'Edit standalone mappings' in message
     finally:
         shiboken6.delete(preview)
 
@@ -874,6 +874,7 @@ def test_focused_buttons_look_different(app, isolated):
         shown(window)
         window.show_tab('profiles')
         buttons = {b.text(): b for b in window.profiles_page.findChildren(QPushButton)}
+        window.profiles_page.add_rule(Rule('default', app_class='Editor'))  # Enable Save rules for the focus test.
         window.show_tab(V2)
         tab = window.mice[V2]
         cases = {'link': buttons['+ New profile'], 'primary': buttons['Save rules'],
@@ -901,6 +902,7 @@ def test_focused_buttons_look_different(app, isolated):
         app.processEvents()
         assert listing.grab().toImage() != plain
     finally:
+        window.profiles_page.rules.load([])
         close(window)
 
 
@@ -1340,3 +1342,470 @@ def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeyp
         assert len(calls) == 3  # Status updates never read the mouse.
     finally:
         close(window)
+
+
+def test_follow_only_changes_the_editor_and_can_be_resumed_after_picking(app, isolated):
+    window, store, sent = open_window(isolated, config_with(everyday(), Profile('work', 'Writing')))
+    try:
+        tab = window.mice[V2]
+        original = store.read()
+        window.service.status(status('default', 'pinned'))
+        tab.select_profile('work')
+        assert tab.active.text() == 'In use · Everyday (pinned)'
+        assert tab.follow_link.isVisibleTo(tab) and tab.pin_link.text() == 'Pin this profile'
+        tab.follow_link.click()
+        assert tab.profile_id() == 'default' and not tab.follow_link.isVisibleTo(tab)
+        assert not sent and store.read() == original
+        window.service.status(status('work'))
+        assert tab.profile_id() == 'work'
+        tab.select_profile('default')
+        window.service.status(status('work', 'pinned'))
+        tab.pin_link.click()
+        assert sent == [(('pin', V2), {'profile': 'default'})]
+        window.service.status(status('missing'))
+        assert tab.profile_id() == 'default' and not tab.follow_link.isVisibleTo(tab)
+    finally:
+        close(window)
+
+
+@pytest.mark.parametrize('pictures', [True, False])
+def test_find_button_opens_the_matching_layer_and_esc_clears_search(app, isolated, monkeypatch, pictures):
+    profile = everyday()
+    profile.overrides[V2].shifted['side_1'] = KEY('LEFTCTRL', 'Y')
+    images = None if pictures else DeviceImages(override=isolated, cache=isolated)
+    window, store, sent = open_window(isolated, config_with(profile), images=images)
+    opened = []
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: opened.append(dialog.windowTitle()) or 0)
+    try:
+        shown(window)
+        tab = window.mice[V2]
+        page = tab.customize
+        tab.picker.setFocus()
+        QTest.keyClick(tab.picker, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+        assert page.search.isVisible() and page.search.hasFocus()
+        QTest.keyClicks(page.search, 'ctrl+y')
+        assert page.list.current_control() == 'side_1' and page.list.currentColumn() == 2
+        assert 'HyperShift' in page.match_hint.text()
+        assert page.list.rows['side_2'].isHidden() and page.list.rows['dpi_up'].parent().isHidden()
+        if pictures:
+            assert page.stage.selected == 'side_1'
+        QTest.keyClick(page.search, Qt.Key.Key_Return)
+        assert opened.pop().startswith('Side 1 · HyperShift · Everyday')
+        page.search.setText('no-such-button')
+        assert page.empty.isVisible() and not page.list.isVisible()
+        QTest.keyClick(page.search, Qt.Key.Key_Return)
+        assert not opened
+        QTest.keyClick(page.search, Qt.Key.Key_Escape)
+        assert page.list.isVisible() and all(not item.isHidden() for item in page.list.rows.values())
+        assert not page.match_hint.isVisible() and page.stage.selected is None
+        page.set_layer(True)
+        page.search.setText('ctrl+w')
+        QTest.keyClick(page.search, Qt.Key.Key_Return)
+        assert opened.pop().startswith('Side 1 · Standard · Everyday')
+        page.search.setText('wheel')
+        assert not page.list.rows['wheel_up'].isHidden() and page.list.rows['side_1'].isHidden()
+        if pictures:
+            assert page.view == 'top' and page.stage.selected in page.stage.items
+        assert not sent and store.read().profiles['default'] == profile
+    finally:
+        close(window)
+
+
+@pytest.mark.parametrize('model', MODELS)
+def test_narrow_window_fits_picture_and_labels_with_list(app, isolated, model):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        window.resize(1000, 675)
+        shown(window)
+        window.show_tab(model)
+        tab = window.mice[model]
+        page = tab.customize
+        tab.show_button_list()
+        for width, height in ((1000, 675), (1160, 728), (1280, 800)):
+            window.resize(width, height)
+            for view in ('top', 'side'):
+                page.set_view(view)
+                for shifted in (False, True):
+                    page.set_layer(shifted)
+                    app.processEvents()
+                    stage = page.stage
+                    assert stage.visibleRegion().boundingRect() == stage.rect(), (model, width, view, shifted)
+                    for item in stage.stage.items:
+                        assert QRectF(stage.rect()).contains(QRectF(*item.rect))
+                    assert page.layer.visibleRegion().boundingRect() == page.layer.rect()
+    finally:
+        close(window)
+
+
+def test_create_macro_from_empty_page_respects_mouse_layer_profile_and_cancel(app, isolated, monkeypatch):
+    window, store, sent = open_window(isolated, config_with(everyday(), Profile('work', 'Writing')))
+    try:
+        before = store.read()
+        window.show_tab(V3)
+        tab = window.mice[V3]
+        tab.select_profile('work')
+        tab.customize.set_layer(True)
+        window.show_tab('macros')
+        page = window.macros_page
+        assert page.empty.isVisibleTo(page) and not page.assign.isEnabled()
+        assert page.mouse.currentData() == V3 and page.profile.currentData() == 'work'
+        assert page.layer.currentData() is True
+        page.button.setCurrentIndex(page.button.findData('side_3'))
+        assert page.assign.isEnabled() and 'Mouse setting' in page.current.text()
+        monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: 0)
+        page.assign.click()
+        assert store.read() == before and page.table.rowCount() == 0
+
+        def save(dialog):
+            assert dialog.windowTitle() == 'Side 3 · HyperShift · Writing · Naga V3'
+            assert dialog.kind.currentData() == 'macro' and dialog.playback.currentData() == 'once'
+            dialog.sequence_text.setText('Ctrl+C, Ctrl+V')
+            dialog.build()
+            dialog.save()
+            return dialog.result()
+
+        monkeypatch.setattr(ActionDialog, 'exec', save)
+        page.assign.click()
+        after = store.read()
+        assert after.profiles['work'].overrides[V3].shifted['side_3'].kind == 'macro'
+        assert V2 not in after.profiles['work'].overrides
+        assert after.profiles['default'] == before.profiles['default']
+        assert not sent and page.table.rowCount() == 1 and not page.empty.isVisibleTo(page)
+        page.button.setCurrentIndex(page.button.findData('ring_finger'))
+        page.mouse.setCurrentIndex(0)
+        assert page.button.findData('ring_finger') == -1 and not page.assign.isEnabled()
+    finally:
+        close(window)
+
+
+def test_memory_standalone_is_local_and_disconnected_controls_return_on_reconnect(app, isolated, monkeypatch):
+    window, store, sent = open_window(isolated, config_with(everyday(), Profile('work', 'Writing')))
+    try:
+        before = store.read()
+        window.show_tab(V3)
+        tab = window.mice[V3]
+        tab.select_profile('work')
+        tab.show_sub('mem')
+        assert window.hardware.details.isHidden() and not window.hardware.isEnabled()
+        edits = []
+        monkeypatch.setattr(window, 'edit_standalone', lambda model, profile: edits.append((model, profile)))
+        tab.standalone.click()
+        assert edits == [(V3, 'work')] and store.read() == before and not sent
+        window.devices_found(fake_mice(V3))
+        assert not window.hardware.details.isHidden() and window.hardware.isEnabled()
+        assert 'Read the Naga V3 Pro first.' == window.hardware.status.text()
+        assert window.hardware.snapshot is None and not window.hardware.preview.isEnabled()
+    finally:
+        close(window)
+
+
+def test_profile_search_moves_selection_and_never_exposes_hidden_actions(app, isolated):
+    window, store, sent = open_window(isolated, config_with(everyday(), Profile('work', 'Writing')))
+    try:
+        window.show_tab('profiles')
+        page = window.profiles_page
+        page.search.setText('WRIT')
+        assert page.selected == 'work' and 'Writing' in page.heading.text()
+        page.search.setText('no match')
+        assert page.details.isHidden() and not page.export_button.isEnabled()
+        page.search.clear()
+        assert not page.details.isHidden() and page.selected == 'work'
+        page.search.setText('writing')
+        page.duplicate()
+        assert not page.search.text() and page.selected not in ('default', 'work')
+        assert page.current().id in store.read().profiles and not sent
+    finally:
+        close(window)
+
+
+def test_keyboard_navigation_reveals_invalid_rule_then_saves_corrected_draft(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday(), Profile('work', 'Writing')))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
+    page = window.profiles_page
+    try:
+        shown(window)
+        QTest.keyClick(window, Qt.Key.Key_3, Qt.KeyboardModifier.ControlModifier)
+        assert window.pages.currentWidget() is page
+        page.add_rule()
+        page.rules.item(0, 1).setText('writer')
+        page.rules.item(0, 5).setText('no')
+        page.search.setText('writing')
+        assert page.rules.isRowHidden(0)
+        assert not page.save_rules()
+        assert 'priority' in warnings[0] and not page.search.text()
+        assert page.selected == 'default' and page.rules.currentColumn() == 5
+        assert not page.rules.isRowHidden(0) and page.rules.hasFocus()
+        page.rules.item(0, 5).setText('3')
+        QTest.keyClick(page.rules, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+        assert store.read().rules == [Rule('default', app_class='writer', priority=3)]
+        assert not page.save_button.isEnabled()
+        QTest.keyClick(window, Qt.Key.Key_5, Qt.KeyboardModifier.ControlModifier)
+        assert window.pages.currentWidget() is window.settings_page
+    finally:
+        page.rules.load(page.loaded_rules)
+        close(window)
+
+
+def test_status_never_reports_another_mouse_and_performance_hides_recovery(app, isolated):
+    window, _, sent = open_window(isolated, config_with(everyday()))
+    try:
+        window.devices_found(fake_mice(V3))
+        window.mice[V2].show_sub('status')
+        panel = window.diagnostics
+        assert panel.selector.count() == 0 and 'V2' in panel.summary.text()
+        assert panel.last_report is None and len(panel.devices) == 1
+        window.show_tab(V3)
+        window.mice[V3].show_sub('status')
+        assert panel.selector.currentData().model == V3
+        window.devices_found(fake_mice(V2, V3))
+        assert panel.selector.count() == 1 and len(panel.devices) == 2
+        window.mice[V3].show_sub('perf')
+        hardware = window.hardware
+        assert hardware.preview.isHidden() and hardware.restore_button.isHidden()
+        assert not hardware.settings_button.isHidden()
+        window.mice[V3].show_sub('mem')
+        assert not hardware.preview.isHidden() and not hardware.restore_button.isHidden()
+        assert not sent
+    finally:
+        close(window)
+
+
+def test_stale_dpi_result_cannot_revive_disconnected_controls(app, isolated):
+    from types import SimpleNamespace
+    window, _, sent = open_window(isolated, config_with(everyday()))
+    try:
+        window.service.status(status())
+        card = window.mice[V2].dpi_card
+        card.show_view(dpi_view())
+        card.job = SimpleNamespace(deleteLater=lambda: None)
+        window.service.failed('Connection lost', True)
+        card.received(dpi_view((1800, 1800)))
+        card.finished()
+        assert card.view is None and not card.set_button.isEnabled() and not sent
+    finally:
+        close(window)
+
+
+def test_reset_mouse_override_preserves_shared_action_and_is_undoable(app, isolated):
+    profile = everyday()
+    profile.common.normal['side_1'] = KEY('F7')
+    original = profile.resolve(V2, 'side_1')
+    window, store, sent = open_window(isolated, config_with(profile))
+    try:
+        assert window.reset_override(V2, 'side_1', False, 'default')
+        saved = store.read().profiles['default']
+        assert saved.resolve(V2, 'side_1') == saved.resolve(V3, 'side_1') == KEY('F7')
+        assert saved.overrides[V2].normal['side_2'] == KEY('F9')
+        window.undo()
+        assert store.read().profiles['default'].resolve(V2, 'side_1') == original and not sent
+    finally:
+        close(window)
+
+
+def test_classic_blocked_review_edits_reviewed_target_only_and_cancel_is_default(app, isolated, monkeypatch):
+    from gillete.gui_hardware import SavePreview
+    from gillete.gui_standalone import StandaloneDialog
+    from test_guided_service import snapshot
+    work = Profile('work', 'Writing', Layers(normal={'side_12': sequence(('KEY_A',), ('KEY_B',))}))
+    store = ProfileStore(isolated / 'classic.json')
+    store.save(config_with(everyday(), work), expected_revision=0)
+    window = MainWindow(store)
+    window.service.timer.stop()
+    try:
+        window.model.setCurrentIndex(window.model.findData(V3))
+        window.profile.setCurrentIndex(window.profile.findData('default'))
+        preview = SavePreview(snapshot(V2), work, window.hardware)
+        assert not preview.save_button.isEnabled()
+        buttons = preview.findChild(QDialogButtonBox)
+        assert buttons.button(buttons.StandardButton.Cancel).isDefault()
+        assert not preview.save_button.autoDefault()
+        assert preview.change_filter.isChecked()
+        assert any(preview.table.isRowHidden(i) for i in range(preview.table.rowCount()))
+        for row in range(preview.table.rowCount()):
+            assert preview.table.isRowHidden(row) == preview.table.item(row, 4).text().endswith('(unchanged)')
+        preview.change_filter.click()
+        assert not any(preview.table.isRowHidden(i) for i in range(preview.table.rowCount()))
+
+        def choose(dialog):
+            assert dialog.profile.id == 'work' and dialog.model == V2
+            dialog.layers.normal['side_12'] = KEY('F10')
+            return dialog.DialogCode.Accepted
+
+        monkeypatch.setattr(StandaloneDialog, 'exec', choose)
+        preview.standalone_button.click()
+        saved = store.read()
+        assert saved.profiles['work'].standalone[V2].normal['side_12'] == KEY('F10')
+        assert V3 not in saved.profiles['work'].standalone and not saved.profiles['default'].standalone
+        assert window.model.currentData() == V3 and window.profile.currentData() == 'default'
+    finally:
+        close(window)
+
+
+def test_macro_text_is_applied_or_an_explicit_replacement_is_required(app):
+    dialog = ActionDialog(Action(), {})
+    try:
+        shown(dialog)
+        height = dialog.height()
+        dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
+        app.processEvents()
+        assert dialog.height() > height
+        dialog.sequence_text.setText('Ctrl+K, M')
+        dialog.save()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        assert dialog.action.kind == 'macro' and dialog.action.steps and not dialog.sequence_text.text()
+        existing = dialog.action
+    finally:
+        shiboken6.delete(dialog)
+    dialog = ActionDialog(existing, {})
+    try:
+        dialog.sequence_text.setText('F2, F3')
+        dialog.save()
+        assert not dialog.result() and 'Build steps' in dialog.error.text()
+        assert dialog.read_steps() == existing.steps
+        dialog.build_button.click()
+        dialog.save()
+        assert dialog.action.steps != existing.steps and dialog.result()
+    finally:
+        shiboken6.delete(dialog)
+
+
+def test_running_window_search_cannot_choose_a_hidden_result(app):
+    from gillete.gui_applications import ApplicationPicker
+    from gillete.profiles import Window
+    picker = ApplicationPicker([Window('1', 'Browser', 'Tabs', 'web'), Window('2', 'Writer', 'Essay', 'edit')])
+    try:
+        picker.search.setText('essay EDIT')
+        assert picker.rule('work').app_class == 'Writer'
+        picker.search.setText('missing')
+        assert not picker.choose.isEnabled()
+        with pytest.raises(ValueError):
+            picker.rule('work')
+        picker.search.clear()
+        assert picker.choose.isEnabled()
+    finally:
+        shiboken6.delete(picker)
+
+
+def test_startup_sections_preserve_each_others_drafts_and_service_details(app, isolated, monkeypatch):
+    window, store, sent = open_window(isolated, config_with(everyday()))
+    try:
+        service, startup = window.service, window.startup
+        monkeypatch.setattr(QMessageBox, 'question', lambda *_: QMessageBox.StandardButton.Discard)
+        assert not service.quit_button.isEnabled() and not service.stop_button.isEnabled()
+        service.status(status())
+        assert 'Everyday' in service.labels[V2].text()
+        service.info.selectAll()
+        service.status(status())
+        assert service.info.textCursor().hasSelection()
+        startup.stop_key.setCurrentText('F11')
+        startup.mice[V2].setChecked(True)
+        startup.save_mice()
+        assert startup.stop_key.currentText() == 'F11'
+        startup.mice[V3].setChecked(True)
+        startup.save_stop()
+        assert startup.mice[V3].isChecked() and store.read().startup_models == [V2]
+        assert store.read().emergency_shortcut.endswith('F11') and not sent
+        assert 'Unsaved' in startup.result.text()
+        assert window.confirm_quit()
+        monkeypatch.setattr(QMessageBox, 'question', lambda *_: QMessageBox.StandardButton.Cancel)
+        assert not window.confirm_quit()
+        startup.mice[V3].setChecked(False)
+        assert window.confirm_quit()
+    finally:
+        close(window)
+
+
+def test_narrow_pages_fit_long_profile_names_and_macro_table(app, isolated):
+    from PySide6.QtWidgets import QScrollArea
+    work = Profile('work', 'WritingAndDocumentation' * 5,
+                   Layers(normal={'side_10': sequence(('KEY_A',), ('KEY_B',))}))
+    window, _, _ = open_window(isolated, config_with(everyday(), work))
+    try:
+        window.resize(950, 640)
+        shown(window)
+        window.profiles_page.selected = 'work'
+        for key in ('profiles', 'macros', 'settings'):
+            window.show_tab(key)
+            app.processEvents()
+            assert window.width() <= 950
+            for area in window.pages.currentWidget().findChildren(QScrollArea):
+                if area.isVisible():
+                    assert area.horizontalScrollBar().maximum() == 0
+        assert window.macros_page.table.horizontalScrollBar().maximum() == 0
+    finally:
+        close(window)
+
+
+def test_classic_delete_protects_unsaved_work_and_defaults_to_keep(app, isolated, monkeypatch):
+    store = ProfileStore(isolated / 'classic.json')
+    store.save(config_with(everyday(), Profile('work', 'Writing')), expected_revision=0)
+    window = MainWindow(store)
+    window.service.timer.stop()
+    answers = []
+    warnings = []
+    buttons = QMessageBox.StandardButton
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: answers.append(args[-1]) or buttons.No)
+    monkeypatch.setattr(QMessageBox, 'information', lambda *args: warnings.append(args[1]))
+    try:
+        window.profile.setCurrentIndex(window.profile.findData('work'))
+        window.delete()
+        assert answers == [buttons.No] and 'work' in store.read().profiles
+        window.add_rule()
+        window.delete()
+        assert warnings == ['Profile is in use'] and len(answers) == 1
+        assert not window.confirm_quit()
+        window.rules.item(0, 1).setText('editor')
+        monkeypatch.setattr(QMessageBox, 'question', lambda *args: buttons.Save)
+        assert window.confirm_quit()
+        assert store.read().rules == [Rule('work', app_class='editor')]
+    finally:
+        window.load_rules()
+        close(window)
+
+
+def test_context_search_shortcuts_and_device_discovery_failure(app, isolated, monkeypatch):
+    from gillete.gui_hardware import HardwarePanel
+    work = Profile('work', 'Writing', Layers(normal={'side_2': sequence(('KEY_A',), ('KEY_B',))}))
+    window, _, sent = open_window(isolated, config_with(everyday(), work))
+    try:
+        shown(window)
+        for key, page in [('profiles', window.profiles_page), ('macros', window.macros_page)]:
+            window.show_tab(key)
+            QTest.keyClick(window, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+            assert page.search.hasFocus()
+            QTest.keyClicks(page.search, 'writing')
+            QTest.keyClick(page.search, Qt.Key.Key_Escape)
+            assert not page.search.text()
+        window.devices_found(fake_mice(V2))
+        window.show_tab(V2)
+        window.mice[V2].show_sub('status')
+        window.devices_found([], 'Device listing unavailable')
+        assert 'Device listing unavailable' in window.diagnostics.summary.text()
+        assert not window.diagnostics.selector.isEnabled()
+        assert not sent
+
+        def unavailable():
+            raise OSError('Device listing unavailable')
+
+        monkeypatch.setattr(gui_hardware, 'discover', unavailable)
+        hardware = HardwarePanel(lambda: work, window)
+        assert 'Device listing unavailable' in hardware.status.text()
+        assert not hardware.preview.isEnabled()
+    finally:
+        close(window)
+
+
+def test_enter_in_a_writable_mouse_review_never_confirms_a_write(app, isolated):
+    from gillete.gui_hardware import SavePreview
+    from test_guided_service import snapshot
+    profile = Profile('work', 'Writing', Layers(normal={'side_4': KEY('F10')}))
+    dialog = SavePreview(snapshot(V2), profile, None)
+    try:
+        shown(dialog)
+        assert dialog.save_button.isEnabled()
+        dialog.change_filter.setFocus()
+        QTest.keyClick(dialog.change_filter, Qt.Key.Key_Return)
+        assert not dialog.isVisible() and dialog.result() == dialog.DialogCode.Rejected
+    finally:
+        shiboken6.delete(dialog)

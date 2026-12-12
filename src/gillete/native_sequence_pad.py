@@ -5,8 +5,9 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QWidget
 
+from .gui_a_parts import test_window_layout
 from .onboard import durable_json
 
 
@@ -19,9 +20,8 @@ class Pad(QWidget):
         self.last_active = None
         self.setWindowTitle('Gillete native keyboard sequence test')
         self.resize(820, 530)
-        layout = QVBoxLayout(self)
         self.status = QLabel('Preparing native test. Keep the mouse awake and wait for READY.')
-        layout.addWidget(self.status)
+        layout = test_window_layout(self, 'Naga V3 · Native macros', self.status)
         instructions = QLabel('After READY: switch the V3 off, wait two seconds, switch it back to 2.4 GHz, then click this window.\n'
                               '1. Tap side 12: Ctrl+K, release Ctrl, then M.\n'
                               '2. Hold ring, tap side 12, release ring: F24 three times.\n'
@@ -33,8 +33,11 @@ class Pad(QWidget):
         layout.addWidget(instructions)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
+        self.log.setAccessibleName('Observed input')
+        self.log.setPlaceholderText('Observations will appear here.')
         layout.addWidget(self.log)
         cancel = QPushButton('Cancel and restore original mappings')
+        cancel.setProperty('danger', True)
         cancel.clicked.connect(self.close)
         layout.addWidget(cancel)
         QApplication.instance().installEventFilter(self)

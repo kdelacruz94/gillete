@@ -34,11 +34,11 @@ running build as version, package release and commit (`0.1.0-4 (<commit>)`); a
 run from a checkout reports `(dev)`. `gillete control status` reports the same
 build for the background service, with its process ID and start time.
 
-**Start with desktop** (Settings, under **Startup and the stop-all shortcut**)
+**Start with desktop** (Settings, under **Startup and emergency stop**)
 writes an XDG autostart entry that opens Gillete in the tray at login and starts
 the background service (`gillete gui --background --start-service`). The window
-starts the service on request (**Start background service** in Settings or the
-tray menu, or that autostart entry). With the default profile file and the
+starts the service on request (**Start service** in Settings, **Start background
+service** in the tray menu, or that autostart entry). With the default profile file and the
 packaged `gillete.service` installed, it runs `systemctl --user start
 gillete.service`, so systemd restarts the service after a crash and stops it in
 order at logout; a failed start is reported in Settings under **Background
@@ -80,44 +80,58 @@ menu, **Quit editor**) to run the checkout's code.
 
 ### The window
 
-The default window is "layout A". Its top bar holds one tab per mouse (**Naga V2
-HyperSpeed**, **Naga V3 Pro**), then **Profiles**, **Macros** and **Settings**,
-the service state and **Stop all**, which stops every running macro and repeat.
+Press **F1** for setup help and shortcuts. **Ctrl+1** through **Ctrl+5** open
+the two mice, Profiles, Macros and Settings in order. **Ctrl+F** searches
+Customize, Profiles or Macros. **Stop all** stops running macros and repeats.
 
-- A mouse tab has four pages. **Customize** shows the mouse's photo (or a button
-  list); click a button to edit its Normal or HyperShift action in the profile
-  chosen at the top. **Performance** shows the mouse's DPI while Gillete
-  controls it: pick a stage or type an exact DPI, change the stages and polling
-  rate, and choose whether Gillete puts that DPI back whenever the mouse
-  reconnects. Its second card reads a mouse Gillete is not controlling and opens
-  **Edit DPI and polling**. **Mouse memory** shows what is stored on the mouse, with **Save to
-  Mouse**, restore from a recovery journal, a Linux profile created from a read,
-  and the native macro tools. **Status** shows the connection, who controls the
-  mouse (**Take it over**, **Hand back to input-remapper…**) and the read-only
-  connection checks.
-- **Profiles** lists profiles (new, rename, duplicate, import, export, delete) and
-  the program rules: app class, window title, program, mouse, priority and an
-  **On** column, with **+ From a running program…**, **Preview…** and **Save rules**.
-- **Macros** lists every macro assignment and opens it for editing.
-- **Settings** holds **Startup and the stop-all shortcut** (Start with desktop,
-  the mice to enable when the service starts, the emergency stop) and **Background
-  service** (start and stop the service, enable or disable each mouse, its messages).
+- The **Editing** picker changes the profile you see. **Follow active** returns
+  the editor to the profile in use and tracks future switches. **Pin this profile**
+  changes the profile the mouse uses. **Back to automatic** restores program rules.
+- **Customize** shows a mouse photo or a button list. Click a button to edit it.
+  **Ctrl+F** finds a button or shortcut on either layer. **Enter** opens the
+  indicated layer and **Esc** clears the search. **Alt+L** focuses the list.
+  **Shift+F10** opens a button's menu. Removing an override reveals its inherited
+  assignment. Use **Undo** to restore the previous mapping.
+- **Performance** shows live DPI while Gillete controls the mouse. Select a stage,
+  apply an exact DPI, edit the stages and polling rate or restore DPI on reconnect.
+  When software control is off, read the mouse directly and open **Edit DPI and polling**.
+- **Mouse memory** lets you inspect a slot, preview a save, make a backup, restore
+  from a journal or create a local profile from a read. Native macro tools appear
+  for supported devices. **Status** shows connection checks and who controls the
+  mouse. Use **Enable software control** or **Release mouse…** to change that.
+- **Profiles** lets you create, rename, duplicate, import, export and delete
+  profiles. Use **+ Running program…** to add a rule from an open window.
+  **Preview…** tests your draft. **Ctrl+S** saves pending rule edits across
+  profiles. If a row needs correction, the editor opens its profile and focuses the field.
+- **Macros** lists assignments across profiles. Pick a mouse, profile, layer
+  and button to see its current action. Choose **Edit sequence…** to set a
+  macro on that mouse. Use **Edit** in the list to change a shared macro.
+  Separate typed chords with commas. **Build steps** replaces the sequence.
+  Saving a new sequence can build the steps directly when the table is empty.
+- **Settings** contains **Background service** and **Startup and emergency stop**.
+  Save the startup mice and emergency shortcut separately. Both take effect on
+  the next service start.
 
-Much of the guide below was written for the classic window. Where its labels
-differ, the same controls are here in layout A:
+The guide also uses the classic editor's labels.
 
-- the **Software control** tab: Settings, **Background service** (also the tray menu and **Stop all**);
-- the **Startup** tab: Settings, **Startup and the stop-all shortcut**;
-- **Devices & diagnostics**: a mouse tab, **Status**;
-- **Mouse memory & settings**: a mouse tab, **Mouse memory**, with DPI and polling under **Performance**;
-- **Program profiles**, its **Enabled** toggle, **Preview rules…** and **Choose
-  running application…**: **Profiles**, the **On** column, **Preview…** and
-  **+ From a running program…**;
-- the mapping table's cells: a mouse tab, **Customize**;
-- **Show V3-only assignments**: not needed, open the **Naga V3 Pro** tab.
+| Classic editor | Default editor |
+| --- | --- |
+| Software control | Settings, Background service |
+| Startup | Settings, Startup and emergency stop |
+| Devices & diagnostics | Mouse tab, Status |
+| Mouse memory & settings | Mouse tab, Mouse memory or Performance |
+| Program profiles | Profiles |
+| Buttons & macros | Mouse tab, Customize or Macros |
+| Show V3-only assignments | Naga V3 Pro tab |
 
-**Standalone mappings…** exists only in the classic window. To use it, choose
-**Quit editor** in the tray menu (closing the window only hides it), then run:
+See the [editor review](docs/editor-ux-review.md) for the flows and display sizes checked.
+
+Under **Mouse memory**, choose **Edit standalone mappings…** to prepare
+alternatives for use without Gillete. You can edit them while disconnected.
+They stay in the Linux profile until you explicitly save to the mouse.
+
+To use the classic editor, choose **Quit editor** in the tray menu (closing
+the window only hides it), then run:
 
 ```bash
 gillete gui --layout classic   # or GILLETE_LAYOUT=classic
@@ -167,7 +181,7 @@ standalone choices. Double-click those rows, or use **Show V3-only assignments**
 to switch to the V3 without moving the mapping onto a V2 button.
 The control selector also exposes every button on the selected model; choose
 Normal or HyperShift and click the physical control. In Program profiles,
-**Choose running application…** fills a rule from an open game or program;
+**Running program…** fills a rule from an open game or program;
 select **Save rules** to apply it. Title matching is optional.
 
 Scrolling produces a pulse for each wheel step. Use **Once**, **Fixed count**
@@ -277,7 +291,7 @@ is available; **Quit editor** exits the UI while the service can continue.
 Opening Gillete again brings back the existing editor for that profile file.
 Ctrl+Alt+Pause is the default emergency stop for generated actions. In **Startup**,
 choose Pause or F1–F12 with optional Ctrl/Alt/Shift/Super modifiers and select
-**Save emergency shortcut preference**. Stop and restart the background service
+**Save emergency shortcut**. Stop and restart the background service
 to apply it. Saving does not change the active shortcut or desktop bindings;
 Software control shows the active choice and any saved choice awaiting restart.
 Existing configurations keep the default. The preference belongs to this local
@@ -413,9 +427,10 @@ preserves that layer's existing mouse assignment, including an unknown Synapse
 function. Unassigned HyperShift alternatives inherit the normal alternative unless
 the Linux profile already has an explicit shifted assignment.
 
-The Mouse memory tab reads assigned slots and previews every button layer with
+Mouse memory reads assigned slots and compares each button layer with
 the Linux action, current mouse assignment and proposed saved assignment side by
-side. Only **Save to Mouse** writes those assignments. Software-only actions still
+side. The preview focuses on changed and blocked rows. Clear the filter to
+see unchanged rows as well. Only **Save to Mouse** writes those assignments. Software-only actions still
 block saving until you choose supported alternatives. The Linux service continues
 using the original profile actions. For supported native macros, read the V3
 receiver and select **Review native macro profile…**, then explicitly choose
@@ -492,7 +507,7 @@ and set the preference again before restarting the service.
 The same read shows reported battery level and firmware when those queries
 succeed; unavailable values are identified explicitly.
 
-**Verify a saved binding journal after restart…** opens a read-only, user-paced
+**Verify after restart…** opens a read-only, user-paced
 check for either receiver. Select a completed **Save to Mouse** binding journal
 and stop software control first. After the baseline is read, the dialog asks
 you to power-cycle the mouse while leaving the receiver connected. Confirm

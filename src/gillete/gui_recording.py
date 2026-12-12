@@ -35,7 +35,7 @@ class RecordingDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Record a macro")
-        self.resize(480, 230)
+        self.resize(530, 370)
         self.action = None
         self.recorder = None
         self.sources = []
@@ -44,10 +44,11 @@ class RecordingDialog(QDialog):
         self.events = []
         self.finishing = False
         layout = QVBoxLayout(self)
-        self.status = QLabel("Recording starts only when you click Start.\n"
+        self.status = QLabel("Start captures keyboard and mouse input across apps. Avoid typing private information.\n"
                              "Press F12 to stop without recording a mouse click.\n"
                              "Input owned by another remapper may not be visible.")
         self.status.setWordWrap(True)
+        self.status.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
         layout.addWidget(self.status)
         self.movement = QCheckBox("Include pointer movement (optional)")
         layout.addWidget(self.movement)
@@ -64,13 +65,18 @@ class RecordingDialog(QDialog):
         timing.addRow('Fixed delay', self.fixed_delay)
         layout.addLayout(timing)
         self.start_button = QPushButton("Start recording")
+        self.start_button.setAutoDefault(False)
+        self.start_button.setProperty('primary', True)
         self.start_button.clicked.connect(self.begin)
         layout.addWidget(self.start_button)
         self.stop_button = QPushButton("Stop and use recording (F12)")
+        self.stop_button.setAutoDefault(False)
+        self.stop_button.setProperty('danger', True)
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.finish)
         layout.addWidget(self.stop_button)
         cancel = QPushButton("Discard")
+        cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         layout.addWidget(cancel)
 

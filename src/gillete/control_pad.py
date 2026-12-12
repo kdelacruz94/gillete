@@ -6,8 +6,9 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton, QTextEdit, QWidget
 
+from .gui_a_parts import test_window_layout
 from .control_validation import LABELS, Trial, recipe, title_for, validate_packet
 from .hardware import read_journal
 from .model import MODELS
@@ -41,20 +42,30 @@ class ControlPad(QWidget):
         self.setWindowTitle(title)
         self.resize(820, 560)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        layout = QVBoxLayout(self)
         self.status = QLabel('Preparing. Wait for READY before pressing mouse controls.')
-        self.status.setWordWrap(True)
+        layout = test_window_layout(self, 'Button and layer check', self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, len(self.steps))
+        self.progress.setValue(0)
+        self.progress.setAccessibleName('Verified control and layer pairs')
+        self.progress.setFormat('%v of %m verified')
+        layout.addWidget(self.progress)
         self.prompt = QLabel()
+        self.prompt.setProperty('metric', True)
         self.prompt.setWordWrap(True)
         self.help = QLabel('Tap and release only the requested control. Keep this window focused.\n'
                           'R retries a failed attempt; Escape finishes and restores normal mode.\n'
                           'Left/right click are test keys here. Use the keyboard to stop.')
         self.help.setWordWrap(True)
-        for widget in (self.status, self.prompt, self.help): layout.addWidget(widget)
+        layout.addWidget(self.prompt)
+        layout.addWidget(self.help)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
+        self.log.setAccessibleName('Observed input')
+        self.log.setPlaceholderText('Observations will appear here.')
         layout.addWidget(self.log)
         finish = QPushButton('Finish and restore (Escape)')
+        finish.setProperty('primary', True)
         finish.clicked.connect(self.close)
         layout.addWidget(finish)
         self.persist()
@@ -148,6 +159,7 @@ class ControlPad(QWidget):
             self.trial = None
             self.status.setText('Preparing the next control…')
             self.index += 1
+            self.progress.setValue(self.index)
             if self.index == len(self.steps):
                 self.document['status'] = 'complete'
                 self.status.setText('All control/layer pairs observed. Waiting for normal-mode restoration.')

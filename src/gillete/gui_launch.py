@@ -3,6 +3,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout
 
+from .gui_review import size_dialog
 from .applications import installed_applications
 
 
@@ -10,15 +11,19 @@ class InstalledApplicationPicker(QDialog):
     def __init__(self, parent=None, applications=None, selected=''):
         super().__init__(parent)
         self.setWindowTitle('Choose an installed application')
-        self.resize(580, 500)
+        size_dialog(self, 580, 500)
         layout = QVBoxLayout(self)
         self.search = QLineEdit()
         self.search.setPlaceholderText('Search applications…')
+        self.search.setAccessibleName('Search installed applications')
+        self.search.setClearButtonEnabled(True)
         layout.addWidget(self.search)
         self.apps = QListWidget()
+        self.apps.setAccessibleName('Installed applications')
         layout.addWidget(self.apps)
         self.details = QLabel()
         self.details.setWordWrap(True)
+        self.details.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.details)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
@@ -50,7 +55,10 @@ class InstalledApplicationPicker(QDialog):
     def selection_changed(self, *_args):
         selected = self.selected()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(selected is not None)
-        self.details.setText(selected.description if selected else 'Select an application. Nothing launches until you use the assigned mouse button.')
+        if any(not self.apps.item(i).isHidden() for i in range(self.apps.count())):
+            self.details.setText(selected.description if selected else 'Select an application. Nothing launches until you use the assigned mouse button.')
+        else:
+            self.details.setText('No matching applications.' if self.apps.count() else 'No installed applications found.')
 
     def accept(self):
         if self.selected() is not None:

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                               QLabel, QSpinBox, QTableWidget, QTableWidgetItem,
                               QVBoxLayout)
 
+from .gui_review import review_table, safe_default, size_dialog
 from .mapping_view import MODEL_NAMES
 from .settings import (DPI_MAX, POLLING, SettingsDraft, Stages, decode_dpi,
                        decode_polling, describe, plan)
@@ -15,13 +16,14 @@ class SettingsPreview(QDialog):
     def __init__(self, snapshot, proposed, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Save device settings — review changes')
-        self.resize(850, 410)
+        size_dialog(self, 850, 410)
         layout = QVBoxLayout(self)
         label = QLabel('These changes will be saved to the connected mouse.\n'
                        'A recovery journal retains the original settings. Button assignments are preserved.')
         label.setWordWrap(True)
         layout.addWidget(label)
         table = QTableWidget(len(proposed.changes), 3)
+        review_table(table, 'Device setting changes')
         table.setHorizontalHeaderLabels(['Setting', 'Current', 'New'])
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -37,6 +39,7 @@ class SettingsPreview(QDialog):
         layout.addWidget(table)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         save = buttons.addButton('Save settings to mouse', QDialogButtonBox.ButtonRole.AcceptRole)
+        safe_default(buttons, save)
         save.setEnabled(bool(proposed.changes))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -50,7 +53,7 @@ class SettingsDialog(QDialog):
         self.draft = None
         self.syncing = False
         self.setWindowTitle(f'{MODEL_NAMES.get(getattr(snapshot, "model", None), "Mouse")} DPI and polling rate')
-        self.resize(670, 640)
+        size_dialog(self, 670, 700)
         layout = QVBoxLayout(self)
         caption = QLabel('Edit current DPI, stored stages and receiver polling rate.\n'
                          'Selecting a different stage also sets current DPI to that stage. '
@@ -81,6 +84,7 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout(current)
         self.current = (self.dpi_box(dpi[0] if dpi else 800), self.dpi_box(dpi[1] if dpi else 800))
         for label, box in zip(('X', 'Y'), self.current):
+            box.setAccessibleName(f'Current {label} DPI')
             row.addWidget(QLabel(label))
             row.addWidget(box)
         layout.addWidget(current)
@@ -99,6 +103,7 @@ class SettingsDialog(QDialog):
         form.addRow('Selected stage', self.active)
         stage_layout.addLayout(form)
         self.table = QTableWidget(5, 2)
+        self.table.setAccessibleName('DPI stages')
         self.table.setHorizontalHeaderLabels(['X DPI', 'Y DPI'])
         self.table.setVerticalHeaderLabels([str(i) for i in range(1, 6)])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -108,6 +113,7 @@ class SettingsDialog(QDialog):
             boxes = tuple(self.dpi_box(v) for v in pair)
             self.rows.append(boxes)
             for column, box in enumerate(boxes):
+                box.setAccessibleName(f'Stage {i + 1} {"XY"[column]} DPI')
                 self.table.setCellWidget(i, column, box)
             self.table.setRowHidden(i, i >= self.count.value())
         stage_layout.addWidget(self.table)
@@ -128,6 +134,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.review = buttons.addButton('Review changes…', QDialogButtonBox.ButtonRole.ActionRole)
+        self.review.setProperty('primary', True)
         self.review.clicked.connect(self.review_changes)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

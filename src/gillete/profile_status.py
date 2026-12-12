@@ -72,13 +72,13 @@ def mouse_state(status, model, discovered=()) -> MouseState:
         return MouseState('error', 'Not working: ' + error + retrying(state),
                           f'{NOT_CONNECTED}. {CONNECT_HINT}' if unplugged else '')
     if error:
-        return MouseState('error', 'Stopped: ' + error, 'Take it over again once the problem is fixed.')
+        return MouseState('error', 'Stopped: ' + error, 'Enable software control again once the problem is fixed.')
     if state.get('requested'):
         return MouseState('paused', 'Waiting for this mouse',
                           f'{NOT_CONNECTED}. {CONNECT_HINT}' if unplugged else 'Gillete starts remapping it as soon as it is ready.')
     if model in status.get('startup_pending', []):
         return MouseState('paused', 'Waiting for the desktop', 'Gillete starts this mouse once the desktop is ready.')
-    return MouseState('off', 'Gillete isn’t controlling this mouse', 'Take it over on the Status tab to remap it.')
+    return MouseState('off', 'Gillete isn’t controlling this mouse', 'Enable software control on the Status tab to remap it.')
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,7 @@ def reason(config, model, state, window) -> tuple[str, str]:
 def active_line(config, model, picked, status) -> ActiveLine:
     pinned = config.pinned.get(model)
     if status is None:
-        text = 'Background service isn’t reachable, so no profile is active'
+        text = 'Background service isn’t reachable'
         return ActiveLine(text, 'unpin' if pinned else None, None)
     state = status['devices'][model]
     if not state.get('active'):
@@ -122,8 +122,8 @@ def active_line(config, model, picked, status) -> ActiveLine:
         return ActiveLine(text, 'unpin' if pinned else 'pin' if picked != pinned else None, None)
     active = state.get('profile')
     why, short = reason(config, model, state, focused(status))
-    link = 'unpin' if state.get('mode') == 'pinned' else 'pin' if active != picked else None
+    link = 'pin' if active != picked else 'unpin' if state.get('mode') == 'pinned' else None
     if active == picked:
         return ActiveLine('Active now · ' + why, link, active)
     name = config.profiles[active].name if active in config.profiles else active
-    return ActiveLine(f'Not active now · {name} is ({short})', link, active)
+    return ActiveLine(f'In use · {name} ({short})', link, active)

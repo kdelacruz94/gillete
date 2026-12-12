@@ -10,6 +10,7 @@ import sys
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -17,6 +18,9 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .gui_a_parts import mouse_mark
+from .gui_a_style import SHEET, palette
+from .gui_review import review_table
 from .gui_diagnostics import DiagnosticsPanel
 from .device_action_support import support as device_action_support
 from .gui_profile_transfer import ImportPreview
@@ -72,9 +76,13 @@ class ActionDialog(QDialog):
         self.standalone_model, self.control = standalone_model, control
         self.action_model, self.snapshot = model, snapshot
         self.setWindowTitle("Edit assignment")
-        self.resize(650, 620)
+        self.displayed_kind = None
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.form = form
         layout.addLayout(form)
         self.kind = QComboBox()
@@ -88,8 +96,12 @@ class ActionDialog(QDialog):
             self.kind.addItem(label, kind)
         self.kind.setCurrentIndex(max(0, self.kind.findData(action.kind)))
         form.addRow("Action", self.kind)
+        self.hint = QLabel()
+        self.hint.setProperty('muted', True)
+        self.hint.setWordWrap(True)
+        form.addRow(self.hint)
         self.keys = QLineEdit("+".join(friendly_key(k) for k in action.keys))
-        self.keys.setPlaceholderText("Ctrl+K, Alt+H, 1, LeftClick … (one chord here)")
+        self.keys.setPlaceholderText("One chord, e.g. Ctrl+K or LeftClick")
         form.addRow("Key or chord", self.keys)
         self.scroll_axis = QComboBox()
         self.scroll_axis.addItem("Vertical (+ up / − down)", "REL_WHEEL")
@@ -129,6 +141,7 @@ class ActionDialog(QDialog):
         form.addRow("Turbo interval / extra macro gap (ms)", self.interval)
         form.addRow("Turbo press duration (ms)", self.press)
         self.target = QComboBox()
+        self.target.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for profile in profiles.values():
             self.target.addItem(profile.name, profile.id)
         index = self.target.findData(action.target)
@@ -141,7 +154,7 @@ class ActionDialog(QDialog):
         self.launch_type.setCurrentIndex(1 if action.desktop_id else 0)
         form.addRow('Launch using', self.launch_type)
         self.argv = QLineEdit(shlex.join(action.argv))
-        self.argv.setPlaceholderText('/usr/bin/code "path with spaces" — arguments, not a shell command')
+        self.argv.setPlaceholderText('/usr/bin/editor "my file"')
         self.command_row = QWidget()
         command_layout = QHBoxLayout(self.command_row)
         command_layout.setContentsMargins(0, 0, 0, 0)
@@ -165,23 +178,31 @@ class ActionDialog(QDialog):
         button('Choose application…', self.choose_desktop, desktop_layout)
         form.addRow('Application', self.desktop_row)
         self.sequence_text = QLineEdit()
+        self.sequence_text.setAccessibleName('Chords to build into steps')
         self.sequence_text.setPlaceholderText("Alt+H, O, A   or   Ctrl+B, Alt+S")
-        self.macro_caption = QLabel("Build a timed sequence (each comma releases the preceding chord):")
+        self.macro_caption = QLabel("Separate chords with commas. Build steps replaces the table.")
+        self.macro_caption.setWordWrap(True)
         layout.addWidget(self.macro_caption)
         row = QHBoxLayout()
         self.macro_build = row
         row.addWidget(self.sequence_text)
-        button("Build steps", self.build, row)
+        self.build_button = button("Build steps", self.build, row)
+        self.build_button.setEnabled(False)
+        self.sequence_text.textChanged.connect(lambda value: self.build_button.setEnabled(bool(value.strip())))
         button("Record…", self.record, row)
         layout.addLayout(row)
         self.sequence_timing = QHBoxLayout()
         self.sequence_hold = spin(40, 1, 60000)
         self.sequence_gap = spin(100, 0, 3_600_000)
         for label, widget in (('Key hold (ms)', self.sequence_hold), ('Between chords (ms)', self.sequence_gap)):
+            widget.setAccessibleName(label)
             self.sequence_timing.addWidget(QLabel(label))
             self.sequence_timing.addWidget(widget)
         layout.addLayout(self.sequence_timing)
         self.steps = QTableWidget(0, 3)
+        self.steps.setAccessibleName('Macro steps')
+        self.steps.setAlternatingRowColors(True)
+        self.steps.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.steps.setHorizontalHeaderLabels(["Operation", "Key / axis", "Delay (ms) / amount"])
         self.steps.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.steps)
@@ -196,8 +217,14 @@ class ActionDialog(QDialog):
         layout.addLayout(tools)
         self.error = QLabel()
         self.error.setWordWrap(True)
+        self.error.setTextFormat(Qt.TextFormat.PlainText)
+        self.error.setProperty('error', True)
+        self.error.setAccessibleName('Assignment error')
         layout.addWidget(self.error)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setProperty('primary', True)
+        save.setDefault(True)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -210,6 +237,27 @@ class ActionDialog(QDialog):
 
     def refresh(self):
         kind = self.kind.currentData()
+        self.hint.setText({
+            'passthrough': 'Leave this layer to the mouse. Its stored assignment is preserved.',
+            'disabled': 'Pressing this button on this layer will do nothing.',
+            'keys': 'Press and release the whole chord together. For a sequence, choose Macro sequence.',
+            'turbo': 'Repeat the chord at the chosen interval. Press duration must be shorter than the interval.',
+            'hypershift': ('Hold this button to activate the second layer.' if self.standalone_model else
+                           'Activate the second layer while held, or toggle it with each press.'),
+            'profile': 'Switch to another saved profile for this mouse.',
+            'launch': 'Choose an installed application or enter a program and its arguments. No shell is used.',
+            'scroll': 'Use a positive or negative amount to choose direction. Zero is invalid.',
+            'dpi': 'Move between the DPI stages configured on the mouse.',
+            'device': 'Use the built-in function on supported Naga V3 connections.',
+        }.get(kind, ''))
+        self.hint.setVisible(bool(self.hint.text()))
+        self.form.labelForField(self.interval).setText('Repeat interval (ms)' if kind == 'turbo' else 'Gap between repeats (ms)')
+        for mode in ('once', 'count'):
+            self.playback.model().item(self.playback.findData(mode)).setEnabled(kind == 'macro')
+        if self.standalone_model:
+            self.playback.model().item(self.playback.findData('toggle')).setEnabled(kind != 'hypershift')
+            if kind == 'hypershift' and self.playback.currentData() != 'held':
+                self.playback.setCurrentIndex(self.playback.findData('held'))
         state = None
         if self.action_model and not self.standalone_model and kind in ('dpi', 'device'):
             action = Action(kind, target=self.dpi_direction.currentData() if kind == 'dpi' else self.device_action.currentData())
@@ -249,6 +297,11 @@ class ActionDialog(QDialog):
                 (self.interval, kind == 'turbo' or kind == 'macro' and self.playback.currentData() != 'once'),
                 (self.press, kind == 'turbo')):
             self.form.setRowVisible(widget, visible)
+        if self.displayed_kind != kind:
+            self.displayed_kind = kind
+            self.error.clear()
+            self.layout().activate()
+            self.resize(710 if kind == 'macro' else 570, 610 if kind == 'macro' else self.sizeHint().height())
 
     def choose_program(self):
         filename, _ = QFileDialog.getOpenFileName(self, 'Choose an executable or script')
@@ -274,6 +327,7 @@ class ActionDialog(QDialog):
         row = self.steps.rowCount()
         self.steps.insertRow(row)
         kind = QComboBox()
+        kind.setAccessibleName(f'Step {row + 1} operation')
         kind.addItems(["down", "up", "wait", "relative"])
         kind.setCurrentText(step.kind)
         self.steps.setCellWidget(row, 0, kind)
@@ -306,9 +360,13 @@ class ActionDialog(QDialog):
                               press_ms=self.sequence_hold.value(), gap_ms=self.sequence_gap.value())
             self.load_steps(action.steps)
             self.kind.setCurrentIndex(self.kind.findData("macro"))
+            self.sequence_text.clear()
             self.error.clear()
+            return True
         except ValueError as error:
             self.error.setText(str(error))
+            self.sequence_text.setFocus()
+            return False
 
     def retime(self):
         value, accepted = QInputDialog.getInt(self, 'Replace macro delays',
@@ -328,6 +386,7 @@ class ActionDialog(QDialog):
     def record(self):
         dialog = RecordingDialog(self)
         if dialog.exec() and dialog.action:
+            self.sequence_text.clear()
             self.load_steps(dialog.action.steps)
             self.kind.setCurrentIndex(self.kind.findData("macro"))
 
@@ -351,6 +410,12 @@ class ActionDialog(QDialog):
     def save(self):
         kind = self.kind.currentData()
         try:
+            if kind == 'macro' and self.sequence_text.text().strip():
+                if self.steps.rowCount():
+                    self.sequence_text.setFocus()
+                    raise ConfigurationError('Choose Build steps to replace the table, or clear the typed chords to keep these steps.')
+                if not self.build():
+                    return
             desktop = kind == 'launch' and self.launch_type.currentData() == 'desktop'
             if desktop and not self.desktop_id:
                 raise ConfigurationError('Choose an installed application')
@@ -418,8 +483,11 @@ class MainWindow(TrayMenu, QMainWindow):
         self.saved_config = deepcopy(self.config)
         self.loaded_rules = list(self.config.rules)  # The rules the table was last loaded with or saved.
         self.application_job = None
-        self.setWindowTitle("Gillete — Naga profiles")
-        self.resize(1050, 750)
+        self.setWindowTitle('Gillete · Classic editor')
+        self.setPalette(palette())
+        self.setStyleSheet(SHEET)
+        self.setWindowIcon(QIcon(mouse_mark()))
+        self.resize(1120, 780)
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -430,14 +498,17 @@ class MainWindow(TrayMenu, QMainWindow):
         layout.addWidget(self.status)
         selectors = QHBoxLayout()
         self.model = QComboBox()
+        self.model.setAccessibleName('Mouse to edit')
         self.model.addItem("Naga V2 HyperSpeed", MODELS[0])
         self.model.addItem("Naga V3 Pro · 12-button plate", MODELS[1])
         selectors.addWidget(self.model)
         self.profile = QComboBox()
-        self.profile.setMinimumContentsLength(18)
+        self.profile.setAccessibleName('Profile to edit')
+        self.profile.setMinimumContentsLength(12)
         self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         selectors.addWidget(self.profile, 1)
         self.scope = QComboBox()
+        self.scope.setAccessibleName('Mapping scope')
         self.scope.addItem("Shared mappings", "common")
         self.scope.addItem("This mouse's overrides", "device")
         selectors.addWidget(self.scope)
@@ -445,10 +516,10 @@ class MainWindow(TrayMenu, QMainWindow):
         toolbar = QHBoxLayout()
         for text, callback in [("New", self.new_profile), ("Duplicate", self.duplicate), ("Rename", self.rename),
                                ("Delete", self.delete), ("Import", self.import_profile), ("Export", self.export_profile),
-                               ("Add shortcut examples", self.add_examples)]:
-            button(text, callback, toolbar)
+                               ("Shortcut examples…", self.add_examples)]:
+            button(text, callback, toolbar).setProperty("small", True)
         layout.addLayout(toolbar)
-        button('Standalone mappings…', self.edit_standalone, toolbar)
+        button('Standalone mappings…', self.edit_standalone, toolbar).setProperty('small', True)
         selection = QHBoxLayout()
         button("Pin selected profile", self.pin, selection)
         button("Automatic", self.automatic, selection)
@@ -466,7 +537,8 @@ class MainWindow(TrayMenu, QMainWindow):
         self.mapping.setHorizontalHeaderLabels(["Physical control", "Normal", "HyperShift"])
         self.mapping.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.mapping.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.mapping.cellDoubleClicked.connect(self.edit_mapping)
+        review_table(self.mapping, 'Button assignments')
+        self.mapping.cellActivated.connect(self.edit_mapping)
         self.mapping.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.mapping.customContextMenuRequested.connect(self.mapping_menu)
         mapping_page = QWidget()
@@ -490,8 +562,8 @@ class MainWindow(TrayMenu, QMainWindow):
         self.control_scroll = QScrollArea()
         self.control_scroll.setWidgetResizable(True)
         self.control_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        self.control_scroll.setMinimumWidth(280)
-        self.control_scroll.setMaximumWidth(370)
+        self.control_scroll.setMinimumWidth(306)
+        self.control_scroll.setMaximumWidth(380)
         self.control_scroll.setWidget(self.control_selector)
         self.control_selector.reveal_requested.connect(self.control_scroll.ensureWidgetVisible)
         mapping_layout.addWidget(self.control_scroll)
@@ -499,15 +571,21 @@ class MainWindow(TrayMenu, QMainWindow):
         tabs.addTab(mapping_page, "Buttons & macros")
         rules_page = QWidget()
         rules_layout = QVBoxLayout(rules_page)
-        rules_layout.addWidget(QLabel("Application class/title/executable patterns support * and ?. Higher priority wins. Only enabled rules match."))
+        guidance = QLabel("Use * for any text or ? for one character. The highest priority enabled rule wins.")
+        guidance.setWordWrap(True)
+        rules_layout.addWidget(guidance)
         self.rules = QTableWidget(0, 7)
-        self.rules.setHorizontalHeaderLabels(["Profile", "Application class", "Window title", "Executable", "Mouse", "Priority", "Enabled"])
+        self.rules.setAccessibleName('Program rules')
+        self.rules.verticalHeader().hide()
+        self.rules.setHorizontalHeaderLabels(["Profile", "App class", "Window title", "Executable", "Mouse", "Priority", "On"])
+        save_keys = QShortcut(QKeySequence.StandardKey.Save, rules_page)
+        save_keys.activated.connect(self.save_rules)
         self.rules.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.rules.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         rules_layout.addWidget(self.rules)
         rule_tools = QHBoxLayout()
         button("Add rule", self.add_rule, rule_tools)
-        self.application_button = button('Choose running application…', self.choose_application, rule_tools)
+        self.application_button = button('Running program…', self.choose_application, rule_tools)
         button("Remove rule", lambda: self.rules.removeRow(self.rules.currentRow()) if self.rules.currentRow() >= 0 else None, rule_tools)
         button("Save rules", self.save_rules, rule_tools)
         button('Preview rules…', self.preview_rules, rule_tools)
@@ -525,7 +603,10 @@ class MainWindow(TrayMenu, QMainWindow):
         tabs.addTab(self.service, 'Software control')
         self.startup = StartupPanel(self.store, self)
         self.startup.saved.connect(lambda: self.service_command_finished('pin', None))
-        tabs.addTab(self.startup, 'Startup')
+        startup_scroll = QScrollArea()
+        startup_scroll.setWidgetResizable(True)
+        startup_scroll.setWidget(self.startup)
+        tabs.addTab(startup_scroll, 'Startup')
         self.profile.currentIndexChanged.connect(self.refresh)
         self.model.currentIndexChanged.connect(self.refresh)
         self.scope.currentIndexChanged.connect(self.refresh)
@@ -537,6 +618,7 @@ class MainWindow(TrayMenu, QMainWindow):
     def service_command_finished(self, command, _data):
         if command == 'pin':
             self.reload_from_disk()
+            self.startup.reload()
 
     def service_status(self, state):
         self.diagnostics.set_service_state(state, self.service.last_error)
@@ -550,17 +632,22 @@ class MainWindow(TrayMenu, QMainWindow):
     def current(self):
         return self.config.profiles[self.profile.currentData()]
 
-    def edit_standalone(self):
-        model = self.model.currentData()
-        dialog = StandaloneDialog(self.current(), model, self)
+    def edit_standalone(self, model=None, profile_id=None):
+        # The review can target a different mouse from the toolbar selection.
+        model = model or self.model.currentData()
+        profile = self.config.profiles.get(profile_id or self.profile.currentData())
+        if profile is None:
+            return False
+        dialog = StandaloneDialog(profile, model, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+            return False
         if dialog.layers.normal or dialog.layers.shifted:
-            self.current().standalone[model] = dialog.layers
+            profile.standalone[model] = dialog.layers
         else:
-            self.current().standalone.pop(model, None)
-        self.save_config()
+            profile.standalone.pop(model, None)
+        saved = self.save_config()
         self.refresh()
+        return saved
 
     def closeEvent(self, event):
         if self.hardware.busy:
@@ -569,9 +656,25 @@ class MainWindow(TrayMenu, QMainWindow):
         elif self.tray is not None and self.tray.isVisible():
             self.hide()
             event.ignore()
+        elif not self.confirm_quit():
+            event.ignore()
         else:
             super().closeEvent(event)
             QApplication.instance().quit()
+
+    def confirm_quit(self):
+        return self.confirm_rules() and self.startup.confirm_quit()
+
+    def confirm_rules(self):
+        if self.rule_draft() == self.loaded_rules:
+            return True
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, 'Save rule changes?', 'The window rules have changes that are not saved.',
+                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+        if answer == buttons.Save:
+            self.tabs.setCurrentIndex(1)
+            return self.save_rules()
+        return answer == buttons.Discard
 
     def save_config(self, *, rules=False):
         """Save the profiles; False when nothing was saved. rules marks a save of the rule table."""
@@ -610,6 +713,7 @@ class MainWindow(TrayMenu, QMainWindow):
         return saved
 
     def load_profiles(self, selected=None):
+        self.service.profile_names = {p.id: p.name for p in self.config.profiles.values()}
         selected = selected or self.profile.currentData()
         self.profile.blockSignals(True)
         self.profile.clear()
@@ -861,6 +965,16 @@ class MainWindow(TrayMenu, QMainWindow):
 
     def delete(self):
         identifier = self.current().id
+        if any(self.rules.cellWidget(row, 0).currentData() == identifier for row in range(self.rules.rowCount())):
+            QMessageBox.information(self, 'Profile is in use',
+                                    'Remove this profile’s window rules and save the rules before deleting it.')
+            return
+        buttons = QMessageBox.StandardButton
+        if QMessageBox.question(self, 'Delete profile', f'Delete {self.current().name}?',
+                                buttons.Yes | buttons.No, buttons.No) != buttons.Yes:
+            return
+        if identifier not in self.config.profiles:
+            return
         p = self.config.profiles.pop(identifier)
         try:
             self.config.validate()
@@ -927,6 +1041,7 @@ class MainWindow(TrayMenu, QMainWindow):
         row = self.rules.rowCount()
         self.rules.insertRow(row)
         choice = QComboBox()
+        choice.setAccessibleName('Rule profile')
         for profile in self.config.profiles.values():
             choice.addItem(profile.name, profile.id)
         choice.setCurrentIndex(max(choice.findData(rule.profile if rule else self.current().id), 0))
@@ -934,9 +1049,10 @@ class MainWindow(TrayMenu, QMainWindow):
         for column, field in ((1, "app_class"), (2, "title"), (3, "executable")):
             self.rules.setItem(row, column, QTableWidgetItem(getattr(rule, field) if rule else ""))
         model = QComboBox()
+        model.setAccessibleName('Rule mouse')
         model.addItem("Both", "")
         for name in MODELS:
-            model.addItem(name.replace("_", " "), name)
+            model.addItem(MODEL_NAMES[name], name)
         model.setCurrentIndex(max(model.findData(rule.model if rule else ""), 0))
         self.rules.setCellWidget(row, 4, model)
         self.rules.setItem(row, 5, QTableWidgetItem(str(rule.priority if rule else 0)))
@@ -1021,7 +1137,7 @@ class MainWindow(TrayMenu, QMainWindow):
             QMessageBox.warning(self, "Invalid rule", str(error))
             return
         self.config.rules = draft
-        self.save_config(rules=True)  # A failed save puts back the saved or reloaded rules.
+        return self.save_config(rules=True)  # A failed save puts back the saved or reloaded rules.
 
     def refresh_devices(self):
         self.diagnostics.refresh_devices()

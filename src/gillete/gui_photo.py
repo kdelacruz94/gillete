@@ -6,10 +6,11 @@ from dataclasses import dataclass
 import math
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPen
+from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from .gui_a_style import ACCENT, ALT, FROM_MOUSE, HYPERSHIFT, MUTED, SURFACE2, TEXT, color
+from .model import MODELS
 from .photo_layout import NAMES, Options, layout, short_name
 
 
@@ -45,6 +46,8 @@ class PhotoStage(QWidget):
             self.setAccessibleDescription('Mouse picture; press Alt+L for the button list')
 
     def set_content(self, model, view, image, labels, options: Options, *, shifted=False, selected=None):
+        if view != self.view and self.hover is not None:
+            self.set_hover(None)
         self.model, self.view, self.image, self.labels = model, view, image, labels
         self.shifted, self.selected = shifted, selected
         self.stage = layout(model, view, options)
@@ -120,6 +123,42 @@ class PhotoStage(QWidget):
             font.setWeight(weight)
         return font
 
+    def paint_mouse(self, painter):
+        """Clip the two opaque side photographs to the device outline in crop coordinates."""
+        rect = QRectF(*self.stage.image)
+        if self.view != 'side' or self.image.hasAlphaChannel():
+            painter.drawImage(rect, self.image)
+            return
+        shape = QPainterPath()
+        if self.model == MODELS[0] and self.image.size().toTuple() == (665, 265):
+            shape.moveTo(20, 162)
+            shape.lineTo(118, 103)
+            shape.cubicTo(133, 78, 153, 67, 187, 71)
+            shape.cubicTo(368, -19, 548, 16, 645, 164)
+            shape.quadTo(636, 204, 596, 246)
+            shape.lineTo(72, 246)
+            shape.quadTo(38, 204, 20, 162)
+        elif self.model == MODELS[1] and self.image.size().toTuple() == (710, 275):
+            shape.moveTo(16, 167)
+            shape.quadTo(29, 145, 48, 136)
+            shape.lineTo(124, 102)
+            shape.quadTo(152, 55, 207, 64)
+            shape.cubicTo(385, -22, 577, -7, 690, 166)
+            shape.quadTo(677, 215, 638, 256)
+            shape.lineTo(95, 256)
+            shape.lineTo(29, 180)
+            shape.lineTo(40, 159)
+        else:
+            painter.drawImage(rect, self.image)
+            return
+        shape.closeSubpath()
+        painter.save()
+        painter.translate(rect.topLeft())
+        painter.scale(rect.width() / self.image.width(), rect.height() / self.image.height())
+        painter.setClipPath(shape)
+        painter.drawImage(0, 0, self.image)
+        painter.restore()
+
     def paintEvent(self, _event):
         if self.stage is None:
             return
@@ -127,7 +166,7 @@ class PhotoStage(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.image is not None:
-            painter.drawImage(QRectF(*self.stage.image), self.image)
+            self.paint_mouse(painter)
         for item in self.stage.items:
             if not item.line:
                 continue
@@ -170,7 +209,7 @@ class PhotoStage(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color(SURFACE2) if look.lit else color(ACCENT, 0.2))
             painter.drawRoundedRect(rect, 3, 3)
-        size = 11 if self.small else 13
+        size = 12 if self.small else 14
         name_font = self.font_px(size)
         if item.fixed:
             parts = [('Scroll mode', name_font, MUTED), ('mouse only', self.font_px(size, italic=True), FROM_MOUSE)]
@@ -183,7 +222,7 @@ class PhotoStage(QWidget):
                 parts.append((value, self.font_px(size, italic=label.from_mouse),
                               FROM_MOUSE if label.from_mouse else TEXT))
                 if label.alt and not self.small:
-                    parts.append(((label.alt_tag, label.alt), self.font_px(11), None))
+                    parts.append(((label.alt_tag, label.alt), self.font_px(12), None))
         self.draw_parts(painter, rect, item.side, parts, gap=4 if self.small else 6)
 
     def draw_parts(self, painter, rect, side, parts, gap):
@@ -222,7 +261,7 @@ class PhotoStage(QWidget):
         text, font, ink = part
         if isinstance(text, tuple):
             tag, value = text
-            tint = color(HYPERSHIFT, 0.6) if tag == 'HS' else color(ALT)
+            tint = color(HYPERSHIFT) if tag == 'HS' else color(ALT)
             tag_font = self.font_px(10, weight=QFont.Weight.Medium)
             tag_width = QFontMetricsF(tag_font).horizontalAdvance(tag) + 4
             self.draw_text(painter, tag, tag_font, tint, x, middle, tag_width)

@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QMenu,
+from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
                                QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .gui_a_dpi import DpiCard
-from .gui_a_parts import Choice, card, host, push, restyle, text
+from .gui_a_parts import Choice, ElidedLabel, card, host, push, restyle, text
 from .gui_a_style import FROM_MOUSE, HYPERSHIFT, MUTED
 from .gui_photo import PhotoStage
-from .mapping_labels import LAYER_NAMES, hypershift_line
-from .mapping_view import MODEL_NAMES
+from .mapping_labels import LAYER_NAMES, explicit, hypershift_line
+from .mapping_view import MODEL_NAMES, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
-from .photo_layout import NAMES, Options, UNDERSIDE, groups, view_of
+from .photo_layout import ASPECT, NAMES, Options, UNDERSIDE, groups, view_of
 from .profile_status import active_line
 
 QWIDGETSIZE_MAX = (1 << 24) - 1
@@ -50,6 +50,7 @@ class ButtonList(QTreeWidget):
         self.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.rows = {}
+        self.match_columns = {}
 
     def current_control(self):
         item = self.currentItem()
@@ -82,6 +83,36 @@ class ButtonList(QTreeWidget):
         if current in self.rows:  # Keep the keyboard position across rebuilds.
             self.setCurrentItem(self.rows[current])
 
+    def filter_rows(self, query):
+        """Filter both layers. Select the matching cell so Enter opens the right layer."""
+        query = query.strip().casefold()
+        matches = {}
+        for control, item in self.rows.items():
+            name, standard, shifted = (item.text(i).casefold() for i in range(3))
+            if query in name or query in item.parent().text(0).casefold() or (
+                    query in standard and query in shifted):
+                matches[control] = 0
+            elif query in standard:
+                matches[control] = 1
+            elif query in shifted:
+                matches[control] = 2
+            item.setHidden(control not in matches)
+        self.match_columns = matches
+        for i in range(self.topLevelItemCount()):
+            header = self.topLevelItem(i)
+            header.setHidden(all(header.child(j).isHidden() for j in range(header.childCount())))
+            if query:
+                header.setExpanded(True)
+        if not matches:
+            self.setCurrentItem(None)
+        elif query:
+            control = self.current_control()
+            if control not in matches:
+                control = next(iter(matches))
+            self.setCurrentItem(self.rows[control], matches[control])
+            self.scrollToItem(self.rows[control])
+        return bool(matches)
+
     def keyPressEvent(self, event):
         menu = event.key() == Qt.Key.Key_Menu or (event.key() == Qt.Key.Key_F10
                                                   and event.modifiers() == Qt.KeyboardModifier.ShiftModifier)
@@ -92,7 +123,7 @@ class ButtonList(QTreeWidget):
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and control:
-            self.itemClicked.emit(self.currentItem(), 0)
+            self.itemClicked.emit(self.currentItem(), self.match_columns.get(control, 0))
             event.accept()
             return
         super().keyPressEvent(event)
@@ -130,10 +161,30 @@ class CustomizePage(QWidget):
         missing_layout.addWidget(self.download)
         missing_layout.addStretch(1)
         list_layout.addWidget(self.missing)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Find a button or action   Ctrl+F')
+        self.search.setAccessibleName('Find a button or action')
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.search_changed)
+        self.search.returnPressed.connect(self.edit_match)
+        list_layout.addWidget(self.search)
+        self.match_hint = text(muted=True, small=True)
+        list_layout.addWidget(self.match_hint)
         self.list = ButtonList()
+        self.list.currentItemChanged.connect(self.preview_match)
         self.list.itemClicked.connect(self.list_clicked)
         self.list.menu_requested.connect(self.context_menu)
         list_layout.addWidget(self.list, 1)
+        self.empty = text('No matching buttons. Try a button name or a shortcut like Ctrl+C.', muted=True, wrap=True)
+        list_layout.addWidget(self.empty, 1, Qt.AlignmentFlag.AlignTop)
+        self.find = QShortcut(QKeySequence.StandardKey.Find, self)
+        self.find.activated.connect(self.find_button)
+        self.clear_search = QShortcut(QKeySequence('Esc'), self.list_panel)
+        self.clear_search.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.clear_search.activated.connect(self.search.clear)
+        self.results_shortcut = QShortcut(QKeySequence('Down'), self.search)
+        self.results_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.results_shortcut.activated.connect(self.tab.show_button_list)
         layout.addWidget(self.list_panel)
         self.center = QWidget()
         # The picture is sized from the page; it must never push the window wider.
@@ -141,7 +192,7 @@ class CustomizePage(QWidget):
         center = QVBoxLayout(self.center)
         center.setContentsMargins(0, 10, 0, 6)
         center.setSpacing(0)
-        center.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        center.addStretch(1)
         self.pic = QFrame()
         self.pic.setObjectName('pic')
         pic_layout = QVBoxLayout(self.pic)
@@ -150,6 +201,7 @@ class CustomizePage(QWidget):
         self.stage = PhotoStage()
         self.stage.picked.connect(lambda control: self.tab.edit(control, self.shifted, self.stage))
         self.stage.context_requested.connect(self.context_menu)
+        self.stage.hovered.connect(self.explain)
         pic_layout.addWidget(self.stage, 0, Qt.AlignmentFlag.AlignHCenter)
         self.underside = push('', lambda: self.tab.edit(UNDERSIDE[self.tab.model], self.shifted, self.underside), small=True)
         self.underside.setProperty('chip', True)
@@ -165,29 +217,42 @@ class CustomizePage(QWidget):
             button.setCheckable(True)
             button.setAutoExclusive(True)
             button.setProperty('thumb', True)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            button.setIconSize(QSize(30, 44) if view == 'top' else QSize(70, 28))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setIconSize(QSize(20, 28) if view == 'top' else QSize(55, 24))
             button.clicked.connect(lambda _checked=False, v=view: self.set_view(v))
             thumbs.addWidget(button)
             self.thumbs[view] = button
-        thumbs.addStretch(1)
-        center.addSpacing(8)
+        thumbs.addSpacing(18)
+        center.addSpacing(15)
         center.addLayout(thumbs)
-        center.addSpacing(10)
         self.layer = Choice([('std', 'Standard'), ('hs', 'HyperShift')], kind='seg')
         self.layer.changed.connect(lambda key: self.set_layer(key == 'hs'))
-        center.addWidget(self.layer, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.hs_line = text()
+        thumbs.addWidget(self.layer)
+        thumbs.addStretch(1)
+        self.hs_line = text(wrap=True)
+        self.hs_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hs_line.setProperty('hsline', True)
         center.addSpacing(6)
-        center.addWidget(self.hs_line, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.legend = text(rich=True, muted=True, small=True)
-        center.addSpacing(6)
-        center.addWidget(self.legend, 0, Qt.AlignmentFlag.AlignHCenter)
+        center.addWidget(self.hs_line)
+        self.legend = text(rich=True, muted=True, small=True, wrap=True)
+        self.legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        center.addSpacing(11)
+        center.addWidget(self.legend)
         center.addStretch(1)
         layout.addWidget(self.center, 1)
 
     # ---- state -------------------------------------------------------------------------------
+    def explain(self, control):
+        """Use the same resolution as the editor, including inherited and unread assignments."""
+        if not control or control not in self.stage.labels or not self.tab.profile():
+            self.legend.setTextFormat(Qt.TextFormat.RichText)
+            self.legend.setText(legend_html(self.shifted))
+            return
+        tab = self.tab
+        mapping = mapping_view(tab.profile(), tab.model, control, self.shifted, tab.window.stored(tab.model))
+        self.legend.setTextFormat(Qt.TextFormat.PlainText)
+        self.legend.setText(f'{NAMES[control]}   ·   {self.stage.labels[control].value}   ·   {mapping.source}')
+
     def set_view(self, view):
         self.view = view
         self.refresh()
@@ -201,17 +266,58 @@ class CustomizePage(QWidget):
         self.show_list = not self.show_list
         self.refresh()
 
+    def find_button(self):
+        self.tab.show_button_list()
+        self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search.selectAll()
+
+    def search_changed(self):
+        self.filter_list()
+        control = self.list.current_control()
+        if control and self.search.text().strip() and self.show_list:
+            view = view_of(self.tab.model, control)
+            if view != self.view:
+                self.set_view(view)
+
+    def filter_list(self):
+        with QSignalBlocker(self.list):
+            matches = self.list.filter_rows(self.search.text())
+        self.clear_search.setEnabled(bool(self.search.text()))
+        self.empty.setVisible(not matches)
+        self.list.setVisible(matches)
+        self.preview_match()
+
+    def preview_match(self):
+        control = self.list.current_control() if self.search.text().strip() else None
+        self.match_hint.setVisible(bool(control))
+        self.stage.selected = self.tab.editing or (control if self.show_list else None)
+        self.stage.update()
+        if control:
+            layer = LAYER_NAMES[self.selected_layer(self.list.match_columns[control])]
+            self.match_hint.setText(f'Enter edits {NAMES[control]} · {layer}')
+
+    def edit_match(self):
+        control = self.list.current_control()
+        if control in self.list.match_columns:
+            self.list_clicked(self.list.currentItem(), self.list.match_columns[control])
+
     def options(self, view):
         pictures = self.tab.window.images.available(self.tab.model)
         listed = self.show_list and pictures
-        # Page margins, the list and its spacing, and the picture frame.
-        width = max(400, self.width() - (360 if listed else 56))
+        # Reserve the page margins and picture frame even before Qt lays out the list.
+        width = max(400, self.width() - 48 - (self.list_panel.width() + self.layout().spacing() if listed else 0))
+        height = max(210, self.height() - 204 - (24 if self.shifted else 0))
         if view == 'side':
-            label_width = 215 if width >= 1100 else 180 if width >= 860 else 150
-            iw = max(260, min(660, width - 2 * (label_width + 30)))
-            return Options(iw=iw, lw=label_width, g=30, lh=26, tw=label_width, hot=34 if iw > 500 else 26)
-        height = max(320, self.height() - 260)
-        return Options(ih=min(420, height), lw=290 if listed else 330, g=24 if listed else 40, lh=25, hot=15)
+            label_width = min(width // 4, 215 if width >= 1100 else 180 if width >= 860 else 150)
+            gap = 30 if width >= 720 else 14
+            iw = min(660, width - 2 * (label_width + gap), int((height - 72) * ASPECT[self.tab.model, view]))
+            return Options(iw=iw, lw=label_width, g=gap, lh=26, tw=min(label_width, (iw + 2 * (label_width + gap)) // 4),
+                           hot=min(34, round(iw * .065)))
+        gap = 16 if width < 760 else 24 if listed else 40
+        aspect = ASPECT[self.tab.model, view]
+        ih = min(420, height, max(210, int((width - 2 * (180 + gap)) / aspect)))
+        label_width = min(330, (width - round(ih * aspect)) // 2 - gap)
+        return Options(ih=ih, lw=label_width, g=gap, lh=25, hot=15)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -226,7 +332,7 @@ class CustomizePage(QWidget):
         labels = tab.window.labels(profile, model)
         shown = {control: pair[int(self.shifted)] for control, pair in labels.items()}
         self.stage.set_content(model, self.view, tab.window.images.image(model, self.view),
-                               shown, self.options(self.view), shifted=self.shifted)
+                               shown, self.options(self.view), shifted=self.shifted, selected=self.stage.selected)
 
     def refresh(self):
         tab = self.tab
@@ -235,10 +341,12 @@ class CustomizePage(QWidget):
             return
         pictures = tab.window.images.available(model)
         labels = tab.window.labels(profile, model)
-        self.list.fill(model, labels)
+        with QSignalBlocker(self.list):
+            self.list.fill(model, labels)
+        self.filter_list()
         self.list_panel.setVisible(self.show_list or not pictures)
         if pictures:
-            self.list_panel.setFixedWidth(300)
+            self.list_panel.setFixedWidth(340)
         else:
             self.list_panel.setMinimumWidth(0)
             self.list_panel.setMaximumWidth(QWIDGETSIZE_MAX)
@@ -250,7 +358,7 @@ class CustomizePage(QWidget):
         self.download.setEnabled(not busy)
         self.center.setVisible(pictures)
         tab.list_toggle.setVisible(pictures and tab.subtabs.current == 'cust')
-        tab.list_toggle.setText('◂ Hide list' if self.show_list else 'Button list ▸')
+        tab.list_toggle.setText('Hide list' if self.show_list else 'Button list   Ctrl+F')
         hs = 'hs' if self.shifted else 'std'
         self.layer.select(hs)
         if not pictures:
@@ -258,7 +366,7 @@ class CustomizePage(QWidget):
         index = int(self.shifted)
         current = {control: pair[index] for control, pair in labels.items()}
         self.stage.set_content(model, self.view, tab.window.images.image(model, self.view), current,
-                               self.options(self.view), shifted=self.shifted, selected=tab.editing)
+                               self.options(self.view), shifted=self.shifted, selected=self.stage.selected)
         underside = UNDERSIDE.get(model)
         self.underside.setVisible(self.view == 'top' and underside is not None)
         if underside:
@@ -274,19 +382,28 @@ class CustomizePage(QWidget):
         restyle(self.pic, hs=self.shifted)
         self.hs_line.setVisible(self.shifted)
         self.hs_line.setText(hypershift_line(profile, model, tab.window.stored(model)))
-        self.legend.setText(legend_html(self.shifted))
+        self.explain(self.stage.hover)
+
+    def selected_layer(self, column):
+        return column == 2 or column == 0 and self.shifted
 
     def list_clicked(self, item, column):
         control = item.data(0, Qt.ItemDataRole.UserRole)
         if control:
-            shifted = column == 2 or column == 0 and self.shifted
-            self.tab.edit(control, shifted, self.list)
+            self.tab.edit(control, self.selected_layer(column), self.list)
 
     def context_menu(self, control, position):
         tab = self.tab
         menu = QMenu(self)
         menu.addAction(f'Change {LAYER_NAMES[False]}…', lambda: tab.edit(control, False, self.stage))
         menu.addAction(f'Change {LAYER_NAMES[True]}…', lambda: tab.edit(control, True, self.stage))
+        identifier = tab.profile_id()
+        for shifted in (False, True):
+            if explicit(tab.profile(), tab.model, control, shifted) is not None:
+                menu.addAction(f'Remove {LAYER_NAMES[shifted]} override',
+                               lambda _checked=False, layer=shifted:
+                               tab.window.reset_override(tab.model, control, layer, identifier))
+        menu.addSeparator()
         other = OTHER[tab.model]
         copy = menu.addAction(f'Copy to {MODEL_NAMES[other]}', lambda: tab.window.copy_control(tab.model, control, tab.profile_id()))
         copy.setEnabled(control in MODEL_CONTROLS[other])
@@ -305,21 +422,27 @@ class MouseTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         header = QWidget()
-        header.setFixedHeight(50)
+        header.setMinimumHeight(54)
         row = QHBoxLayout(header)
         row.setContentsMargins(16, 0, 16, 0)
         row.setSpacing(14)
-        row.addWidget(text('Profile:'))
+        editing = text('Editing', muted=True)
+        row.addWidget(editing)
         self.picker = QComboBox()
-        self.picker.setMinimumContentsLength(16)
+        editing.setBuddy(self.picker)
+        self.picker.setAccessibleName('Profile to edit')
+        self.picker.setMinimumContentsLength(11)
         self.picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.picker.currentIndexChanged.connect(self.picked)
         row.addWidget(self.picker)
-        self.active = text(muted=True)
+        self.active = ElidedLabel()
         # A long reason must not widen the window; the tooltip has the full line.
         self.active.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.active.setMinimumWidth(120)
         row.addWidget(self.active, 1)
+        self.follow_link = push('Follow active', self.follow_active, link=True, small=True)
+        self.follow_link.setToolTip('Show the active profile and follow future switches. This only changes the editor.')
+        row.addWidget(self.follow_link)
         self.pin_link = push('', self.pin_clicked, link=True, small=True)
         row.addWidget(self.pin_link)
         self.connection = text(muted=True, small=True)
@@ -331,6 +454,8 @@ class MouseTab(QWidget):
         banner_layout.setContentsMargins(10, 6, 10, 6)
         self.banner_text = text(wrap=True)
         banner_layout.addWidget(self.banner_text, 1)
+        self.banner_action = push('', self.banner_clicked, small=True)
+        banner_layout.addWidget(self.banner_action)
         wrap = QWidget()
         wrap_layout = QVBoxLayout(wrap)
         wrap_layout.setContentsMargins(16, 0, 16, 8)
@@ -339,13 +464,15 @@ class MouseTab(QWidget):
         layout.addWidget(wrap)
         strip = QFrame()
         strip.setObjectName('subtabs')
-        strip.setFixedHeight(36)
+        strip.setMinimumHeight(42)
         strip_layout = QHBoxLayout(strip)
         strip_layout.setContentsMargins(16, 0, 16, 0)
         self.subtabs = Choice(self.SUBTABS)
         self.subtabs.changed.connect(self.show_sub)
-        strip_layout.addWidget(self.subtabs, 0, Qt.AlignmentFlag.AlignBottom)
+        strip_layout.addWidget(self.subtabs)
         strip_layout.addStretch(1)
+        self.undo_button = push('Undo edit', self.window.undo, small=True)
+        strip_layout.addWidget(self.undo_button)
         self.list_toggle = push('Button list ▸', lambda: self.customize.toggle_list(), small=True)
         self.list_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         strip_layout.addWidget(self.list_toggle)
@@ -381,19 +508,24 @@ class MouseTab(QWidget):
 
     def performance_cards(self):
         self.dpi_card = DpiCard(self)
-        frame, layout = card('Read the mouse directly', 'For when Gillete is not controlling this mouse: '
-                                                        'read it, then choose Edit DPI and polling. Every change '
-                                                        'is shown for review before it is written.')
+        frame, layout = card('Direct settings', 'Read the active slot, then choose Edit DPI and polling. '
+                            'You can review the changes before writing them.')
+        self.direct_settings = frame
         layout.addWidget(self.perf_host)
         return [self.dpi_card.frame, frame]
 
     def memory_cards(self):
-        slots = ('The Naga V2 has one profile slot.' if self.model == MODELS[0] else
-                 'The Naga V3 can hold 5 profiles. Only slot 1 is set up, and Gillete uses only that one.')
-        frame, layout = card('On the mouse now', slots + ' What the mouse does on its own, when Gillete isn’t running, '
-                             'is stored there.')
+        slots = ('The V2 has one onboard slot.' if self.model == MODELS[0] else
+                 'The V3 supports up to five slots. Read the mouse to see which are assigned.')
+        frame, layout = card('Onboard profiles', slots)
         layout.addWidget(self.memory_host)
-        return [frame]
+        draft, draft_layout = card('Standalone mappings',
+                                   'Choose what each button should do without Gillete. Edits stay in the selected '
+                                   'Linux profile until you save them to the mouse.')
+        self.standalone = push('Edit standalone mappings…',
+                               lambda: self.window.edit_standalone(self.model, self.profile_id()))
+        draft_layout.addWidget(self.standalone, 0, Qt.AlignmentFlag.AlignLeft)
+        return [draft, frame]
 
     def status_cards(self):
         grid = QWidget()
@@ -412,8 +544,8 @@ class MouseTab(QWidget):
         self.owner = text(wrap=True)
         control_layout.addWidget(self.owner)
         buttons = QHBoxLayout()
-        self.hand_back = push('Hand back to input-remapper…', self.release, small=True)
-        self.take_over = push('Take it over', lambda: self.window.service.send('enable', self.model), small=True)
+        self.hand_back = push('Release mouse…', self.release, small=True)
+        self.take_over = push('Enable software control', lambda: self.window.service.send('enable', self.model), small=True)
         buttons.addWidget(self.hand_back)
         buttons.addWidget(self.take_over)
         buttons.addStretch(1)
@@ -421,7 +553,7 @@ class MouseTab(QWidget):
         control_layout.addStretch(1)
         connection_layout.addStretch(1)
         layout.addWidget(control, 0, 1)
-        checks, checks_layout = card('Connection checks', 'Read-only. Useful when a mouse stops responding.')
+        checks, checks_layout = card('Connection checks')
         checks_layout.addWidget(self.checks_host)
         checks.setMinimumHeight(360)
         layout.addWidget(checks, 1, 0, 1, 2)
@@ -429,7 +561,7 @@ class MouseTab(QWidget):
 
     def release(self):
         answer = QMessageBox.question(
-            self, 'Hand back this mouse',
+            self, 'Release this mouse',
             f'Gillete stops remapping the {MODEL_NAMES[self.model]}. Turn input-remapper back on for it if you use it.')
         if answer == QMessageBox.StandardButton.Yes:
             self.window.service.send('disable', self.model)
@@ -441,6 +573,9 @@ class MouseTab(QWidget):
         page = self.customize
         if self.window.images.available(self.model) and not page.show_list:
             page.toggle_list()
+        if page.list.isHidden():
+            page.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            return
         if page.list.currentItem() is None and page.list.rows:
             page.list.setCurrentItem(next(iter(page.list.rows.values())))
         page.list.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -452,6 +587,8 @@ class MouseTab(QWidget):
             self.dpi_card.refresh()
         self.list_toggle.setVisible(key == 'cust' and self.window.images.available(self.model))
         self.window.place_panels(self)
+        self.banner_action.setVisible(self.window.service.last is None or
+                                      (key != 'status' and self.connection.text() != 'USB-C cable'))
 
     # ---- profile -----------------------------------------------------------------------------
     def profile_id(self):
@@ -480,6 +617,10 @@ class MouseTab(QWidget):
         self.user_picked = True
         self.refresh()
 
+    def follow_active(self):
+        self.user_picked = False
+        self.refresh_status()
+
     def pin_clicked(self):
         if self.pin_link.property('action') == 'unpin':
             self.window.select_pin(self.model, None)
@@ -489,6 +630,12 @@ class MouseTab(QWidget):
     def refresh(self):
         self.refresh_status()
         self.customize.refresh()
+
+    def banner_clicked(self):
+        if self.window.service.last is None:
+            self.window.show_tab('settings')
+        else:
+            self.show_sub('status')
 
     def refresh_status(self):
         window = self.window
@@ -505,16 +652,28 @@ class MouseTab(QWidget):
         line = active_line(window.config, self.model, self.profile_id(), status)
         self.active.setText(line.text)
         self.active.setToolTip(line.text)
-        profile = self.profile()
+        restyle(self.active, accent=line.active is not None and line.active == self.profile_id())
+        undo = window.undo_state
+        self.undo_button.setVisible(bool(undo and undo[0] == self.profile_id()))
+        self.undo_button.setToolTip('Undo the last assignment edit in ' + self.picker.currentText())
+        self.picker.setToolTip(self.picker.currentText() + '\nChoosing a profile here only changes the editor.')
+        self.follow_link.setVisible(self.user_picked and line.active in window.config.profiles)
         self.pin_link.setProperty('action', line.link)
         self.pin_link.setVisible(line.link is not None)
-        self.pin_link.setText('Back to automatic' if line.link == 'unpin' else
-                              f'Use {profile.name if profile else ""} on this mouse now')
+        self.pin_link.setText('Back to automatic' if line.link == 'unpin' else 'Pin this profile')
+        self.pin_link.setToolTip('Let program rules choose the profile for this mouse.' if line.link == 'unpin' else
+                                 'Use the profile being edited on this mouse until you switch back to automatic.')
         link = window.connection(self.model)
         self.connection.setText(link)
         self.link_line.setText(link)
         summary = window.mouse_state(self.model)
         banner, level = self.banner_message(summary, link)
+        if status is None and not banner:
+            banner, level = 'Edit profiles offline. Start the background service to use them on this mouse.', 'info'
+        elif status and summary.level == 'off' and not banner:
+            banner, level = 'This mouse is available. Enable software control to use your profiles.', 'info'
+        self.banner_action.setText('Open Settings' if status is None else 'View status')
+        self.banner_action.setVisible(status is None or (self.subtabs.current != 'status' and link != 'USB-C cable'))
         self.banner_wrap.setVisible(bool(banner))
         self.banner_text.setText(banner)
         restyle(self.banner, info=level == 'info', error=level == 'error')
@@ -526,6 +685,7 @@ class MouseTab(QWidget):
         self.owner.setToolTip(summary.detail)
         self.hand_back.setVisible(state is not None and controlled)
         self.take_over.setVisible(state is not None and not controlled)
+        self.direct_settings.setVisible(not self.dpi_card.connected())
         self.dpi_card.status_changed(self.subtabs.current == 'perf' and self.isVisible())
 
     @staticmethod

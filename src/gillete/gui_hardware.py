@@ -8,10 +8,11 @@ from threading import Event
 
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                              QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+                              QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
                               QPushButton, QTableWidget, QTableWidgetItem,
                               QTextEdit, QVBoxLayout, QWidget, QProgressDialog)
 
+from .gui_review import change_filter, review_table, safe_default, size_dialog, wrapping_caption
 from . import hardware
 from .compile_onboard import CONTROL_IDS, describe_function
 from .device_action_support import decode_wheel_mode
@@ -44,18 +45,20 @@ class SavePreview(QDialog):
     def __init__(self, snapshot, profile, parent):
         super().__init__(parent)
         self.setWindowTitle("Save to Mouse — review changes")
-        self.resize(1100, 650)
+        size_dialog(self, 1100, 650)
         layout = QVBoxLayout(self)
         self.plan = plan = snapshot.plan(profile)
         self.changes = changes = {w: value for w, value in plan.targets.items() if snapshot.baseline[w] != value}
-        heading = QLabel(f"{profile.name} → {snapshot.model.replace('_', ' ').title()}, onboard slot {snapshot.bank}\n"
-                         f"{len(changes)} changed assignments. This writes persistent mouse memory.\n"
-                         "A recovery journal preserves the original assignments. Linux service actions stay in your profile.\n"
-                         "Choose alternatives first with Standalone mappings in the classic window. All button layers are shown below.")
-        heading.setWordWrap(True)
+        heading = QLabel(f"{profile.name} → {MODEL_NAMES[snapshot.model]} · Slot {snapshot.bank}\n"
+                         f"{len(changes)} changed assignments. Save to Mouse writes persistent memory. "
+                         "A recovery journal keeps the originals. Your Linux profile stays unchanged.")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        unchanged = []
+        wrapping_caption(heading)
         layout.addWidget(heading)
         rows = [(control, shifted) for control in MODEL_CONTROLS[snapshot.model] for shifted in (False, True)]
         self.table = table = QTableWidget(len(rows), 5)
+        review_table(table, 'Onboard assignment changes')
         table.setHorizontalHeaderLabels(["Control", "Layer", "Linux service action", "Current mouse", "Save to mouse"])
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -65,6 +68,7 @@ class SavePreview(QDialog):
             value = plan.targets.get(where)
             saved = describe_function(value) if value is not None else 'Blocked — see issues below'
             if value == snapshot.baseline[where]:
+                unchanged.append(row)
                 saved += ' (unchanged)'
             for column, text in enumerate((control.replace('_', ' ').title(), "HyperShift" if shifted else "Normal",
                                           describe_action(profile.resolve(snapshot.model, control, shifted)),
@@ -75,7 +79,7 @@ class SavePreview(QDialog):
             explanation = ('Explicit standalone choice: ' + describe_action(choices[control]) if control in choices
                            else 'Follows the profile; unassigned HyperShift actions inherit normal standalone actions.')
             table.item(row, 4).setToolTip(explanation + ('\n' + value.hex(' ') if value is not None else ''))
-        layout.addWidget(table)
+        self.change_filter = change_filter(layout, table, unchanged)
         has_standalone = plan.issues and parent is not None and hasattr(parent.window(), 'edit_standalone')
         if plan.issues:
             issues = QTextEdit()
@@ -83,8 +87,7 @@ class SavePreview(QDialog):
             hint = ("Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n\n"
                     if has_standalone else
                     "Save blocked. Choose supported alternatives with Standalone mappings, or correct these assignments.\n"
-                    "Standalone mappings is in the classic window: choose Quit editor in the tray menu, "
-                    "then run: gillete gui --layout classic\n\n")
+                    "Open Mouse memory and choose Edit standalone mappings, then preview again.\n\n")
             issues.setPlainText(hint + "\n".join(plan.issues))
             layout.addWidget(issues)
         elif not changes:
@@ -95,6 +98,7 @@ class SavePreview(QDialog):
             self.standalone_button = buttons.addButton("Standalone mappings…", QDialogButtonBox.ButtonRole.ActionRole)
             self.standalone_button.clicked.connect(lambda: self._open_standalone(parent, snapshot.model, profile.id))
         self.save_button = save = buttons.addButton("Save to Mouse", QDialogButtonBox.ButtonRole.AcceptRole)
+        safe_default(buttons, save)
         save.setEnabled(plan.writable and bool(changes))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -117,63 +121,90 @@ class HardwarePanel(QWidget):
         self.bound_model = None  # The mouse a hosting page shows; None acts on any device.
         self.verification = None
         self.native_save_pending = False
-        layout = QVBoxLayout(self)
-        description = QLabel("Read the mouse before preparing an onboard save. Only assigned onboard slots are listed.\n"
-                             "Local profiles, macros and automatic program switching are separate from mouse memory.")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.details = QWidget()
+        outer.addWidget(self.details)
+        layout = QVBoxLayout(self.details)
+        layout.setContentsMargins(0, 0, 0, 0)
+        description = self.description = QLabel("Read the mouse to inspect a slot. Only a confirmed save writes your assignments.")
         description.setWordWrap(True)
         layout.addWidget(description)
         controls = QHBoxLayout()
         self.devices = QComboBox()
+        self.devices.setAccessibleName('Device connection')
+        self.devices.setMinimumContentsLength(10)
+        self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         controls.addWidget(self.devices, 1)
         self.slots = QComboBox()
+        self.slots.setAccessibleName('Onboard slot')
         self.slots.addItem("Active onboard slot", None)
         controls.addWidget(self.slots)
         for label, callback in (("Refresh devices", self.refresh_devices), ("Read mouse", self.read_mouse)):
             button = QPushButton(label)
             button.clicked.connect(callback)
+            if label == 'Read mouse':
+                button.setProperty('primary', True)
             controls.addWidget(button)
         layout.addLayout(controls)
         self.info = QTextEdit()
         self.info.setReadOnly(True)
+        self.info.setAccessibleName('Last mouse read')
+        self.info.setPlaceholderText('Choose Read mouse to see the current slot, settings and saved assignments.')
+        self.info.setMinimumHeight(90)
         layout.addWidget(self.info)
-        actions = QHBoxLayout()
+        actions = QGridLayout()
         self.preview = QPushButton("Preview Save to Mouse…")
         self.preview.setEnabled(False)
         self.preview.clicked.connect(self.save_mouse)
-        actions.addWidget(self.preview)
+        actions.addWidget(self.preview, 0, 0)
         self.backup_button = QPushButton('Back up inspected slot…')
         self.backup_button.setEnabled(False)
         self.backup_button.clicked.connect(self.backup_slot)
-        actions.addWidget(self.backup_button)
+        actions.addWidget(self.backup_button, 0, 1)
         self.settings_button = QPushButton('Edit DPI and polling…')
         self.settings_button.setEnabled(False)
         self.settings_button.clicked.connect(self.edit_settings)
-        actions.addWidget(self.settings_button)
-        restore = QPushButton("Restore from recovery journal…")
+        actions.addWidget(self.settings_button, 0, 2)
+        self.restore_button = restore = QPushButton("Restore from journal…")
         restore.clicked.connect(self.restore_mouse)
-        actions.addWidget(restore)
+        actions.addWidget(restore, 1, 1)
         layout.addLayout(actions)
-        self.create_profile_button = QPushButton('Create Linux profile from this read…')
+        self.create_profile_button = QPushButton('Create Linux profile…')
         self.create_profile_button.setEnabled(False)
         self.create_profile_button.clicked.connect(lambda: self.create_profile_requested.emit(self.snapshot) if self.snapshot is not None else None)
-        layout.addWidget(self.create_profile_button)
-        self.verify_button = QPushButton('Verify a saved binding journal after restart…')
+        actions.addWidget(self.create_profile_button, 1, 0)
+        self.verify_button = QPushButton('Verify after restart…')
         self.verify_button.clicked.connect(self.verify_persistence)
-        layout.addWidget(self.verify_button)
+        actions.addWidget(self.verify_button, 1, 2)
         self.native_review_button = QPushButton('Review native macro profile…')
         self.native_review_button.setEnabled(False)
         self.native_review_button.clicked.connect(self.review_native)
-        layout.addWidget(self.native_review_button)
+        actions.addWidget(self.native_review_button, 2, 0)
         self.native_library_button = QPushButton('Manage native macro storage…')
         self.native_library_button.setEnabled(False)
         self.native_library_button.clicked.connect(self.review_library)
-        layout.addWidget(self.native_library_button)
+        actions.addWidget(self.native_library_button, 2, 1)
+        self.performance_view = False
+        self.set_performance_view(False)
         self.status = QLabel("No mouse configuration has been read in this window.")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                            Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        outer.addWidget(self.status)
         self.devices.currentIndexChanged.connect(self.invalidate)
         self.slots.currentIndexChanged.connect(self.invalidate)
         self.refresh_devices()
+
+    def set_performance_view(self, performance):
+        """Use one device read in both views, with only the relevant actions exposed."""
+        self.performance_view = performance
+        for widget in (self.description, self.preview, self.backup_button, self.create_profile_button,
+                       self.verify_button, self.restore_button):
+            widget.setVisible(not performance)
+        self.native_review_button.setVisible(not performance and self.native_review_button.isEnabledTo(self))
+        self.native_library_button.setVisible(not performance and self.native_library_button.isEnabledTo(self))
 
     @property
     def busy(self):
@@ -190,6 +221,7 @@ class HardwarePanel(QWidget):
         device = self.devices.currentData()
         self.verify_button.setEnabled(device is not None and device.product_id in (0xB4, 0xE8))
         self.verify_button.setToolTip('Read-only verification for the two validated receiver routes; wired support is pending.')
+        self.set_performance_view(self.performance_view)
         self.snapshot_changed.emit(None)
 
     def apply_devices(self, devices):
@@ -223,7 +255,13 @@ class HardwarePanel(QWidget):
         self.slots.clear()
         self.slots.addItem("Active onboard slot", None)
         self.info.clear()
-        for device in discover():
+        try:
+            devices = discover()
+        except OSError as error:
+            self.reconcile()
+            self.status.setText(f'Cannot list devices. Check the connection and refresh. {error}')
+            return
+        for device in devices:
             self.devices.addItem(f"{device.name} — {device.transport}", device)
         if not self.busy:
             self.reconcile()
@@ -242,6 +280,7 @@ class HardwarePanel(QWidget):
         """Keep the panel on the bound mouse: its device, and no other mouse's read."""
         model = self.bound_model
         if model is None:
+            self.details.show()
             self.setEnabled(True)
             return
         name = MODEL_NAMES[model]
@@ -260,6 +299,7 @@ class HardwarePanel(QWidget):
                 self.slots.clear()
                 self.slots.addItem("Active onboard slot", None)
                 self.info.clear()
+                self.details.hide()
                 self.setEnabled(False)
                 self.status.setText(f'Connect the {name} to read or change its settings.')
                 return
@@ -268,6 +308,9 @@ class HardwarePanel(QWidget):
             self.slots.addItem("Active onboard slot", None)
             self.info.clear()
             self.status.setText(f'Read the {name} first.')
+        if self.details.isHidden():
+            self.status.setText(f'Read the {name} first.')
+        self.details.show()
         self.setEnabled(True)
 
     def admits(self, device, snapshot=None):
@@ -331,7 +374,8 @@ class HardwarePanel(QWidget):
         self.backup_button.setEnabled(True)
         self.create_profile_button.setEnabled(True)
         self.settings_button.setEnabled(writable and snapshot.bank == snapshot.active)
-        self.settings_button.setToolTip('Edit saved device settings.' if writable else
+        self.settings_button.setToolTip('Read the active slot to edit DPI and polling.' if snapshot.bank != snapshot.active else
+                                       'Edit saved device settings.' if writable else
                                        'Wired DPI and polling reads are supported; setting writes remain unverified.')
         from .native_profile_review import eligible
         self.native_review_button.setEnabled(eligible(snapshot))
@@ -376,6 +420,7 @@ class HardwarePanel(QWidget):
             lines.append(f"{control.replace('_', ' ').title()}: {describe_function(normal)} | HyperShift: {describe_function(shifted)}")
         self.info.setPlainText("\n".join(lines))
         self.status.setText("Read complete. Preparing a preview does not write to the mouse.")
+        self.set_performance_view(self.performance_view)
         self.snapshot_changed.emit(snapshot)
 
     def backup_slot(self):

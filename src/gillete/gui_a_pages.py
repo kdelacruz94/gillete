@@ -6,11 +6,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QHeaderView, QInputDialog, QListWidget, QListWidgetItem, QMessageBox,
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                                QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .gui_a_parts import Choice, card, push, restyle, text
+from .gui_a_parts import Choice, ElidedLabel, card, push, restyle, text
 from .gui_applications import ApplicationPicker
 from .gui_profile_transfer import ImportPreview
 from .gui_photo import PhotoStage
@@ -18,7 +19,7 @@ from .gui_rule_preview import RulePreviewDialog
 from .mapping_labels import hypershift_line, macro_summary, macro_uses
 from .mapping_view import MODEL_NAMES
 from .model import ConfigurationError, MODELS, Profile
-from .photo_layout import NAMES, Options, SHORT_MODEL, UNDERSIDE
+from .photo_layout import NAMES, Options, SHORT_MODEL, UNDERSIDE, groups
 from .profile_transfer import duplicate as duplicate_profile, export_document, plan_import, read_bundle, write_export
 from .profiles import Rule
 
@@ -37,6 +38,18 @@ def page_layout(widget, title):
     layout.setSpacing(12)
     layout.addWidget(text(title, title=True))
     return layout
+
+
+def search_shortcuts(field):
+    def focus():
+        field.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        field.selectAll()
+
+    find = QShortcut(QKeySequence.StandardKey.Find, field)
+    find.activated.connect(focus)
+    clear = QShortcut(QKeySequence('Esc'), field)
+    clear.setContext(Qt.ShortcutContext.WidgetShortcut)
+    clear.activated.connect(field.clear)
 
 
 def in_use_marker(profile, using):
@@ -68,20 +81,27 @@ class RulesTable(QTableWidget):
         super().__init__(0, len(self.COLUMNS))
         self.page = page
         self.setHorizontalHeaderLabels(self.COLUMNS)
+        self.setAccessibleName('Program rules')
+        self.invalid_cell = None
+        for column, hint in enumerate(('Profile used on a match', 'Application ID, such as firefox',
+                                       'Use * for any text and ? for one character', 'Executable path or pattern',
+                                       'Apply to both mice or just one', 'Higher values win, from -10000 to 10000',
+                                       'Enable this rule')):
+            self.horizontalHeaderItem(column).setToolTip(hint)
         self.setColumnHidden(0, True)
         header = self.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for column, width in ((4, 110), (5, 70), (6, 40)):
+        for column, width in ((4, 112), (5, 88), (6, 46)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             self.setColumnWidth(column, width)
         self.verticalHeader().hide()
-        self.verticalHeader().setDefaultSectionSize(30)
+        self.verticalHeader().setDefaultSectionSize(max(34, self.fontMetrics().height() + 12))
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
 
     def fit(self):
         rows = len(self.visible_rows())
         self.setVisible(rows > 0)
-        self.setFixedHeight(self.horizontalHeader().height() + 4 + 30 * min(max(rows, 1), 5))
+        self.setFixedHeight(self.horizontalHeader().height() + 6 + self.verticalHeader().defaultSectionSize() * min(max(rows, 1), 5))
 
     def add_rule(self, rule=None, profile=None):
         config = self.page.window.config
@@ -89,6 +109,7 @@ class RulesTable(QTableWidget):
         self.blockSignals(True)  # No change notices for a half-built row.
         self.insertRow(row)
         choice = QComboBox()
+        choice.setAccessibleName('Rule profile')
         for item in config.profiles.values():
             choice.addItem(item.name, item.id)
         choice.setCurrentIndex(max(choice.findData(rule.profile if rule else profile), 0))
@@ -96,6 +117,7 @@ class RulesTable(QTableWidget):
         for column, field in ((1, 'app_class'), (2, 'title'), (3, 'executable')):
             self.setItem(row, column, QTableWidgetItem(getattr(rule, field) if rule else ''))
         mouse = QComboBox()
+        mouse.setAccessibleName('Rule mouse')
         mouse.addItem('Both', '')
         for model in MODELS:
             mouse.addItem(SHORT_MODEL[model], model)
@@ -133,6 +155,7 @@ class RulesTable(QTableWidget):
         return [row for row in range(self.rowCount()) if not self.isRowHidden(row)]
 
     def rules(self):
+        self.invalid_cell = None
         result = []
         for row in range(self.rowCount()):
             choice = self.cellWidget(row, 0)
@@ -142,6 +165,10 @@ class RulesTable(QTableWidget):
                                    self.cellWidget(row, 4).currentData(), int(self.item(row, 5).text()),
                                    self.cellWidget(row, 6).isChecked()))
             except ValueError as error:
+                column = 1 if not any(self.item(row, i).text() for i in (1, 2, 3)) else 5
+                self.invalid_cell = row, column
+                if column == 5 and ('priority' in str(error).lower() or 'invalid literal' in str(error)):
+                    error = ConfigurationError('Enter a whole number from -10000 to 10000 for priority.')
                 owner = choice.currentText() or str(choice.currentData() or '')
                 raise ConfigurationError(f'{owner} · Rule {row + 1}: {error}') from error
         return result
@@ -166,44 +193,64 @@ class ProfilesPage(QWidget):
         outer.addWidget(scrolled(inner))
         # left: the list
         left, left_layout = card()
-        left.setFixedWidth(250)
+        self.left = left
+        left.setFixedWidth(218)
         left_layout.setContentsMargins(8, 8, 8, 8)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Find a profile')
+        self.search.setAccessibleName('Find a profile')
+        self.search.setClearButtonEnabled(True)
+        search_shortcuts(self.search)
+        self.search.textChanged.connect(self.filter_profiles)
+        left_layout.addWidget(self.search)
         self.list = QListWidget()
+        self.list.setAccessibleName('Profiles')
         self.list.setObjectName('plist')
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.currentItemChanged.connect(self.list_changed)
+        self.search.returnPressed.connect(lambda: self.list.setFocus() if not self.list.isHidden() else None)
         left_layout.addWidget(self.list)
+        self.no_profiles = text('No profiles match.', muted=True, small=True)
+        left_layout.addWidget(self.no_profiles)
         left_layout.addWidget(push('+ New profile', self.new_profile, link=True, small=True))
         transfer = QHBoxLayout()
         transfer.addWidget(push('Import…', self.import_profile, link=True, small=True))
-        transfer.addWidget(push('Export…', self.export_profile, link=True, small=True))
+        self.export_button = push('Export…', self.export_profile, link=True, small=True)
+        transfer.addWidget(self.export_button)
         transfer.addStretch(1)
         left_layout.addLayout(transfer)
-        left_layout.addWidget(text('● = mouse using it now', muted=True, small=True))
+        left_layout.addWidget(text('●  In use on this mouse', muted=True, small=True))
         row.addWidget(left, 0, Qt.AlignmentFlag.AlignTop)
         # right: rules and the map
-        right = QVBoxLayout()
+        self.details = QWidget()
+        right = QVBoxLayout(self.details)
+        right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(14)
-        row.addLayout(right, 1)
+        row.addWidget(self.details, 1)
         rules, rules_layout = card()
         heading = QHBoxLayout()
-        self.heading = text(heading=True)
+        self.heading = ElidedLabel()
+        self.heading.setProperty('muted', False)
+        self.heading.setProperty('heading', True)
         heading.addWidget(self.heading, 1)
         for label, callback in (('Rename', self.rename), ('Duplicate', self.duplicate), ('Delete', self.delete)):
             heading.addWidget(push(label, callback, link=True, small=True))
         rules_layout.addLayout(heading)
-        rules_layout.addWidget(text('Used when the focused window matches one of its rules. When rules from two '
-                                    'profiles match, the higher priority wins.', muted=True, small=True, wrap=True))
+        rules_layout.addWidget(text('Match all filled fields in a row. Use * for any text or ? for one character. '
+                                    'The highest priority wins. A pin overrides the rules.', muted=True, small=True, wrap=True))
         self.rules = RulesTable(self)
         self.rules.itemChanged.connect(lambda _item: self.update_dirty())
         rules_layout.addWidget(self.rules)
         self.no_rules = text('No window rules for this profile.', muted=True, small=True)
         rules_layout.addWidget(self.no_rules)
         tools = QHBoxLayout()
-        tools.setSpacing(14)
+        tools.setSpacing(10)
         tools.addWidget(push('+ Add rule', self.add_rule, link=True, small=True))
-        self.application_button = push('+ From a running program…', self.choose_application, link=True, small=True)
+        self.application_button = push('+ Running program…', self.choose_application, link=True, small=True)
         tools.addWidget(self.application_button)
-        tools.addWidget(push('Remove rule', self.remove_rule, link=True, small=True))
+        self.remove_button = push('Remove rule', self.remove_rule, link=True, small=True)
+        self.rules.currentCellChanged.connect(self.update_remove)
+        tools.addWidget(self.remove_button)
         tools.addWidget(push('Preview…', self.preview_rules, link=True, small=True))
         tools.addStretch(1)
         self.unsaved = text('Unsaved', small=True)
@@ -211,15 +258,23 @@ class ProfilesPage(QWidget):
         self.unsaved.setToolTip('The window rules have changes that are not saved yet.')
         self.unsaved.hide()
         tools.addWidget(self.unsaved)
-        tools.addWidget(push('Save rules', self.save_rules, primary=True, small=True))
+        self.save_button = push('Save rules', self.save_rules, primary=True, small=True)
+        self.save_button.setToolTip('Save rules for all profiles  ·  Ctrl+S')
+        self.save_keys = QShortcut(QKeySequence.StandardKey.Save, self)
+        self.save_keys.activated.connect(self.save_button.click)
+        tools.addWidget(self.save_button)
         rules_layout.addLayout(tools)
         fallback = QHBoxLayout()
         fallback.setSpacing(10)
-        fallback.addWidget(text('When no rule matches, use', muted=True, small=True))
+        fallback.addWidget(text('Default profiles', muted=True, small=True))
         self.defaults = {}
         for model in MODELS:
             fallback.addWidget(text(SHORT_MODEL[model], small=True))
             combo = QComboBox()
+            combo.setAccessibleName(SHORT_MODEL[model] + ' default profile')
+            combo.setToolTip('Used when no rule matches. Changes save immediately.')
+            combo.setMinimumContentsLength(9)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.currentIndexChanged.connect(lambda _i, m=model: self.default_changed(m))
             fallback.addWidget(combo)
             self.defaults[model] = combo
@@ -229,9 +284,11 @@ class ProfilesPage(QWidget):
         # the read-only map
         preview, preview_layout = card()
         top = QHBoxLayout()
-        self.map_title = text(heading=True)
-        top.addWidget(self.map_title)
-        top.addWidget(text('click a button to change it', muted=True, small=True))
+        self.map_title = ElidedLabel()
+        self.map_title.setProperty('muted', False)
+        self.map_title.setProperty('heading', True)
+        preview_layout.addWidget(self.map_title)
+        top.addWidget(push('Edit buttons', self.open_buttons, link=True, small=True))
         top.addStretch(1)
         self.map_mouse = Choice([(m, SHORT_MODEL[m]) for m in MODELS], kind='seg')
         self.map_mouse.changed.connect(self.set_map_model)
@@ -242,7 +299,7 @@ class ProfilesPage(QWidget):
         preview_layout.addLayout(top)
         self.pic = QFrame()
         self.pic.setObjectName('pic')
-        pic_layout = QHBoxLayout(self.pic)
+        pic_layout = self.pic_layout = QHBoxLayout(self.pic)
         pic_layout.setContentsMargins(6, 6, 6, 6)
         pic_layout.setSpacing(16)
         pic_layout.addStretch(1)
@@ -259,16 +316,46 @@ class ProfilesPage(QWidget):
         pic_layout.addLayout(column)
         pic_layout.addStretch(1)
         preview_layout.addWidget(self.pic)
-        self.missing = text('The mouse pictures aren’t downloaded. Use the Download pictures button on a mouse tab.',
-                            muted=True, small=True)
+        self.missing = text('Pictures are unavailable. Choose Edit buttons to use the list.', muted=True, wrap=True)
         preview_layout.addWidget(self.missing)
-        self.legend = text('Grey italic: left to the mouse · = same as Standard', muted=True, small=True)
+        self.legend = text('Italic actions come from mouse memory. An equal sign means the Standard action is inherited.', muted=True, small=True, wrap=True)
         preview_layout.addWidget(self.legend)
-        self.hs_line = text()
+        self.hs_line = text(wrap=True)
         self.hs_line.setProperty('hsline', True)
         preview_layout.addWidget(self.hs_line)
         right.addWidget(preview)
         right.addStretch(1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        direction = QBoxLayout.Direction
+        self.left.setFixedWidth(190 if self.width() < 1100 else 218)
+        self.pic_layout.setDirection(direction.TopToBottom if self.width() < 1260 else direction.LeftToRight)
+
+    def open_buttons(self):
+        tab = self.window.mice[self.map_model]
+        self.window.show_tab(self.map_model)
+        tab.user_picked = True
+        tab.select_profile(self.selected)
+        tab.show_sub('cust')
+        tab.customize.set_layer(self.map_shifted)
+        tab.show_button_list()
+
+    def filter_profiles(self):
+        query = self.search.text().strip().casefold()
+        first = None
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            name = self.window.config.profiles[item.data(Qt.ItemDataRole.UserRole)].name
+            item.setHidden(query not in name.casefold())
+            if first is None and not item.isHidden():
+                first = item
+        self.no_profiles.setVisible(first is None)
+        self.list.setVisible(first is not None)
+        self.details.setVisible(first is not None)
+        self.export_button.setEnabled(first is not None)
+        if first is not None and (self.list.currentItem() is None or self.list.currentItem().isHidden()):
+            self.list.setCurrentItem(first)
 
     # ---- list --------------------------------------------------------------------------------
     def refresh(self):
@@ -282,12 +369,13 @@ class ProfilesPage(QWidget):
             label, tooltip = in_use_marker(profile, using)
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, profile.id)
-            item.setToolTip(tooltip)
+            item.setToolTip(self.profile_tooltip(label, tooltip))
             self.list.addItem(item)
             if profile.id == self.selected:
                 self.list.setCurrentItem(item)
         self.list.blockSignals(False)
-        self.list.setFixedHeight(min(320, 10 + self.list.sizeHintForRow(0) * max(1, self.list.count())))
+        self.list.setFixedHeight(min(320, max(116, 12 + self.list.sizeHintForRow(0) * max(1, self.list.count()))))
+        self.filter_profiles()
         for model, combo in self.defaults.items():
             combo.blockSignals(True)
             combo.clear()
@@ -297,6 +385,11 @@ class ProfilesPage(QWidget):
             combo.blockSignals(False)
         self.refresh_rule_profiles()
         self.show_profile()
+
+    def profile_tooltip(self, label, tooltip):
+        if self.list.fontMetrics().horizontalAdvance(label) > self.left.width() - 46:
+            return label + ('\n' + tooltip if tooltip else '')
+        return tooltip
 
     def update_in_use(self):
         """Mark the profiles the mice use now, changing only the rows' text and tooltips."""
@@ -309,6 +402,7 @@ class ProfilesPage(QWidget):
             label, tooltip = in_use_marker(profile, using)
             if item.text() != label:
                 item.setText(label)
+            tooltip = self.profile_tooltip(label, tooltip)
             if item.toolTip() != tooltip:
                 item.setToolTip(tooltip)
 
@@ -339,10 +433,12 @@ class ProfilesPage(QWidget):
         if profile is None:
             return
         self.heading.setText(f'{profile.name} · {used_when(config, profile.id)}')
+        self.heading.setToolTip(self.heading.text())
         self.rules.show_only(profile.id)
         self.rules.fit()
         self.no_rules.setVisible(not self.rules.visible_rows())
-        self.map_title.setText(f'What {profile.name} does')
+        self.map_title.setText(f'Button assignments · {profile.name}')
+        self.map_title.setToolTip(self.map_title.text())
         self.refresh_map()
         self.update_dirty()
 
@@ -361,6 +457,8 @@ class ProfilesPage(QWidget):
         pictures = profile is not None and images.available(model)
         self.pic.setVisible(pictures)
         self.missing.setVisible(not pictures)
+        self.legend.setVisible(pictures)
+        self.hs_line.setVisible(pictures and self.map_shifted)
         if not pictures:
             return
         labels = {control: pair[int(self.map_shifted)] for control, pair in self.window.labels(profile, model).items()}
@@ -390,6 +488,7 @@ class ProfilesPage(QWidget):
             profile = Profile(uuid4().hex, name.strip())
             self.window.config.profiles[profile.id] = profile
             if self.window.save_config():
+                self.search.clear()
                 self.selected = profile.id
             self.window.refresh()
 
@@ -403,7 +502,8 @@ class ProfilesPage(QWidget):
             if profile is None:
                 return
             profile.name = name.strip()
-            self.window.save_config()
+            if self.window.save_config():
+                self.search.clear()
             self.window.refresh()
 
     def duplicate(self):
@@ -414,6 +514,7 @@ class ProfilesPage(QWidget):
                 return
             for rule in rules:
                 self.rules.add_rule(rule)
+            self.search.clear()
             self.selected = identifier
             self.window.refresh()
             self.window.toast.show_message(f'Profile copied; {len(rules)} window rules copied, turned off.')
@@ -431,7 +532,9 @@ class ProfilesPage(QWidget):
                                     'Remove this profile’s window rules and save the rules before deleting it.')
             return
         name = self.window.config.profiles[identifier].name
-        if QMessageBox.question(self, 'Delete profile', f'Delete {name}?') != QMessageBox.StandardButton.Yes:
+        buttons = QMessageBox.StandardButton
+        if QMessageBox.question(self, 'Delete profile', f'Delete {name}?',
+                                buttons.Yes | buttons.No, buttons.No) != buttons.Yes:
             return
         config = self.window.config
         if identifier not in config.profiles:
@@ -477,6 +580,7 @@ class ProfilesPage(QWidget):
                 return
             for rule in imported:
                 self.rules.add_rule(rule)
+            self.search.clear()
             self.selected = plan.root
             self.window.refresh()
             self.window.toast.show_message(f'Imported {len(plan.profiles)} profiles and {len(imported)} window rules.')
@@ -494,8 +598,9 @@ class ProfilesPage(QWidget):
     def add_rule(self, rule=None):
         rule = rule if isinstance(rule, Rule) else None
         row = self.rules.add_rule(rule, profile=self.selected)
-        self.rules.setCurrentCell(row, 1)
         self.show_profile()
+        self.rules.setCurrentCell(row, 1)
+        self.rules.setFocus()
 
     def remove_rule(self):
         row = self.rules.currentRow()
@@ -515,14 +620,35 @@ class ProfilesPage(QWidget):
         draft = self.draft_rules()
         return draft is None or draft != self.loaded_rules
 
+    def update_remove(self):
+        row = self.rules.currentRow()
+        self.remove_button.setEnabled(row >= 0 and not self.rules.isRowHidden(row))
+
     def update_dirty(self):
-        self.unsaved.setVisible(self.rules_dirty())
+        dirty = self.rules_dirty()
+        self.unsaved.setVisible(dirty)
+        self.save_button.setEnabled(dirty)
+        self.update_remove()
+
+    def reveal_invalid(self):
+        if self.rules.invalid_cell is None:
+            return
+        row, column = self.rules.invalid_cell
+        owner = self.rules.cellWidget(row, 0).currentData()
+        if owner in self.window.config.profiles:
+            self.selected = owner
+        self.search.clear()
+        self.window.show_tab('profiles')
+        self.rules.setCurrentCell(row, column)
+        self.rules.scrollToItem(self.rules.item(row, column))
+        self.rules.setFocus()
 
     def save_rules(self):
         """Save the rule table; False when it was not saved."""
         try:
             draft = self.rules.rules()
         except ValueError as error:
+            self.reveal_invalid()
             QMessageBox.warning(self, 'Invalid rule', str(error))
             return False
         # The draft stays in the table and loaded_rules stays as loaded until a save succeeds,
@@ -541,6 +667,7 @@ class ProfilesPage(QWidget):
             config.rules = self.rules.rules()
             config.validate()
         except ValueError as error:
+            self.reveal_invalid()
             QMessageBox.warning(self, 'Invalid rule', str(error))
             return
         dialog = RulePreviewDialog(config, self)
@@ -573,25 +700,102 @@ class MacrosPage(QWidget):
         self.window = window
         self.uses = []
         layout = page_layout(self, 'Macros')
-        layout.addWidget(text('A macro is a series of key presses and waits that a button plays. '
-                              'These buttons play one, in every profile.', muted=True, small=True, wrap=True))
+        setup, body = card('Assign a macro', 'Play a sequence of keys and pauses with one button. '
+                           'This changes only the selected mouse and layer.')
+        fields = QGridLayout()
+        self.mouse, self.profile, self.layer, self.button = (QComboBox() for _ in range(4))
+        for column, (caption, picker) in enumerate((('Mouse', self.mouse), ('Profile', self.profile),
+                                                   ('Layer', self.layer), ('Button', self.button))):
+            label = text(caption, muted=True, small=True)
+            label.setBuddy(picker)
+            picker.setAccessibleName(caption)
+            picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            fields.addWidget(label, 0, column)
+            fields.addWidget(picker, 1, column)
+            fields.setColumnStretch(column, 2 if picker is self.layer else 3)
+        for model in MODELS:
+            self.mouse.addItem(MODEL_NAMES[model], model)
+        self.layer.addItem('Standard', False)
+        self.layer.addItem('HyperShift', True)
+        self.assign = push('Edit sequence…', self.edit_sequence, primary=True)
+        fields.addWidget(self.assign, 1, 4)
+        body.addLayout(fields)
+        self.current = text(muted=True, small=True, wrap=True)
+        body.addWidget(self.current)
+        self.mouse.currentIndexChanged.connect(self.load_buttons)
+        for picker in (self.button, self.layer, self.profile):
+            picker.currentIndexChanged.connect(self.show_assignment)
+        self.load_buttons()
+        layout.addWidget(setup)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        search_shortcuts(self.search)
+        self.search.setPlaceholderText('Filter by profile, mouse, button or sequence')
+        self.search.setAccessibleName('Filter assigned macros')
+        self.search.textChanged.connect(self.filter_macros)
+        layout.addWidget(self.search)
         self.table = QTableWidget(0, 6)
+        self.table.setAccessibleName('Assigned macros')
+        self.table.setAlternatingRowColors(True)
+        self.table.cellActivated.connect(lambda row, _column: self.window.edit_macro(self.uses[row]))
         self.table.setHorizontalHeaderLabels(['Profile', 'Mouse', 'Button', 'Layer', 'Macro', ''])
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 145)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(5, 80)
-        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.verticalHeader().setDefaultSectionSize(max(36, self.fontMetrics().height() + 12))
         layout.addWidget(self.table, 1)
-        self.empty = text('No button plays a macro yet. Choose Macro sequence in a button’s editor.', muted=True)
-        layout.addWidget(self.empty)
+        self.empty = text(muted=True, wrap=True)
+        layout.addWidget(self.empty, 1, Qt.AlignmentFlag.AlignTop)
+
+    def start_from(self, tab):
+        self.mouse.setCurrentIndex(self.mouse.findData(tab.model))
+        self.profile.setCurrentIndex(self.profile.findData(tab.profile_id()))
+        self.layer.setCurrentIndex(int(tab.customize.shifted))
+        self.button.setCurrentIndex(0)
+
+    def load_buttons(self):
+        model = self.mouse.currentData()
+        self.button.clear()
+        self.profile.setCurrentIndex(self.profile.findData(self.window.mice[model].profile_id()))
+        self.button.addItem('Choose a button…', None)
+        for _, controls in groups(model):
+            for control in controls:
+                self.button.addItem(NAMES[control], control)
+
+    def show_assignment(self):
+        control = self.button.currentData()
+        profile = self.window.config.profiles.get(self.profile.currentData())
+        self.profile.setToolTip(profile.name if profile else '')
+        if control is None or profile is None:
+            self.assign.setEnabled(False)
+            self.current.setText('Choose a button to see its current assignment before editing.')
+            return
+        self.assign.setEnabled(True)
+        labels = self.window.labels(profile, self.mouse.currentData())
+        action = labels[control][int(self.layer.currentData())]
+        self.current.setText(f'Current assignment · {action.value}')
+
+    def edit_sequence(self):
+        self.window.edit_control(self.mouse.currentData(), self.button.currentData(), self.layer.currentData(),
+                                 self.profile.currentData(), start_macro=True)
 
     def refresh(self):
         config = self.window.config
+        selected = self.profile.currentData() or self.window.mice[self.mouse.currentData()].profile_id()
+        self.profile.blockSignals(True)
+        self.profile.clear()
+        for profile in config.profiles.values():
+            self.profile.addItem(profile.name, profile.id)
+        self.profile.setCurrentIndex(max(0, self.profile.findData(selected)))
+        self.profile.blockSignals(False)
+        self.show_assignment()
         self.uses = macro_uses(config)
         self.table.setRowCount(len(self.uses))
         for row, use in enumerate(self.uses):
@@ -602,8 +806,23 @@ class MacrosPage(QWidget):
                 item.setToolTip(value)
                 self.table.setItem(row, column, item)
             self.table.setCellWidget(row, 5, push('Edit', lambda u=use: self.window.edit_macro(u), small=True))
-        self.empty.setVisible(not self.uses)
-        self.table.setVisible(bool(self.uses))
+        self.search.setVisible(bool(self.uses))
+        if not self.uses:
+            self.search.clear()
+        self.filter_macros()
+
+    def filter_macros(self):
+        terms = self.search.text().casefold().split()
+        visible = 0
+        for row in range(len(self.uses)):
+            values = ' '.join(self.table.item(row, column).text() for column in range(5)).casefold()
+            match = all(term in values for term in terms)
+            self.table.setRowHidden(row, not match)
+            visible += match
+        self.empty.setText('No matching macros. Clear the filter to show all assignments.' if self.uses else
+                           'No macros assigned yet. Saved macros from all profiles will appear here.')
+        self.empty.setVisible(not visible)
+        self.table.setVisible(bool(visible))
 
 
 class SettingsPage(QWidget):
@@ -611,20 +830,21 @@ class SettingsPage(QWidget):
         super().__init__()
         inner = QWidget()
         layout = page_layout(inner, 'Settings')
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
-        startup, startup_layout = card('Startup and the stop-all shortcut')
-        startup_layout.addWidget(window.startup)
-        grid.addWidget(startup, 0, 0, Qt.AlignmentFlag.AlignTop)
-        service, service_layout = card('Background service',
-                                       'Runs your profiles while this window is closed. The tray icon opens Gillete.')
-        service_layout.addWidget(window.service)
-        grid.addWidget(service, 0, 1, Qt.AlignmentFlag.AlignTop)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        layout.addLayout(grid)
+        self.columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.columns.setSpacing(14)
+        for title, panel in (('Background service', window.service), ('Startup and emergency stop', window.startup)):
+            section, body = card(title)
+            body.addWidget(panel)
+            self.columns.addWidget(section, 1, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(self.columns)
         layout.addStretch(1)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scrolled(inner))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        direction = QBoxLayout.Direction
+        minimum = max(self.columns.itemAt(i).widget().minimumSizeHint().width() for i in range(2))
+        self.columns.setDirection(direction.TopToBottom if self.width() < max(1040, minimum * 2 + 96)
+                                  else direction.LeftToRight)

@@ -1,10 +1,10 @@
-"""Colours and the style sheet of the layout A window (dark, as in the wireframe)."""
+"""Shared dark palette and native Qt controls for both editors."""
 
 from PySide6.QtGui import QColor, QPalette
 
-BG, SURFACE, SURFACE2, BORDER = '#1d1e21', '#26282c', '#2d3034', '#3a3d42'
-TEXT, MUTED, ACCENT, HYPERSHIFT = '#e8e8e8', '#a0a4aa', '#7fb3ff', '#e0a84a'
-FROM_MOUSE, ALT, ERROR = '#8a8e94', '#7d8187', '#ff6b6b'
+BG, SURFACE, SURFACE2, BORDER = '#101419', '#191f27', '#242d38', '#35404d'
+TEXT, MUTED, ACCENT, HYPERSHIFT = '#eff4fa', '#afbdcc', '#6de3cc', '#ffc574'
+FROM_MOUSE, ALT, ERROR = '#a5b4c4', '#a5b4c4', '#ff9898'
 
 
 def color(value, alpha=None):
@@ -21,102 +21,113 @@ def palette():
                         (QPalette.ColorRole.Base, BG), (QPalette.ColorRole.AlternateBase, SURFACE),
                         (QPalette.ColorRole.Text, TEXT), (QPalette.ColorRole.Button, SURFACE2),
                         (QPalette.ColorRole.ButtonText, TEXT), (QPalette.ColorRole.ToolTipBase, SURFACE),
-                        (QPalette.ColorRole.ToolTipText, TEXT), (QPalette.ColorRole.Highlight, '#3d5a80'),
+                        (QPalette.ColorRole.ToolTipText, TEXT), (QPalette.ColorRole.Highlight, '#24534e'),
                         (QPalette.ColorRole.HighlightedText, TEXT), (QPalette.ColorRole.PlaceholderText, MUTED),
                         (QPalette.ColorRole.Link, ACCENT), (QPalette.ColorRole.Mid, BORDER),
                         (QPalette.ColorRole.Light, '#4a4e55'), (QPalette.ColorRole.Midlight, '#3f4247'),
                         (QPalette.ColorRole.Dark, '#141517'), (QPalette.ColorRole.Shadow, '#000000')):
         result.setColor(role, QColor(value))
     for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
-        result.setColor(QPalette.ColorGroup.Disabled, role, QColor('#6b6f75'))
+        result.setColor(QPalette.ColorGroup.Disabled, role, QColor('#8796a6'))
     return result
 
 
-# Base colours for every widget; cards, the top bar and the toast keep their own background.
-BASE = f"""
-LayoutAWindow, LayoutAWindow QWidget {{ background: {BG}; color: {TEXT}; }}
-LayoutAWindow QDialog, LayoutAWindow QDialog QWidget {{ background: {SURFACE}; }}
-QLabel {{ background: transparent; }}
-QFrame#card QWidget, QFrame#topbar QWidget, QFrame#toast QWidget, QFrame#banner QWidget {{ background: transparent; }}
-"""
-
-COMPONENTS = f"""
+SHEET = f"""
+QMainWindow, QDialog, QScrollArea, QScrollArea > QWidget > QWidget {{ background: {BG}; color: {TEXT}; }}
+QLabel {{ color: {TEXT}; background: transparent; }}
 QLabel[muted="true"] {{ color: {MUTED}; }}
 QLabel[small="true"] {{ font-size: 12px; }}
-QLabel[heading="true"] {{ font-weight: 600; font-size: 14px; }}
-QLabel[title="true"] {{ font-weight: 600; font-size: 16px; }}
+QLabel[heading="true"] {{ font-weight: 600; font-size: 15px; }}
+QLabel[title="true"] {{ font-weight: 650; font-size: 20px; }}
 QLabel[hsline="true"] {{ color: {HYPERSHIFT}; font-size: 12px; }}
+QLabel[metric="true"] {{ color: {ACCENT}; font-weight: 650; font-size: 22px; }}
+QLabel[warning="true"] {{ color: {HYPERSHIFT}; }}
+QLabel[error="true"] {{ color: {ERROR}; }}
+QLabel[accent="true"] {{ color: {ACCENT}; }}
 QFrame#topbar {{ background: {SURFACE}; border-bottom: 1px solid {BORDER}; }}
 QFrame#subtabs {{ border-bottom: 1px solid {BORDER}; }}
-QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px; }}
-QFrame#banner {{ background: rgba(224,168,74,0.08); border-left: 3px solid {HYPERSHIFT}; }}
-QFrame#banner[info="true"] {{ background: rgba(127,179,255,0.08); border-left: 3px solid {ACCENT}; }}
-QFrame#banner[error="true"] {{ background: rgba(255,107,107,0.10); border-left: 3px solid {ERROR}; }}
-QFrame#toast {{ background: #33363b; border: 1px solid #4a4e55; border-radius: 6px; }}
-QFrame#pic {{ border: 2px solid transparent; border-radius: 8px; }}
+QFrame#card, QGroupBox {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 9px; }}
+QGroupBox {{ margin-top: 10px; padding-top: 10px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 5px; color: {MUTED}; }}
+QFrame#banner {{ background: #342d22; border-left: 3px solid {HYPERSHIFT}; }}
+QFrame#banner[info="true"] {{ background: #19302e; border-left: 3px solid {ACCENT}; }}
+QFrame#banner[error="true"] {{ background: #39232a; border-left: 3px solid {ERROR}; }}
+QFrame#toast {{ background: {SURFACE2}; border: 1px solid #627185; border-radius: 9px; }}
+QFrame#pic {{ border: 2px solid transparent; border-radius: 10px; }}
 QFrame#pic[hs="true"] {{ border-color: {HYPERSHIFT}; }}
-QPushButton {{ background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 4px; padding: 5px 12px; color: {TEXT}; }}
-QPushButton:hover {{ border-color: #55595f; }}
-QPushButton:disabled {{ color: #6b6f75; }}
-QPushButton[primary="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: #111; font-weight: 600; }}
-QPushButton[small="true"] {{ padding: 2px 8px; font-size: 12px; }}
-QPushButton[link="true"] {{ background: transparent; border: 2px solid transparent; border-radius: 3px; padding: 0;
-    color: {ACCENT}; text-align: left; }}
-QPushButton[link="true"]:hover {{ text-decoration: underline; border-color: transparent; }}
-QPushButton[tab="true"] {{ background: transparent; border: 2px solid transparent; border-radius: 4px; padding: 4px 12px;
-    color: {MUTED}; }}
-QPushButton[tab="true"]:hover {{ border-color: transparent; }}
-QPushButton[tab="true"]:checked {{ background: {SURFACE2}; color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
-QPushButton[seg="true"] {{ background: transparent; border: 1px solid {BORDER}; border-radius: 0; padding: 5px 16px; color: {MUTED}; }}
-QPushButton[seg="true"]:checked {{ background: {SURFACE2}; color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
-QPushButton[seg="true"][hs="true"]:checked {{ color: {HYPERSHIFT}; border-bottom: 2px solid {HYPERSHIFT}; }}
-QPushButton:focus {{ border: 2px solid {ACCENT}; padding: 4px 11px; }}
-QPushButton[small="true"]:focus {{ padding: 1px 7px; }}
-QPushButton[primary="true"]:focus {{ border-color: {TEXT}; }}
-QPushButton[link="true"]:focus {{ border-color: {ACCENT}; padding: 0; }}
-QPushButton[tab="true"]:focus {{ border: 2px solid {ACCENT}; padding: 4px 12px; }}
-QPushButton[seg="true"]:focus {{ border: 2px solid {ACCENT}; padding: 4px 15px; }}
-QToolButton[thumb="true"] {{ background: transparent; border: 1px solid {BORDER}; border-radius: 4px; padding: 4px 8px; }}
-QToolButton[thumb="true"]:checked {{ border-color: {ACCENT}; }}
+QPushButton, QToolButton[thumb="true"] {{
+    background: {SURFACE2}; border: 1px solid #465468; border-radius: 6px; padding: 6px 11px; color: {TEXT};
+}}
+QPushButton[small="true"] {{ padding: 4px 9px; font-size: 12px; }}
+QPushButton[primary="true"] {{ background: {ACCENT}; border-color: {ACCENT}; color: #0b2422; font-weight: 600; }}
+QPushButton[primary="true"]:hover {{ background: #95f2df; }}
+QPushButton[link="true"] {{ background: transparent; border: 1px solid transparent; padding: 4px 3px; color: {ACCENT}; }}
+QPushButton[link="true"]:hover {{ text-decoration: underline; }}
+QPushButton[danger="true"] {{ color: {ERROR}; border-color: #70404b; background: #33232a; }}
+QPushButton[tab="true"] {{ background: transparent; border: 1px solid transparent; padding: 6px 10px; color: {MUTED}; }}
+QPushButton[tab="true"]:checked, QPushButton[seg="true"]:checked, QToolButton[thumb="true"]:checked {{
+    background: #1c3939; color: {ACCENT}; border-color: #42746e;
+}}
+QPushButton[seg="true"] {{ background: {BG}; border: 1px solid {BORDER}; padding: 5px 12px; color: {MUTED}; }}
+QPushButton[seg="true"][hs="true"]:checked {{ color: {HYPERSHIFT}; background: #3a3021; border-color: #977444; }}
+QToolButton[thumb="true"] {{ background: transparent; padding: 3px 9px; }}
 QPushButton[chip="true"] {{ background: transparent; padding: 3px 8px; font-size: 12px; }}
-QPushButton[chip="true"]:focus {{ padding: 2px 7px; }}
-QToolButton[thumb="true"]:focus {{ border: 2px solid {ACCENT}; padding: 3px 7px; }}
-QComboBox, QLineEdit, QSpinBox, QTextEdit {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 4px; padding: 3px 6px; }}
-QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled {{ color: #6b6f75; }}
-QComboBox QAbstractItemView {{ background: {SURFACE}; selection-background-color: {SURFACE2}; }}
-QCheckBox::indicator {{ width: 13px; height: 13px; border: 1px solid #6b6f75; border-radius: 3px; background: {BG}; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
-QCheckBox::indicator:disabled {{ border-color: {BORDER}; }}
-QTableWidget, QTreeWidget, QListWidget {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 4px;
-    gridline-color: #2c2e32; }}
-QTableWidget:focus, QTreeWidget:focus, QListWidget:focus {{ border: 2px solid {ACCENT}; }}
-QListWidget#plist {{ background: transparent; border: 0; }}
-QListWidget#plist:focus {{ border: 2px solid {ACCENT}; }}
-QListWidget#plist::item {{ padding: 7px 8px; border-radius: 4px; }}
-QListWidget#plist::item:selected {{ background: {SURFACE2}; color: {TEXT}; border-left: 2px solid {ACCENT}; }}
-QHeaderView::section {{ background: {SURFACE}; color: {MUTED}; border: 0; border-bottom: 1px solid {BORDER}; padding: 4px 8px; }}
-QTreeWidget::item, QTableWidget::item {{ padding: 2px 4px; }}
-QTreeWidget::item:selected, QTableWidget::item:selected {{ background: rgba(127,179,255,0.18); color: {TEXT}; }}
-QTabWidget::pane {{ border: 1px solid {BORDER}; }}
-QTabBar::tab {{ background: {SURFACE}; color: {MUTED}; padding: 5px 12px; border: 1px solid {BORDER}; }}
-QTabBar::tab:selected {{ color: {TEXT}; background: {SURFACE2}; }}
-QScrollArea {{ border: 0; }}
-QToolTip {{ background: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; }}
+QPushButton:hover, QToolButton[thumb="true"]:hover, QPushButton[tab="true"]:hover,
+QPushButton[seg="true"]:hover {{ border-color: #8598ad; }}
+QPushButton:checked {{ background: #20413f; border-color: {ACCENT}; color: {ACCENT}; }}
+QPushButton:pressed {{ background: #354653; }}
+QPushButton:disabled, QPushButton[primary="true"]:disabled, QPushButton[danger="true"]:disabled {{
+    background: #202630; border-color: {BORDER}; color: #8796a6;
+}}
+QPushButton[link="true"]:disabled {{ background: transparent; color: #8796a6; border-color: transparent; }}
+QPushButton:focus, QPushButton[link="true"]:focus, QPushButton[tab="true"]:focus,
+QPushButton[seg="true"]:focus, QPushButton[seg="true"][hs="true"]:focus, QToolButton[thumb="true"]:focus {{
+    border-color: {TEXT};
+}}
+QComboBox, QLineEdit, QTextEdit {{
+    background: {BG}; color: {TEXT}; border: 1px solid #405064; border-radius: 5px; padding: 4px 7px;
+}}
+QSpinBox {{ background: {SURFACE2}; color: {TEXT}; min-height: 1.5em; }}
+QSpinBox:focus {{ background: #20413f; }}
+QSpinBox:disabled {{ color: #8796a6; }}
+QComboBox QAbstractItemView, QMenu {{ background: {SURFACE}; color: {TEXT}; selection-background-color: #28504c; }}
+QComboBox:disabled, QLineEdit:disabled, QCheckBox:disabled, QMenu::item:disabled {{ color: #8796a6; }}
+QCheckBox {{ color: {TEXT}; spacing: 7px; padding: 2px; border: 1px solid transparent; }}
+QCheckBox:focus, QComboBox:focus, QLineEdit:focus, QTextEdit:focus {{ border-color: {ACCENT}; }}
+QMenu {{ border: 1px solid {BORDER}; padding: 5px; }}
+QMenu::item {{ padding: 6px 20px; border-radius: 4px; }}
+QMenu::item:selected {{ background: #28504c; }}
+QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px; }}
+QTableWidget, QTreeWidget, QListWidget {{
+    background: {BG}; alternate-background-color: #141b22; border: 1px solid {BORDER}; border-radius: 6px;
+    color: {TEXT}; gridline-color: #28323c; selection-background-color: #254842;
+}}
+QTableWidget:focus, QTreeWidget:focus, QListWidget:focus {{ border-color: {ACCENT}; }}
+QTableWidget QCheckBox {{ padding: 0; }}
+QTableWidget QComboBox, QTableWidget QLineEdit {{ padding: 1px 4px; border-radius: 3px; }}
+ButtonList, ButtonList QHeaderView {{ font-size: 13px; }}
+QTreeWidget::item:hover, QListWidget::item:hover, QTableWidget::item:hover {{ background: #233441; }}
+QListWidget#plist {{ font-size: 13px; background: transparent; border-color: transparent; }}
+QListWidget#plist:focus {{ border-color: {ACCENT}; }}
+QListWidget#plist::item {{ padding: 8px 5px; border-radius: 5px; }}
+QListWidget#plist::item:selected {{ background: #213d3d; color: {ACCENT}; border-left: 2px solid {ACCENT}; }}
+QTableCornerButton::section {{ background: {SURFACE2}; border: 0; }}
+QHeaderView {{ background: {BG}; }}
+QHeaderView::section {{ background: {SURFACE2}; color: {MUTED}; border: 0; padding: 6px; }}
+QTreeWidget::item, QTableWidget::item {{ padding: 3px 5px; }}
+QTreeWidget::item:selected, QTableWidget::item:selected {{ background: #234643; color: {TEXT}; }}
+QProgressBar {{ background: {SURFACE2}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 4px;
+    min-height: 22px; text-align: center; }}
+QProgressBar::chunk {{ background: #235851; border-radius: 4px; }}
+QTabWidget::pane {{ padding: 6px; border: 1px solid {BORDER}; }}
+QTabBar::tab {{ background: {SURFACE}; color: {MUTED}; border: 1px solid {BORDER}; padding: 6px 9px; }}
+QTabBar::tab:selected {{ color: {ACCENT}; background: {SURFACE2}; border-bottom: 2px solid {ACCENT}; }}
+QScrollArea {{ border: none; }}
+QScrollBar:vertical {{ width: 12px; background: {BG}; }}
+QScrollBar:horizontal {{ height: 12px; background: {BG}; }}
+QScrollBar::handle {{ background: #566477; border-radius: 4px; margin: 2px; min-height: 24px; min-width: 24px; }}
+QScrollBar::handle:hover {{ background: #899baf; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+QToolTip {{ background: {SURFACE2}; color: {TEXT}; border: 1px solid #54667b; padding: 5px; }}
 """
-
-
-def prefixed(rules, prefix):
-    """Repeat rules under a container so they outrank its 'transparent children' rule."""
-    out = []
-    for line in rules.strip().splitlines():
-        if '{' in line and not line.startswith(' '):
-            selectors, rest = line.split('{', 1)
-            line = ', '.join(prefix + part.strip() for part in selectors.split(',')) + ' {' + rest
-        elif line.rstrip().endswith(',') and not line.startswith(' '):
-            line = ', '.join(prefix + part.strip() for part in line.rstrip(', ').split(',')) + ','
-        out.append(line)
-    return '\n'.join(out)
-
-
-SHEET = BASE + COMPONENTS + '\n'.join(prefixed(COMPONENTS, prefix) for prefix in (
-    'QFrame#card ', 'QFrame#topbar ', 'QFrame#toast ', 'QFrame#banner ', 'LayoutAWindow QDialog '))

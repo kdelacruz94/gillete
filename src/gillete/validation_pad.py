@@ -5,8 +5,9 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit, QWidget
 
+from .gui_a_parts import test_window_layout
 from .hardware import read_journal
 from .model import MODELS
 from .onboard import durable_json
@@ -22,16 +23,18 @@ class Pad(QWidget):
         self.setWindowTitle(title)
         self.resize(780, 540)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        layout = QVBoxLayout(self)
         self.status = QLabel('Preparing software control. Wait for READY before testing.')
+        layout = test_window_layout(self, 'Software control test', self.status)
         self.instructions = QLabel(instructions(model))
         self.instructions.setWordWrap(True)
-        layout.addWidget(self.status)
         layout.addWidget(self.instructions)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
+        self.log.setAccessibleName('Observed input')
+        self.log.setPlaceholderText('Observations will appear here.')
         layout.addWidget(self.log)
         finish = QPushButton('Finish test and restore normal mouse mode')
+        finish.setProperty('primary', True)
         finish.clicked.connect(self.close)
         layout.addWidget(finish)
         QApplication.instance().installEventFilter(self)

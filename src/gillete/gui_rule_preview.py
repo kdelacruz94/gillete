@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                               QHeaderView, QLabel, QLineEdit, QPushButton,
                               QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
+from .gui_review import review_table, size_dialog
 from .model import MODELS
 from .mapping_view import MODEL_NAMES
 from .profiles import Configuration, Window
@@ -20,7 +21,7 @@ class RulePreviewDialog(QDialog):
         super().__init__(parent)
         self.config = Configuration.parse(deepcopy(config.json()))
         self.setWindowTitle('Preview program profiles')
-        self.resize(880, 560)
+        size_dialog(self, 880, 560)
         layout = QVBoxLayout(self)
         note = QLabel('Uses the rules currently shown in the editor, including unsaved edits. '
                       'Save rules to apply changes. Mapping readiness is checked when software control is enabled.')
@@ -67,6 +68,7 @@ class RulePreviewDialog(QDialog):
         tie_note.setWordWrap(True)
         layout.addWidget(tie_note)
         self.rules = QTableWidget(len(self.config.rules), 5)
+        review_table(self.rules, 'Program matching results')
         self.rules.setHorizontalHeaderLabels(('Rule', 'Profile', 'Priority', 'V2 HyperSpeed', 'V3 Pro'))
         self.rules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rules.setWordWrap(True)

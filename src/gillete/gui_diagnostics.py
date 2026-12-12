@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QHeaderView, QLabel,
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .devices import discover
+from .mapping_view import MODEL_NAMES
 from .diagnostics import device_key, feature_validation, findings, label
 
 
@@ -33,6 +34,7 @@ class DiagnosticsPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.devices = []
+        self.bound_model = None
         self.discovery_error = ''
         self.service, self.service_error = None, ''
         self.uinput_access = None
@@ -45,6 +47,8 @@ class DiagnosticsPanel(QWidget):
         layout.addWidget(description)
         row = QHBoxLayout()
         self.selector = QComboBox()
+        self.selector.setAccessibleName('Connection to inspect')
+        self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         row.addWidget(self.selector, 1)
         self.refresh_button = QPushButton('Refresh connection checks')
         self.refresh_button.clicked.connect(self.refresh_devices)
@@ -75,6 +79,7 @@ class DiagnosticsPanel(QWidget):
 
     def table(self, headings):
         table = DetailsTable(len(headings))
+        table.setAccessibleName(headings[0])
         table.setHorizontalHeaderLabels(headings)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setWordWrap(True)
@@ -84,21 +89,28 @@ class DiagnosticsPanel(QWidget):
         table.horizontalHeader().setSectionResizeMode(len(headings) - 1, QHeaderView.ResizeMode.Stretch)
         return table
 
-    def apply_devices(self, devices, uinput_access=None):
-        previous = self.selector.currentData()
-        previous = device_key(previous) if previous is not None else None
+    def apply_devices(self, devices, uinput_access=None, *, error=None):
         self.devices = list(devices)
         if uinput_access is not None:
             self.uinput_access = uinput_access
         elif self.uinput_access is None:
             self.uinput_access = os.access('/dev/uinput', os.W_OK)
-        self.discovery_error = ''
+        self.discovery_error = error or ''
+        self.bind(self.bound_model)
+
+    def bind(self, model):
+        """Limit the picker to this tab, preserving all devices for conflict checks."""
+        self.bound_model = model
+        previous = self.selector.currentData()
+        previous = device_key(previous) if previous is not None else None
+        choices = [d for d in self.devices if model is None or d.model == model]
         self.selector.blockSignals(True)
         self.selector.clear()
-        for device in self.devices:
+        for device in choices:
             self.selector.addItem(label(device), device)
-        index = next((i for i, device in enumerate(self.devices) if device_key(device) == previous), 0)
-        self.selector.setCurrentIndex(index if self.devices else -1)
+        index = next((i for i, device in enumerate(choices) if device_key(device) == previous), 0)
+        self.selector.setCurrentIndex(index if choices else -1)
+        self.selector.setEnabled(bool(choices))
         self.selector.blockSignals(False)
         self.render()
 
@@ -108,10 +120,7 @@ class DiagnosticsPanel(QWidget):
             uinput_access = os.access('/dev/uinput', os.W_OK)
         except OSError as error:
             # Never retain a formerly accessible/active device after a failed refresh.
-            self.devices = []
-            self.discovery_error = str(error)
-            self.selector.clear()
-            self.render()
+            self.apply_devices([], error=str(error))
             return
         self.render_journals()
         self.apply_devices(devices, uinput_access)
@@ -149,7 +158,8 @@ class DiagnosticsPanel(QWidget):
             for table in (self.checks, self.nodes, self.capabilities):
                 table.setRowCount(0)
             self.summary.setText('Connection discovery failed: ' + self.discovery_error if self.discovery_error else
-                                 'No supported Naga transport is listed. Connect a receiver or cable, then refresh.')
+                                 f"No supported {MODEL_NAMES.get(self.bound_model, 'Naga')} transport is listed. "
+                                 "Connect a receiver or cable, then refresh.")
             return
         checks = findings(device, self.devices, uinput_access=self.uinput_access,
                           service=self.service, service_error=self.service_error)
