@@ -659,6 +659,29 @@ async def serving(store, path, monkeypatch):
             asyncio.get_running_loop().remove_signal_handler(sig)
 
 
+def test_hypershift_watch_is_config_scoped_and_closes_on_shutdown(tmp_path, monkeypatch):
+    async def check():
+        store = ProfileStore(tmp_path / 'profiles.json')
+        path = tmp_path / 'run/control.sock'
+        async with serving(store, path, monkeypatch) as daemon:
+            with pytest.raises(RuntimeError, match='different profile'):
+                await request('watch-hypershift', path=path, config_path=tmp_path / 'other.json')
+            assert not daemon.hold_watchers
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            try:
+                writer.write(json.dumps({'command': 'watch-hypershift', 'config_path': str(store.path)}).encode() + b'\n')
+                await writer.drain()
+                assert json.loads(await asyncio.wait_for(reader.readline(), 2)) == {'ok': True, 'result': []}
+                assert len(daemon.hold_watchers) == 1
+                await request('shutdown', path=path, config_path=store.path)
+                assert await asyncio.wait_for(reader.read(), 2) == b''
+                assert not daemon.hold_watchers
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    asyncio.run(check())
+
+
 async def send_raw(path, payload):
     reader, writer = await asyncio.open_unix_connection(str(path), limit=1024 * 1024)
     try:

@@ -26,7 +26,7 @@ from .gui_a_style import SHEET, palette
 from .gui_diagnostics import DiagnosticsPanel
 from .gui_hardware import HardwareJob, HardwarePanel
 from .gui_profile_from_mouse import MouseProfileReview
-from .gui_service import ServicePanel
+from .gui_service import HyperShiftMonitor, ServicePanel
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
@@ -119,6 +119,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         for model in MODELS:
             self.pages.addWidget(self.mice[model])
         self.profiles_page = ProfilesPage(self)
+        self.hypershift = HyperShiftMonitor(self)
+        self.hypershift.changed.connect(self.hold_changed)
         self.macros_page = MacrosPage(self)
         self.settings_page = SettingsPage(self)
         for page in (self.profiles_page, self.macros_page, self.settings_page):
@@ -171,7 +173,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                 ('1   Choose a mouse', 'Customize works offline. Select a profile to edit it. Saved changes '
                  'take effect when the background service uses that profile.'),
                 ('2   Map a button', 'Choose Standard or HyperShift, then click a button. To use HyperShift, '
-                 'assign a Standard button to activate that layer.'),
+                 'assign a Standard button to activate that layer. With software control on, hold it to preview '
+                 'HyperShift and release it to return to your chosen layer.'),
                 ('3   Start remapping', 'Pause any other remapper. Start the service in Settings, then enable '
                  'the mouse on Status. Program rules switch profiles unless you pin one.'),
                 ('Mouse memory', 'Saving a Linux profile is separate from writing to the mouse. Review the '
@@ -522,6 +525,13 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         tab.edit(control, shifted, tab.customize.stage)
 
     # ---- service -----------------------------------------------------------------------------
+    def hold_changed(self, model, held):
+        page = self.mice[model].customize
+        page.layer.set_held(held)
+        page.refresh_layer()
+        if self.profiles_page.map_model == model:
+            self.profiles_page.refresh_map()
+
     def stop_all(self):
         # Its own request, so it never waits behind another; the toast follows the reply.
         self.service.stop_actions()

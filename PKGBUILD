@@ -7,7 +7,7 @@
 # until Gillete is rebuilt.
 pkgname=gillete
 pkgver=@VERSION@
-pkgrel=10
+pkgrel=11
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')

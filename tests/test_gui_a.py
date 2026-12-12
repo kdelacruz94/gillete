@@ -1,3 +1,4 @@
+import asyncio
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -198,6 +199,176 @@ def test_hypershift_trigger_cannot_be_edited_on_the_hypershift_layer(app, isolat
     try:
         window.edit_control(V2, 'dpi_up', True, 'default')
         assert told and 'both layers' in told[0]
+        assert store.read().revision == 1
+    finally:
+        close(window)
+
+
+def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
+    """Exercise real routed reports, socket updates and the editor without a live mouse."""
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from gillete.engine import Engine
+    from gillete.macros import KeyLedger, RecordingOutput
+    from gillete.reports import Frame
+    from gillete.runtime import Router
+    from gillete.service import Daemon, socket_path
+
+    profile = everyday()
+    held = Action('hypershift', playback='held')
+    profile.overrides[V2].normal.update(dpi_up=held, dpi_down=held)
+    profile.overrides[V3].normal['top_rear'] = Action('hypershift', playback='toggle')
+    window, store, sent = open_window(isolated, config_with(profile))
+    daemon = Daemon(store)
+    routers = {}
+    for model in MODELS:
+        engine = Engine(model, profile, KeyLedger(RecordingOutput()), stored={('ring_finger', False): held})
+        engine.on_hold_changed = daemon.holds_changed
+        daemon.sessions[model] = SimpleNamespace(ready=True, engine=engine)
+        routers[model] = Router(engine)
+
+    async def until(condition):
+        async with asyncio.timeout(2):
+            while not condition():
+                app.processEvents()
+                await asyncio.sleep(.002)
+
+    async def check():
+        path = socket_path()
+        path.parent.mkdir(mode=0o700)
+        v2, v3 = (window.mice[m].customize for m in MODELS)
+        async with await asyncio.start_unix_server(daemon.client, str(path)):
+            await routers[V2].feed(Frame('buttons', frozenset({'dpi_up'})))
+            window.show()
+            await until(lambda: v2.shifted)
+            assert v2.layer.current == 'hs' and v2.stage.shifted and not v3.shifted
+            assert daemon.status()['devices'][V2]['hypershift_held']
+            stale = daemon.status()
+            stale['devices'][V2]['hypershift_held'] = False
+            window.hypershift.service_updated(stale)
+            assert v2.shifted
+            await routers[V2].feed(Frame('buttons', frozenset({'dpi_up', 'dpi_down'})))
+            await routers[V2].feed(Frame('buttons', frozenset({'dpi_down'})))
+            await routers[V3].feed(Frame('buttons', frozenset({'ring_finger'})))
+            await until(lambda: v3.shifted)
+            assert v2.shifted and window.current_mouse().model == V2
+            await routers[V2].feed(Frame('buttons'))
+            await until(lambda: not v2.shifted)
+            assert v3.shifted
+            await routers[V3].engine.cancel()
+            await until(lambda: not v3.shifted)
+            await routers[V3].feed(Frame('buttons'))
+            await routers[V3].feed(Frame('buttons', frozenset({'top_rear'})))
+            await routers[V3].feed(Frame('buttons'))
+            assert routers[V3].engine.shifted and not daemon.held_models()
+            await routers[V2].feed(Frame('buttons', frozenset({'dpi_up'})))
+            await until(lambda: v2.shifted)
+            assert not v3.shifted
+            window.hide()
+            await until(lambda: not daemon.hold_watchers)
+            assert not v2.shifted
+            window.show()
+            await until(lambda: v2.shifted)
+            window.hypershift.service_updated(None)
+            await until(lambda: not daemon.hold_watchers)
+            assert not v2.shifted
+            window.hypershift.service_updated(daemon.status())
+            await until(lambda: v2.shifted)
+            daemon.shutdown.set()
+            daemon.holds_changed()
+            await until(lambda: not v2.shifted and not daemon.hold_watchers)
+            assert not sent and store.read().revision == 1
+
+    try:
+        with TemporaryDirectory() as runtime:  # Keep the Unix socket path short.
+            monkeypatch.setenv('XDG_RUNTIME_DIR', runtime)
+            asyncio.run(check())
+    finally:
+        close(window)
+
+
+@pytest.mark.parametrize('pictures', [True, False])
+def test_hold_keeps_search_focus_and_edit_target_across_release(app, isolated, monkeypatch, pictures):
+    profile = everyday()
+    profile.overrides[V2].shifted['side_1'] = KEY('F8')
+    images = None if pictures else DeviceImages(override=isolated, cache=isolated)
+    window, store, _ = open_window(isolated, config_with(profile), images=images)
+    page = window.mice[V2].customize
+
+    def answer(dialog):
+        assert 'Side 1 · HyperShift' in dialog.windowTitle()
+        window.hypershift.clear()
+        assert not page.shifted and 'Standard' in page.match_hint.text()
+        dialog.action = KEY('F11')
+        return dialog.DialogCode.Accepted
+    monkeypatch.setattr(ActionDialog, 'exec', answer)
+    try:
+        window.resize(1000, 675)
+        shown(window)
+        page.find_button()
+        page.search.setText('side 1')
+        # Opening the list first resizes the stage, then Qt centers its new frame.
+        app.processEvents()
+        app.processEvents()
+        item = page.list.currentItem()
+        position = page.stage.mapToGlobal(QPointF())
+        window.hypershift.update_held({V2})
+        app.processEvents()
+        app.processEvents()
+        assert page.search.hasFocus() and page.list.currentItem() is item
+        assert 'held' in page.list.headerItem().text(2) and 'HyperShift' in page.match_hint.text()
+        if pictures:
+            assert page.stage.labels['side_1'].value == 'F8'
+            assert page.stage.mapToGlobal(QPointF()) == position
+        QTest.keyClick(page.search, Qt.Key.Key_Return)
+        saved = store.read().profiles['default'].overrides[V2]
+        assert saved.normal['side_1'] == KEY('LEFTCTRL', 'W') and saved.shifted['side_1'] == KEY('F11')
+        assert not page.shifted and page.search.text() == 'side 1'
+    finally:
+        close(window)
+
+
+def test_hold_restores_manual_layers_and_never_pins_a_preview_on_navigation(app, isolated, monkeypatch):
+    window, store, _ = open_window(isolated, config_with(everyday(), Profile('work', 'Work')))
+    opened = []
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: opened.append(dialog.windowTitle()) or 0)
+    try:
+        window.mice[V3].customize.set_layer(True)
+        window.show_tab('profiles')
+        page = window.profiles_page
+        page.selected = 'work'
+        page.refresh()
+        window.hypershift.update_held({V2})
+        assert page.map_shifted and page.side.shifted and page.selected == 'work'
+        page.map_mouse.select(V3, emit=True)
+        assert not page.map_shifted
+        page.map_mouse.select(V2, emit=True)
+        page.side.picked.emit('side_2')
+        assert opened == ['Side 2 · HyperShift · Work · Naga V2']
+        window.hypershift.update_held({V3})
+        assert not window.mice[V2].customize.shifted and not page.map_shifted
+        window.hypershift.clear()
+        assert window.mice[V3].customize.shifted
+        assert window.mice[V2].profile_id() == 'work' and store.read().revision == 1
+    finally:
+        close(window)
+
+
+def test_classic_held_layer_tracks_the_selected_mouse(app, isolated):
+    store = ProfileStore(isolated / 'profiles.json')
+    store.save(config_with(everyday()), expected_revision=0)
+    window = MainWindow(store)
+    window.service.timer.stop()
+    try:
+        selector = window.control_selector
+        window.hypershift.update_held({V2})
+        assert selector.layer.currentData() and window.mapping.currentColumn() == 2
+        window.model.setCurrentIndex(1)
+        assert not selector.layer.currentData() and window.mapping.currentColumn() == 1
+        selector.layer.setCurrentIndex(1)
+        window.hypershift.update_held({V3})
+        window.hypershift.clear()
+        assert selector.layer.currentData() and window.mapping.currentColumn() == 1
         assert store.read().revision == 1
     finally:
         close(window)

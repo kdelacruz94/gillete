@@ -92,6 +92,11 @@ Customize, Profiles or Macros. **Stop all** stops running macros and repeats.
   indicated layer and **Esc** clears the search. **Alt+L** focuses the list.
   **Shift+F10** opens a button's menu. Removing an override reveals its inherited
   assignment. Use **Undo** to restore the previous mapping.
+- With software control active, hold the mouse's **HyperShift** button to preview
+  the second layer in Customize, the Profiles map or the classic editor. Release
+  it to return to your previous layer. An edit opened during the hold stays on
+  that layer even after release. The preview follows each mouse independently
+  and leaves your selected profile alone. Toggle assignments don't trigger it.
 - **Performance** shows live DPI while Gillete controls the mouse. Select a stage,
   apply an exact DPI, edit the stages and polling rate or restore DPI on reconnect.
   When software control is off, read the mouse directly and open **Edit DPI and polling**.

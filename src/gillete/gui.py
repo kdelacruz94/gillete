@@ -9,7 +9,7 @@ import shlex
 import sys
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
@@ -30,7 +30,7 @@ from .profile_transfer import duplicate as duplicate_profile, export_document, p
 from .examples import example_profiles
 from .gui_recording import RecordingDialog
 from .gui_hardware import HardwareJob, HardwarePanel
-from .gui_service import ServicePanel
+from .gui_service import HyperShiftMonitor, ServicePanel
 from .gui_controls import ControlSelector
 from .gui_applications import ApplicationPicker
 from .gui_rule_preview import RulePreviewDialog
@@ -598,6 +598,9 @@ class MainWindow(TrayMenu, QMainWindow):
         self.hardware.create_profile_requested.connect(self.create_profile_from_mouse)
         tabs.addTab(self.hardware, "Mouse memory & settings")
         self.service = ServicePanel(self.store, self)
+        self.hypershift = HyperShiftMonitor(self)
+        self.hypershift.changed.connect(self.hold_changed)
+        self.before_hold = None
         self.service.updated.connect(self.service_status)
         self.service.command_finished.connect(self.service_command_finished)
         tabs.addTab(self.service, 'Software control')
@@ -740,6 +743,7 @@ class MainWindow(TrayMenu, QMainWindow):
     def refresh(self):
         if not self.profile.currentData():
             return
+        self.end_preview()
         model = self.model.currentData()
         profile = self.current()
         snapshot = self.hardware.snapshot
@@ -780,6 +784,8 @@ class MainWindow(TrayMenu, QMainWindow):
         self.mapping.blockSignals(False)
         self.mapping.resizeRowsToContents()
         self.mapping_selected(selected_row, selected_column, -1, -1)
+        if model in self.hypershift.held:
+            self.hold_changed(model, True)
         shared = self.scope.currentData() == 'common'
         self.mapping_scope.setText('Editing shared mappings. Each cell shows the effective action and its source. '
                                   'A mouse-specific override takes priority over a shared edit.' if shared else
@@ -787,6 +793,28 @@ class MainWindow(TrayMenu, QMainWindow):
         self.other_mouse.setVisible(any(m != model for m, _ in self.mapping_rows))
         pinned = self.config.pinned.get(model)
         self.mode_label.setText("Pinned: " + self.config.profiles[pinned].name if pinned else "Automatic (saved preference)")
+
+    def hold_changed(self, model, held):
+        if model != self.model.currentData():
+            return
+        if not held:
+            self.end_preview()
+        elif self.before_hold is None:
+            self.before_hold = self.mapping.currentColumn(), self.control_selector.layer.currentIndex()
+            self.mapping.horizontalHeaderItem(2).setText('HyperShift · held')
+            self.preview_column(2, 1)
+
+    def end_preview(self):
+        if self.before_hold is not None:
+            self.mapping.horizontalHeaderItem(2).setText('HyperShift')
+            self.preview_column(*self.before_hold)
+            self.before_hold = None
+
+    def preview_column(self, column, layer):
+        # No selection callbacks, scrolling the control panel or opening an editor.
+        with QSignalBlocker(self.mapping):
+            self.mapping.setCurrentCell(self.mapping.currentRow(), column)
+        self.control_selector.layer.setCurrentIndex(layer)
 
     def edit_selected_control(self, control, shifted):
         row = MODEL_CONTROLS[self.model.currentData()].index(control)

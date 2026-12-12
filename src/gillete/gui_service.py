@@ -2,20 +2,90 @@
 
 import asyncio
 from dataclasses import dataclass
+import json
 import subprocess
 import sys
 
-from PySide6.QtCore import QProcess, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QProcess, QTimer, Qt, Signal
+from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
 from .gui_hardware import HardwareJob
 from .model import MODELS
 from .profiles import default_path
-from .service import request
+from .service import request, socket_path
 from .profile_selection import Selection, select as select_profile
 
 
 SERVICE_UNIT = 'gillete.service'
+
+
+class HyperShiftMonitor(QObject):
+    """Watch only while the editor is visible, including when opened mid-hold."""
+    changed = Signal(str, bool)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.held = set()
+        self.socket = QLocalSocket(self)
+        self.socket.setReadBufferSize(4096)
+        self.socket.connected.connect(self.subscribe)
+        self.socket.readyRead.connect(self.read_state)
+        self.socket.disconnected.connect(self.clear)
+        window.installEventFilter(self)
+        window.service.updated.connect(self.service_updated)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Show:
+            self.watch()
+        elif event.type() == QEvent.Type.Hide:
+            self.stop()
+        return False
+
+    def service_updated(self, status):
+        # The regular status poll can reconnect us after a service restart.
+        # Never replay its older snapshot over a newer press or release.
+        if status is None:
+            self.stop()
+        elif self.parent().isVisible() and 'hypershift_held' in status['devices'][MODELS[0]]:
+            self.watch()
+
+    def watch(self):
+        if self.socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+            self.socket.connectToServer(str(socket_path()))
+
+    def subscribe(self):
+        request = {'command': 'watch-hypershift', 'config_path': str(self.parent().store.path.resolve())}
+        self.socket.write((json.dumps(request) + '\n').encode())
+
+    def read_state(self):
+        latest = None
+        while self.socket.canReadLine():
+            try:
+                reply = json.loads(bytes(self.socket.readLine()))
+                models = reply.get('result') if isinstance(reply, dict) and reply.get('ok') else None
+                if not isinstance(models, list) or any(model not in MODELS for model in models):
+                    return self.stop()
+                latest = set(models)
+            except (ValueError, RecursionError):
+                return self.stop()
+        if self.socket.bytesAvailable() >= self.socket.readBufferSize():
+            return self.stop()
+        if latest is not None:
+            self.update_held(latest)
+
+    def update_held(self, models):
+        changed = self.held ^ models
+        self.held = models
+        for model in changed:
+            self.changed.emit(model, model in models)
+
+    def clear(self):
+        self.update_held(set())
+
+    def stop(self):
+        self.socket.abort()
+        self.clear()
 
 
 def user_systemctl(*arguments):

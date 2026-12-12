@@ -205,6 +205,7 @@ class DeviceSession:
         self.snapshot_cache = None
         self.dpi_target = None
         self.dpi_changed = None
+        self.on_hold_changed = None
         # Profile switches this session's buttons admitted; the daemon owns them.
         self.pins = set()
         from .control_trace import ControlTrace
@@ -630,6 +631,7 @@ class DeviceSession:
                                  select_profile=lambda target: self.enqueue('profile', target),
                                  input_boundary=self.capture_pending)
             self.engine.macros.on_error = self.macro_failed
+            self.engine.on_hold_changed = self.on_hold_changed
             self.preflight = self.coordinator.prepared
             self.validate_profiles(self.preflight)
             if not self.coordinator.available:
@@ -710,6 +712,8 @@ class DeviceSession:
                 logger.exception('%s: session failed', model)
         finally:
             self.ready = False
+            if self.on_hold_changed:
+                self.on_hold_changed()
             self.stop_requested.set()
             for fd in self.fds:
                 loop.remove_reader(fd)

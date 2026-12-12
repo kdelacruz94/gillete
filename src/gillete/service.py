@@ -128,6 +128,7 @@ class Daemon:
         if prepared is not None:
             self.apply_startup(prepared)
         self.sessions = {}
+        self.hold_watchers: set[asyncio.Event] = set()
         self.tasks = {}
         self.errors = {}
         self.retry_at = {}
@@ -316,8 +317,43 @@ class Daemon:
             self.config_token, self.config_digest = None, hashlib.sha256(encoded).hexdigest()
             self.config_error = ''
 
+    def held_models(self):
+        """Only momentary HyperShift, independent of any toggled layer."""
+        return [model for model, session in self.sessions.items()
+                if session.ready and getattr(session.engine, 'shift_holders', None)]
+
+    def holds_changed(self):
+        # Called from input handling. Each viewer reads the latest state on
+        # its own task, so a slow editor can never hold up a button release.
+        for changed in self.hold_watchers:
+            changed.set()
+
+    async def watch_holds(self, reader, writer):
+        """Send a snapshot on connection and on changes, until either end closes."""
+        changed = asyncio.Event()
+        self.hold_watchers.add(changed)
+        closed = asyncio.create_task(reader.read(1))
+        closed.add_done_callback(lambda _: changed.set())
+        previous = None
+        try:
+            while not self.shutdown.is_set() and not closed.done():
+                changed.clear()
+                held = self.held_models()
+                if held != previous:
+                    writer.write((json.dumps({'ok': True, 'result': held}) + '\n').encode())
+                    await asyncio.wait_for(writer.drain(), 3)
+                    previous = held
+                await changed.wait()
+        except OSError:
+            pass
+        finally:
+            self.hold_watchers.discard(changed)
+            closed.cancel()
+            await asyncio.gather(closed, return_exceptions=True)
+
     def status(self):
         now = time.monotonic()
+        held = self.held_models()
         config, emergency = self.coordinator.config, self.emergency is not None
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
@@ -345,6 +381,7 @@ class Daemon:
                 'owned_leases': sorted(str(s.lease.path) for m, s in self.sessions.items()
                                        if getattr(s, 'lease', None) and not (m in self.tasks and self.tasks[m].done())),
                 'devices': {model: {'requested': model in self.requested,
+                                    'hypershift_held': model in held,
                                     'active': bool(self.sessions.get(model) and self.sessions[model].ready
                                                    and not (model in self.tasks and self.tasks[model].done())),
                                     'profile': (self.sessions[model].engine.profile.id
@@ -636,7 +673,12 @@ class Daemon:
                 line = await asyncio.wait_for(reader.readline(), 3)
                 if len(line) > 16384:
                     raise ValueError('Service request is too large')
-                result = {'ok': True, 'result': await self.command(json.loads(line))}
+                data = json.loads(line)
+                if isinstance(data, dict) and data.get('command') == 'watch-hypershift':
+                    self.check_request(data)
+                    await self.watch_holds(reader, writer)
+                    return
+                result = {'ok': True, 'result': await self.command(data)}
             except Exception as error:
                 result = {'ok': False, 'error': str(error)}
             try:
@@ -830,6 +872,7 @@ class Daemon:
             session.snapshot_cache = self.snapshots
             session.dpi_target = lambda model=model: self.preferences.restore_target(model)
             session.dpi_changed = lambda pair, model=model: self.remember_dpi(model, pair)
+            session.on_hold_changed = self.holds_changed
             self.sessions[model] = session
             self.tasks[model] = asyncio.create_task(session.run())
             log = logger.debug if model in self.last_retry_log else logger.info
@@ -1126,6 +1169,7 @@ class Daemon:
             raise
         finally:
             self.shutdown.set()
+            self.holds_changed()
             if server:
                 server.close()
                 await server.wait_closed()

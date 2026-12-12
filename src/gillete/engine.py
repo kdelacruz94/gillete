@@ -36,6 +36,7 @@ class Engine:
         self.pressed: dict[str, Press] = {}
         self.disarmed: set[str] = set()
         self.shift_holders: set[str] = set()
+        self.on_hold_changed: Callable[[], None] | None = None
         self.shift_latched = False
         self.generation = 0
         self.instance = f"device:{id(self)}"
@@ -92,6 +93,8 @@ class Engine:
                 self.shift_latched = not self.shift_latched
             else:
                 self.shift_holders.add(control)
+                if len(self.shift_holders) == 1 and self.on_hold_changed:
+                    self.on_hold_changed()
         elif action.kind == "profile":
             if self.select_profile is None:
                 raise RuntimeError("No profile-switch adapter attached")
@@ -109,7 +112,10 @@ class Engine:
         press = self.pressed.pop(control, None)
         if press is None:
             return False
-        self.shift_holders.discard(control)
+        if control in self.shift_holders:
+            self.shift_holders.remove(control)
+            if not self.shift_holders and self.on_hold_changed:
+                self.on_hold_changed()
         if press.action.kind == "keys":
             self.ledger.release(press.owner)
         elif press.action.kind in {"macro", "turbo"} and press.action.playback == "held":
@@ -148,7 +154,10 @@ class Engine:
             except ReleaseFailed as error:
                 failed.extend(error.codes)
                 cause = cause or error.cause
-        self.shift_holders.clear()
+        if self.shift_holders:
+            self.shift_holders.clear()
+            if self.on_hold_changed:
+                self.on_hold_changed()
         self.shift_latched = False
         # Capture already-buffered physical reports using the old generation.
         # There is no await between this boundary and publishing the new one.

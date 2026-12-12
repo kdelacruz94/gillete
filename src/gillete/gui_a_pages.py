@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboB
                                QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                                QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .gui_a_parts import Choice, ElidedLabel, card, push, restyle, text
+from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, push, restyle, text
 from .gui_applications import ApplicationPicker
 from .gui_profile_transfer import ImportPreview
 from .gui_photo import PhotoStage
@@ -181,7 +181,6 @@ class ProfilesPage(QWidget):
         self.selected = None
         self.loaded_rules = list(window.config.rules)  # The rules the table was last loaded with or saved.
         self.map_model = MODELS[0]
-        self.map_shifted = False
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         inner = QWidget()
@@ -293,7 +292,7 @@ class ProfilesPage(QWidget):
         self.map_mouse = Choice([(m, SHORT_MODEL[m]) for m in MODELS], kind='seg')
         self.map_mouse.changed.connect(self.set_map_model)
         top.addWidget(self.map_mouse)
-        self.map_layer = Choice([('std', 'Standard'), ('hs', 'HyperShift')], kind='seg')
+        self.map_layer = LayerChoice()
         self.map_layer.changed.connect(lambda key: self.set_map_layer(key == 'hs'))
         top.addWidget(self.map_layer)
         preview_layout.addLayout(top)
@@ -447,13 +446,18 @@ class ProfilesPage(QWidget):
         self.map_model = model
         self.refresh_map()
 
+    @property
+    def map_shifted(self):
+        return self.map_layer.shifted
+
     def set_map_layer(self, shifted):
-        self.map_shifted = shifted
+        self.map_layer.choose(shifted)
         self.refresh_map()
 
     def refresh_map(self):
         profile = self.window.config.profiles.get(self.selected)
         model, images = self.map_model, self.window.images
+        self.map_layer.set_held(model in self.window.hypershift.held)
         pictures = profile is not None and images.available(model)
         self.pic.setVisible(pictures)
         self.missing.setVisible(not pictures)
@@ -473,7 +477,8 @@ class ProfilesPage(QWidget):
             self.underside.setText(f'Underside · {NAMES[underside]}: {labels[underside].value}')
         restyle(self.pic, hs=self.map_shifted)
         self.hs_line.setVisible(self.map_shifted)
-        self.hs_line.setText(hypershift_line(profile, model, self.window.stored(model)))
+        self.hs_line.setText(self.map_layer.hold_hint() if self.map_layer.held else
+                             hypershift_line(profile, model, self.window.stored(model)))
 
     def jump(self, control):
         self.window.jump_to(self.map_model, control, self.map_shifted, self.selected)
@@ -757,7 +762,7 @@ class MacrosPage(QWidget):
     def start_from(self, tab):
         self.mouse.setCurrentIndex(self.mouse.findData(tab.model))
         self.profile.setCurrentIndex(self.profile.findData(tab.profile_id()))
-        self.layer.setCurrentIndex(int(tab.customize.shifted))
+        self.layer.setCurrentIndex(int(tab.customize.layer.manual_shifted))
         self.button.setCurrentIndex(0)
 
     def load_buttons(self):

@@ -144,6 +144,33 @@ class Choice(QWidget):
             self.changed.emit(key)
 
 
+class LayerChoice(Choice):
+    """Keep the user's layer choice independent of a momentary preview."""
+    def __init__(self):
+        super().__init__([('std', 'Standard'), ('hs', 'HyperShift')], kind='seg')
+        self.manual_shifted = False
+        self.held = False
+        self.buttons['hs'].setToolTip('Hold the HyperShift button on this mouse to preview this layer.')
+
+    @property
+    def shifted(self):
+        return self.held or self.manual_shifted
+
+    def choose(self, shifted):
+        # Opening a button from the profile map during a hold is temporary too.
+        if not self.held:
+            self.manual_shifted = shifted
+        self.select('hs' if self.shifted else 'std')
+
+    def set_held(self, held):
+        self.held = held
+        self.select('hs' if self.shifted else 'std')
+        self.buttons['std'].setToolTip('Release HyperShift to change layers.' if held else '')
+
+    def hold_hint(self):
+        return 'HyperShift held' if self.manual_shifted else 'HyperShift held · Release to return to Standard'
+
+
 class Toast(QFrame):
     """A short message near the bottom of the window, optionally with Undo."""
 

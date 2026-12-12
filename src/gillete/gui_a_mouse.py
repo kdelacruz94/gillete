@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHea
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .gui_a_dpi import DpiCard
-from .gui_a_parts import Choice, ElidedLabel, card, host, push, restyle, text
+from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, host, push, restyle, text
 from .gui_a_style import FROM_MOUSE, HYPERSHIFT, MUTED
 from .gui_photo import PhotoStage
 from .mapping_labels import LAYER_NAMES, explicit, hypershift_line
@@ -55,6 +55,13 @@ class ButtonList(QTreeWidget):
     def current_control(self):
         item = self.currentItem()
         return item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+
+    def preview_hypershift(self, held, hint):
+        self.headerItem().setText(2, 'HS · held' if held else 'HyperShift')
+        self.headerItem().setToolTip(2, hint if held else 'HyperShift')
+        tint = QBrush(QColor('#3a3021')) if held else QBrush()
+        for item in self.rows.values():
+            item.setBackground(2, tint)
 
     def fill(self, model, labels):
         current = self.current_control()
@@ -145,7 +152,6 @@ class CustomizePage(QWidget):
         super().__init__()
         self.tab = tab
         self.view = 'side'
-        self.shifted = False
         self.show_list = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 0, 16, 0)
@@ -225,16 +231,23 @@ class CustomizePage(QWidget):
         thumbs.addSpacing(18)
         center.addSpacing(15)
         center.addLayout(thumbs)
-        self.layer = Choice([('std', 'Standard'), ('hs', 'HyperShift')], kind='seg')
+        self.layer = LayerChoice()
         self.layer.changed.connect(lambda key: self.set_layer(key == 'hs'))
         thumbs.addWidget(self.layer)
         thumbs.addStretch(1)
         self.hs_line = text(wrap=True)
         self.hs_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hs_line.setProperty('hsline', True)
+        # A hold must not move the hotspot under the pointer.
+        policy = self.hs_line.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.hs_line.setSizePolicy(policy)
         center.addSpacing(6)
         center.addWidget(self.hs_line)
         self.legend = text(rich=True, muted=True, small=True, wrap=True)
+        # The longer Standard legend wraps at compact widths. Keep room for
+        # both lines on either layer so the mouse stays anchored.
+        self.legend.setMinimumHeight(2 * self.legend.fontMetrics().height())
         self.legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
         center.addSpacing(11)
         center.addWidget(self.legend)
@@ -257,10 +270,13 @@ class CustomizePage(QWidget):
         self.view = view
         self.refresh()
 
+    @property
+    def shifted(self):
+        return self.layer.shifted
+
     def set_layer(self, shifted):
-        self.shifted = shifted
-        self.layer.select('hs' if shifted else 'std')
-        self.refresh()
+        self.layer.choose(shifted)
+        self.refresh_layer()
 
     def toggle_list(self):
         self.show_list = not self.show_list
@@ -306,7 +322,7 @@ class CustomizePage(QWidget):
         listed = self.show_list and pictures
         # Reserve the page margins and picture frame even before Qt lays out the list.
         width = max(400, self.width() - 48 - (self.list_panel.width() + self.layout().spacing() if listed else 0))
-        height = max(210, self.height() - 204 - (24 if self.shifted else 0))
+        height = max(210, self.height() - 228)
         if view == 'side':
             label_width = min(width // 4, 215 if width >= 1100 else 180 if width >= 860 else 150)
             gap = 30 if width >= 720 else 14
@@ -359,10 +375,18 @@ class CustomizePage(QWidget):
         self.center.setVisible(pictures)
         tab.list_toggle.setVisible(pictures and tab.subtabs.current == 'cust')
         tab.list_toggle.setText('Hide list' if self.show_list else 'Button list   Ctrl+F')
-        hs = 'hs' if self.shifted else 'std'
-        self.layer.select(hs)
-        if not pictures:
+        self.refresh_layer(labels)
+
+    def refresh_layer(self, labels=None):
+        """Swap the displayed actions without rebuilding the list or moving focus."""
+        tab = self.tab
+        model, profile = tab.model, tab.profile()
+        self.list.preview_hypershift(self.layer.held, self.layer.hold_hint())
+        self.preview_match()
+        if profile is None or not tab.window.images.available(model):
             return
+        if labels is None:
+            labels = tab.window.labels(profile, model)
         index = int(self.shifted)
         current = {control: pair[index] for control, pair in labels.items()}
         self.stage.set_content(model, self.view, tab.window.images.image(model, self.view), current,
@@ -381,7 +405,8 @@ class CustomizePage(QWidget):
             button.setChecked(view == self.view)
         restyle(self.pic, hs=self.shifted)
         self.hs_line.setVisible(self.shifted)
-        self.hs_line.setText(hypershift_line(profile, model, tab.window.stored(model)))
+        self.hs_line.setText(self.layer.hold_hint() if self.layer.held or not self.shifted else
+                             hypershift_line(profile, model, tab.window.stored(model)))
         self.explain(self.stage.hover)
 
     def selected_layer(self, column):
