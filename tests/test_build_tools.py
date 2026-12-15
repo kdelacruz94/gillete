@@ -81,6 +81,12 @@ def test_the_recipe_takes_its_version_from_pyproject_and_never_names_the_wheel_b
     assert build_arch.project_version(ROOT) == tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
 
 
+def test_source_distribution_includes_the_executable_hook_used_by_test_repo_gate():
+    hook = '.githooks/pre-commit'
+    assert f'include {hook}' in (ROOT / 'MANIFEST.in').read_text().splitlines()
+    assert os.access(ROOT / hook, os.X_OK)
+
+
 def test_the_version_is_written_only_in_pyproject():
     version = build_arch.project_version(ROOT)
     literal = re.compile(rf'(?<![\w.]){re.escape(version)}(?![\w.])')
