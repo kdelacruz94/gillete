@@ -35,6 +35,17 @@ build_arch = load_tool('build_arch')
 check_package = load_tool('check_package')
 
 
+def test_isolated_package_tests_cannot_inherit_a_live_systemd_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setenv('GILLETE_SYSTEMD_TESTS', '1')
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/unused')
+    monkeypatch.setenv('XDG_RUNTIME_DIR', '/unused')
+    env = check_package.package_environment(tmp_path, tmp_path / 'site-packages')
+    leaked = {'GILLETE_SYSTEMD_TESTS', 'DBUS_SESSION_BUS_ADDRESS'}.intersection(env)
+    assert not leaked
+    assert Path(env['XDG_RUNTIME_DIR']) == tmp_path / 'runtime'
+    assert os.environ['GILLETE_SYSTEMD_TESTS'] == '1'
+
+
 def depends_of(recipe):
     line = next(line for line in recipe.splitlines() if line.startswith('depends=('))
     return line.removeprefix('depends=(').removesuffix(')').replace("'", '').split()

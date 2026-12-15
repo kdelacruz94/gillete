@@ -67,6 +67,21 @@ def check_python_bound(pkginfo, site):
         raise SystemExit(f'.PKGINFO lacks the bounded python dependency: {", ".join(missing)}')
 
 
+def package_environment(stage, site):
+    """Keep the live systemd lifecycle test in the desktop suite, outside this isolated runtime."""
+    runtime = stage / 'runtime'
+    runtime.mkdir(mode=0o700)
+    (stage / 'home').mkdir()
+    environment = {**os.environ, 'PYTHONPATH': str(site), 'QT_QPA_PLATFORM': 'offscreen',
+                   'XDG_RUNTIME_DIR': str(runtime), 'HOME': str(stage / 'home'),
+                   'XDG_CONFIG_HOME': str(stage / 'config'), 'XDG_STATE_HOME': str(stage / 'state'),
+                   'XDG_CACHE_HOME': str(stage / 'cache'), 'GILLETE_DOWNLOAD_IMAGES': '0'}
+    for name in ('DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'WAYLAND_DISPLAY', 'DISPLAY',
+                 'GILLETE_DEVICE_IMAGES', 'GILLETE_LAYOUT', 'GILLETE_SYSTEMD_TESTS'):
+        environment.pop(name, None)
+    return environment
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']
@@ -118,16 +133,7 @@ def main():
         sites = list(stage.glob('usr/lib/python*/site-packages'))
         assert len(sites) == 1
         check_python_bound((stage / '.PKGINFO').read_text(), sites[0])
-        runtime = stage / 'runtime'
-        runtime.mkdir(mode=0o700)
-        (stage / 'home').mkdir()
-        environment = {**os.environ, 'PYTHONPATH': str(sites[0]), 'QT_QPA_PLATFORM': 'offscreen',
-                       'XDG_RUNTIME_DIR': str(runtime), 'HOME': str(stage / 'home'),
-                       'XDG_CONFIG_HOME': str(stage / 'config'), 'XDG_STATE_HOME': str(stage / 'state'),
-                       'XDG_CACHE_HOME': str(stage / 'cache'), 'GILLETE_DOWNLOAD_IMAGES': '0'}
-        for name in ('DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'WAYLAND_DISPLAY', 'DISPLAY',
-                     'GILLETE_DEVICE_IMAGES', 'GILLETE_LAYOUT'):
-            environment.pop(name, None)
+        environment = package_environment(stage, sites[0])
         run(['bsdtar', '-xf', str(source), '-C', str(stage)])
         source_root = stage / f'gillete-{version}'
         # Exercise the public byte fixtures from the shipped source, with its

@@ -123,9 +123,11 @@ def test_offline_missing_profile_or_insecure_runtime_directory_cannot_mutate_pre
     before = saved.path.read_bytes()
     with pytest.raises(ConfigurationError, match='no longer exists'):
         asyncio.run(selection.select(saved, MODELS[1], 'deleted', path=tmp_path / 'private/control.sock'))
-    (tmp_path / 'public').mkdir(mode=0o755)
+    public = tmp_path / 'public'
+    public.mkdir()
+    public.chmod(0o755)  # mkdir's mode is filtered by the launching shell's umask.
     with pytest.raises(PermissionError):
-        asyncio.run(selection.select(saved, MODELS[1], 'work', path=tmp_path / 'public/control.sock'))
+        asyncio.run(selection.select(saved, MODELS[1], 'work', path=public / 'control.sock'))
     assert saved.path.read_bytes() == before
 
 

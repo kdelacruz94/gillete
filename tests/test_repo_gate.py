@@ -5,8 +5,8 @@ publishes a login name and a machine layout, and a workflow action referenced
 by a tag runs whatever that tag points at on the day. Both are refused here,
 so CI holds them and no reviewer has to remember to look.
 
-The pre-commit hook runs this suite with Git's own repository exported in the
-environment. The last two tests hold that none of it reaches a test.
+The pre-commit hook can inherit Git's own repository, a desktop display
+override and restrictive file permissions. Exercise that context in a child.
 """
 
 import importlib.util
@@ -122,22 +122,27 @@ def test_a_missing_or_doubled_ruff_pin_is_refused(tmp_path):
             check.ruff_pin(requirements)
 
 
-def test_a_test_sees_no_git_variable():
+def test_the_suite_uses_offscreen_qt_and_no_inherited_git_variables():
     assert conftest.inherited_git_variables(os.environ) == []
+    assert os.environ['QT_QPA_PLATFORM'] == 'offscreen'
 
 
-def test_a_hook_environment_does_not_reach_the_suite(tmp_path):
+def test_the_suite_is_isolated_from_the_launching_shell(tmp_path):
     # What Git exports to a pre-commit hook, pointed at a decoy.
     hook = {
         **os.environ,
         'GIT_DIR': str(tmp_path / 'decoy.git'),
         'GIT_INDEX_FILE': str(tmp_path / 'decoy.index'),
         'GIT_WORK_TREE': str(tmp_path),
+        'QT_QPA_PLATFORM': 'wayland',
     }
-    inner = f'{Path(__file__).name}::test_a_test_sees_no_git_variable'
+    inner = f'{Path(__file__).name}::test_the_suite_uses_offscreen_qt_and_no_inherited_git_variables'
+    # Verify the deliberately insecure directory even under a private umask.
+    permissions = ('test_profile_selection.py::'
+                   'test_offline_missing_profile_or_insecure_runtime_directory_cannot_mutate_preferences')
     done = subprocess.run(
-        [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', inner],
-        cwd=Path(__file__).parent, env=hook, capture_output=True, text=True, check=False,
+        [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', inner, permissions],
+        cwd=Path(__file__).parent, env=hook, umask=0o077, capture_output=True, text=True, check=False,
     )
     assert done.returncode == 0, done.stdout[-2000:]
 
