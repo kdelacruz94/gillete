@@ -7,7 +7,7 @@ raw bytes. They are never guessed or replaced with factory defaults.
 
 from .compile_onboard import CONTROL_IDS, MEDIA, MODIFIERS, MOUSE, SoftwareOnly, USAGES, encode_action
 from .hypershift import resolve_action
-from .model import Action, MODEL_CONTROLS, MODELS
+from .model import Action, MODEL_CONTROLS, MODELS, distinct_keys
 from .onboard import Location
 
 
@@ -27,7 +27,7 @@ def decode(function: bytes, model: str) -> Action | None:
         key = next((key for key, usage in USAGES.items() if usage == function[3]), None)
         if key is not None and (not function[2] or key not in MODIFIERS):
             keys = tuple(name for name, bit in MODIFIERS.items() if function[2] & (1 << bit)) + (key,)
-            if len(set(keys)) == len(keys):
+            if distinct_keys(keys):
                 candidates.append(Action('keys', keys=keys))
         normalized = b'\x02\x02' + function[2:]
     for candidate in candidates:

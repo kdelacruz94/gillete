@@ -1,6 +1,6 @@
 """User-facing shortcut notation; commas separate chords, + joins held keys."""
 
-from .model import ConfigurationError, key_code
+from .model import ConfigurationError, distinct_keys, key_code
 
 ALIASES = {"ctrl": "KEY_LEFTCTRL", "control": "KEY_LEFTCTRL", "alt": "KEY_LEFTALT",
            "shift": "KEY_LEFTSHIFT", "super": "KEY_LEFTMETA", "meta": "KEY_LEFTMETA",
@@ -28,7 +28,7 @@ def parse_key(text: str) -> str:
 
 def parse_chord(text: str) -> tuple[str, ...]:
     keys = tuple(parse_key(k) for k in text.split("+"))
-    if not keys or len(set(keys)) != len(keys):
+    if not keys or not distinct_keys(keys):
         raise ConfigurationError("A chord needs distinct keys")
     return keys
 

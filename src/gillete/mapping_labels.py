@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from .hypershift import availability
 from .mapping_view import MODEL_NAMES, view as mapping_view
-from .model import Action, Layers, MODEL_CONTROLS, MODELS
+from .model import Action, Layers, MODEL_CONTROLS, MODELS, key_code
 from .photo_layout import NAMES, SHORT_MODEL
 from .shortcuts import describe
 
@@ -147,10 +147,10 @@ def macro_summary(action: Action) -> str:
     chords, held, chord = [], set(), []
     for step in action.steps:
         if step.kind == 'down':
-            held.add(step.key)
+            held.add(key_code(step.key))
             chord.append(friendly_key(step.key))
         elif step.kind == 'up':
-            held.discard(step.key)
+            held.discard(key_code(step.key))
             if not held and chord:
                 chords.append('+'.join(chord))
                 chord = []

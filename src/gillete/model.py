@@ -78,6 +78,11 @@ def key_code(name: str) -> int:
     return value
 
 
+def distinct_keys(keys: tuple[str, ...]) -> bool:
+    """Playback sends numeric events. Linux can give one event several names."""
+    return len({key_code(key) for key in keys}) == len(keys)
+
+
 def object_fields(data: Any, allowed: set[str], context: str) -> dict:
     if not isinstance(data, dict) or set(data) - allowed:
         raise ConfigurationError(f"Invalid {context} fields")
@@ -139,10 +144,8 @@ class Action:
         integer(self.count, "Repeat count", 1, 1_000_000)
         integer(self.interval_ms, "Interval", 0 if self.kind == 'macro' else 1, 3_600_000)
         integer(self.press_ms, "Press duration", 1, 60_000)
-        if len(self.keys) > 32 or len(set(self.keys)) != len(self.keys):
+        if len(self.keys) > 32 or not distinct_keys(self.keys):
             raise ConfigurationError("Keys must be distinct (maximum 32)")
-        for key in self.keys:
-            key_code(key)
         if self.kind in {"keys", "turbo"} and not self.keys:
             raise ConfigurationError("A key/chord is required")
         if self.kind == "turbo" and self.press_ms >= self.interval_ms:
@@ -154,16 +157,18 @@ class Action:
         if self.kind == "macro":
             if not 1 <= len(self.steps) <= 10000:
                 raise ConfigurationError("Macros require 1..10000 steps")
-            held: set[str] = set()
+            held: set[int] = set()
             for step in self.steps:
                 if step.kind == "down":
-                    if step.key in held:
+                    code = key_code(step.key)
+                    if code in held:
                         raise ConfigurationError(f"Duplicate key-down: {step.key}")
-                    held.add(step.key)
+                    held.add(code)
                 elif step.kind == "up":
-                    if step.key not in held:
+                    code = key_code(step.key)
+                    if code not in held:
                         raise ConfigurationError(f"Unmatched key-up: {step.key}")
-                    held.remove(step.key)
+                    held.remove(code)
             if held:
                 raise ConfigurationError("A macro must release all of its keys")
         if self.kind == "profile" and (not isinstance(self.target, str) or not self.target):
