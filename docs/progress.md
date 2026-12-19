@@ -3242,13 +3242,13 @@ is known, so the owner chose a temporary Windows VM running Razer's standalone
 pairing utility (not Synapse), with the USB traffic captured so Gillete might
 pair natively later.
 
-Host prep done: the CI maintenance guard refused the update while the 14
-`actions.runner.*` services ran. With the owner's go-ahead, they were checked
-idle (no `Runner.Worker`) and stopped. Four orphaned `fm-startup-network.sh`
-test fixtures (ghrunner, about 5 h old, their lock owner and /tmp folder gone)
-were still in the `kun-agent-workspace.homeimage` runner cgroup and were
-terminated (worth reporting to the fleet: that suite leaks loops under
-KillMode=process). The guard then passed and `pacman -Syu` ran (snapper
+Host prep done: the local maintenance guard refused the update while
+self-hosted CI runner services ran. With the owner's go-ahead, they were
+checked idle (no active runner worker) and stopped. Four orphaned test
+fixture processes (runner service account, about 5 h old, their lock owner
+and /tmp folder gone) were still in a `<runner>.<host>` cgroup and were
+terminated (that test suite leaks loops under KillMode=process). The guard
+then passed and `pacman -Syu` ran (snapper
 746 pre/post) with qemu-desktop, edk2-ovmf, swtpm, spice-gtk and virt-viewer;
 `quickemu-git` came from the AUR. 1,219 tests pass on PySide6 6.12; the
 installed package still imports. The runners are enabled and start at boot.
