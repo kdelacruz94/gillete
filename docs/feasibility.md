@@ -32,7 +32,7 @@ Existing work worth consulting, without assuming it remains the desired design:
 
 - `~/Projects/terminal-config/cachyos/naga/`: input-remapper
   profiles and Hyprland focus watchers.
-- `~/Projects/AI-Brain/Fleet/reports/naga-cap-scout.md`: earlier
+- `<local-notes>/naga-cap-scout.md`: earlier
   investigation, including WoW/MapleStory context and unverified physical inputs.
 
 ## V2: protocol evidence
