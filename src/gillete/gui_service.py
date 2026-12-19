@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QObject, QProcess, QTimer, Qt, Signal
 from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
+from .battery import view as battery_view
 from .gui_hardware import HardwareJob
 from .model import MODELS
 from .profiles import default_path
@@ -191,6 +192,9 @@ class ServicePanel(QWidget):
     def update_buttons(self, status):
         self.stop_button.setEnabled(status is not None)
         self.quit_button.setEnabled(status is not None)
+        if status is None:
+            for label in self.labels.values():
+                label.setToolTip('')
 
     def start_service(self):
         # Repeated desktop/manual launches reuse the current daemon. Only an
@@ -333,7 +337,10 @@ class ServicePanel(QWidget):
                      'starting' if state['requested'] else
                      'waiting for desktop' if model in data.get('startup_pending', []) else 'disabled')
             profile = self.profile_names.get(state['profile'], state['profile'])
-            self.labels[model].setText(f"{name} · {phase}\n{state['mode'].title()}"
+            level = battery_view(model, state)
+            self.labels[model].setToolTip(level.detail)
+            self.labels[model].setText(f"{name} · {phase}" + (f" · {level.label}" if level.label else '')
+                                       + f"\n{state['mode'].title()}"
                                        + (f" · {profile}" if profile else ''))
             self.enable[model].setEnabled(not state['requested'])
             self.disable[model].setEnabled(state['requested'] or state['active'])

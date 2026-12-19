@@ -357,6 +357,9 @@ class Daemon:
         config, emergency = self.coordinator.config, self.emergency is not None
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
+        batteries = {model: session.battery.status(now) for model, session in self.sessions.items()
+                     if session.ready and getattr(session, 'battery', None) is not None
+                     and not (model in self.tasks and self.tasks[model].done())}
         return {'running': True, 'config_path': str(self.store.path.resolve()),
                 'build': build_identity(), 'pid': os.getpid(), 'started_at': self.started_at,
                 'startup_pending': sorted(self.startup_pending),
@@ -391,6 +394,7 @@ class Daemon:
                                     'mode_recovery_error': next((r['error'] for k, r in self.mode_recovery.items()
                                                                  if k[0] == model and r.get('error')), ''),
                                     'transport': routes.get(model),
+                                    'battery': batteries.get(model),
                                     'retry_in_ms': (int(max(0, self.retry_at.get(model, 0) - now) * 1000)
                                                     if model in self.requested and model not in self.sessions else 0),
                                     'retry_on_input': (model in self.requested and model not in self.sessions

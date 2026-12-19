@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 
 from .gui_review import change_filter, review_table, safe_default, size_dialog, wrapping_caption
 from . import hardware
+from .battery import percentage
 from .compile_onboard import CONTROL_IDS, describe_function
 from .device_action_support import decode_wheel_mode
 from .devices import discover
@@ -389,7 +390,7 @@ class HardwarePanel(QWidget):
                 continue
             value = bytes.fromhex(raw)
             if name == 'battery' and len(value) == 2:
-                lines.append(f'Battery: {round(value[1] * 100 / 255)}% (reported at this read)')
+                lines.append(f'Battery: {percentage(value)}% (reported at this read)')
             elif name == 'firmware' and len(value) == 2:
                 lines.append(f'Firmware: {value[0]}.{value[1]}')
             elif name == 'wheel_mode':

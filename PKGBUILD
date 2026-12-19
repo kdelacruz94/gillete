@@ -7,7 +7,7 @@
 # until Gillete is rebuilt.
 pkgname=gillete
 pkgver=@VERSION@
-pkgrel=12
+pkgrel=13
 pkgdesc='Native Naga profiles, macros and onboard programming for Linux'
 arch=('any')
 license=('custom')
@@ -27,4 +27,5 @@ package() {
     install -Dm644 packaging/70-gillete.rules "$pkgdir/usr/lib/udev/rules.d/70-gillete.rules"
     install -Dm644 packaging/org.gillete.Gillete.desktop "$pkgdir/usr/share/applications/org.gillete.Gillete.desktop"
     install -Dm644 packaging/gillete.service "$pkgdir/usr/lib/systemd/user/gillete.service"
+    install -Dm644 packaging/noctalia/gillete-battery/{plugin.toml,widget.luau} -t "$pkgdir/usr/share/gillete/noctalia/gillete-battery/"
 }

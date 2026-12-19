@@ -1980,3 +1980,30 @@ def test_enter_in_a_writable_mouse_review_never_confirms_a_write(app, isolated):
         assert not dialog.isVisible() and dialog.result() == dialog.DialogCode.Rejected
     finally:
         shiboken6.delete(dialog)
+
+
+def test_battery_levels_follow_the_service_in_both_mouse_tabs_status_and_tray(app, isolated):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        state = status()
+        state['devices'][V2]['battery'] = {'percent': 15, 'age_seconds': 90, 'stale': False}
+        state['devices'][V3]['battery'] = {'percent': 100, 'age_seconds': 720, 'stale': True}
+        window.service.status(state)
+        window.show()
+        for width in (1280, 900):
+            window.resize(width, 720)
+            app.processEvents()
+            assert window.width() == width
+            for model, value in ((V2, '15%'), (V3, '~100%')):
+                button = window.tabs.buttons[model]
+                assert value in button.text() and not button.icon().isNull()
+                assert button.width() >= button.sizeHint().width()
+                assert value in window.service.labels[model].text() and value in tray_title(window, model)
+        assert 'replace the AA' in window.mice[V2].battery_line.text()
+        assert window.mice[V2].battery_line.property('error')
+        assert '12 min ago' in window.tabs.buttons[V3].toolTip()
+        window.service.failed('service offline', True)
+        assert '%' not in window.tabs.buttons[V2].text() and '%' not in window.tabs.buttons[V3].text()
+        assert '%' not in window.service.labels[V2].toolTip()
+    finally:
+        close(window)

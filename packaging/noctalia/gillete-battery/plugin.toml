@@ -1,0 +1,12 @@
+id = "gillete/mouse-battery"
+name = "Gillete mouse batteries"
+version = "1.0.0"
+plugin_api = 43
+author = "Gillete"
+icon = "mouse"
+description = "Battery levels for the Naga V2 HyperSpeed and V3 Pro. Click to open Gillete."
+dependencies = ["gillete", "gtk-launch"]
+
+[[widget]]
+id = "levels"
+entry = "widget.luau"

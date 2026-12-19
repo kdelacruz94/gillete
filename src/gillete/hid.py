@@ -13,6 +13,7 @@ from pathlib import Path
 import struct
 import time
 
+from .battery import BATTERY_QUERY
 from .protocol import Command, DeviceUnavailable, ProtocolError
 
 CONFIG_INTERFACE = {0x00B4: "00", 0x00E8: "03"}  # Observed on the user's receivers.
@@ -208,7 +209,7 @@ def inspect_device(path: str, product: int) -> dict:
     queries = {"firmware": Command(0, 0x81, bytes(2)),
                "serial": Command(0, 0x82, bytes(22)),
                "mode": Command(0, 0x84, bytes(2)),
-               "battery": Command(7, 0x80, bytes(2))}
+               "battery": BATTERY_QUERY}
     result: dict = {"product": f"1532:{product:04x}", "path": path, "read_only": True}
     with ReadOnlyHID(path, product) as hid:
         for name, command in queries.items():

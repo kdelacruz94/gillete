@@ -97,7 +97,7 @@ def main():
         assert not any('/evidence/' in name or '.local' in name for name in names)
     with zipfile.ZipFile(wheel) as archive:
         assert not any('evidence/' in name or '.local' in name for name in archive.namelist())
-        for module in ('settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
+        for module in ('battery', 'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
                        'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut'):
             assert f'gillete/{module}.py' in archive.namelist()
         for module in ('applications', 'gui_launch', 'gui_standalone', 'macro_reads', 'macro_inspection', 'firmware_probe', 'polling_reads',
@@ -128,6 +128,8 @@ def main():
         assert os.access(executable, os.X_OK)
         for filename in ('usr/lib/systemd/user/gillete.service',
                          'usr/lib/udev/rules.d/70-gillete.rules',
+                         'usr/share/gillete/noctalia/gillete-battery/plugin.toml',
+                         'usr/share/gillete/noctalia/gillete-battery/widget.luau',
                          'usr/share/applications/org.gillete.Gillete.desktop'):
             assert (stage / filename).is_file()
         sites = list(stage.glob('usr/lib/python*/site-packages'))

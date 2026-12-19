@@ -14,6 +14,7 @@ import weakref
 
 from evdev import InputDevice, ecodes
 
+from . import battery
 from .applications import launch_command, start_detached
 from .device_controls import Controls
 from .device_action_support import issues as device_action_issues
@@ -185,6 +186,9 @@ class DeviceSession:
         self.frames = asyncio.Queue(maxsize=4096)
         self.control_queue = asyncio.Queue(maxsize=32)
         self.io_lock = asyncio.Lock()
+        self.battery = battery.Battery()
+        self.battery_activity = asyncio.Event()
+        self.cached_inspection = False
         self.fds, self.evdev = {}, []
         self.output = self.io = self.lease = None
         self.failure = None
@@ -231,6 +235,7 @@ class DeviceSession:
                         io.require_normal_mode()
                         if (io.device_serial() == snapshot.serial and snapshot.bank == snapshot.active
                                 and profile_slots(io) == (snapshot.assigned, snapshot.active)):
+                            self.cached_inspection = True
                             return snapshot
                 except Exception as error:
                     if unreachable_error(error):
@@ -240,6 +245,14 @@ class DeviceSession:
                     logger.debug('%s: cached read not reused: %s', model, error)
             cache.pop(model, None)
         snapshot = (self.hardware.inspect if self.hardware else inspect)(self.device)
+        # Only a fresh inspection can seed this session. The binding cache
+        # above can outlive a battery change, even on the same USB route.
+        raw = getattr(snapshot, 'metadata', {}).get('battery')
+        if raw:
+            try:
+                self.battery.record(battery.percentage(bytes.fromhex(raw)), time.monotonic())
+            except ValueError:
+                pass
         if cache is not None and self.hardware is None:
             cache[model] = (getattr(self.device, 'usb_path', None), snapshot)
         return snapshot
@@ -542,6 +555,8 @@ class DeviceSession:
                                                    and not self.coordinator.focus_pending
                                                    and self.coordinator.emergency_ready
                                                    and generation == self.engine.generation))
+            if self.resync is None:
+                self.battery_activity.set()
 
     async def process_controls(self, controls):
         while True:
@@ -577,6 +592,28 @@ class DeviceSession:
             await asyncio.sleep(HELD_CHECK_SECONDS)
             if (self.engine.pressed or self.engine.macros.jobs) and not self.waking:
                 await self.verify_mode()
+
+    async def watch_battery(self):
+        # A cached reconnect or a cable session has no fresh inspection
+        # reading. The mouse just answered the mode check, so ask once now.
+        # Thereafter a timer alone never sends a packet over the radio.
+        # A fresh receiver inspection already tried, even if it failed.
+        wired = self.device.product_id == 0xE7
+        delay = 0 if wired or self.cached_inspection else battery.REFRESH_SECONDS
+        while True:
+            if delay:
+                await asyncio.sleep(delay)
+                if not wired:
+                    self.battery_activity.clear()
+                    await self.battery_activity.wait()
+            if self.stop_requested.is_set():
+                return
+            if self.io_lock.locked() or self.waking or not self.control_queue.empty():
+                delay = 1
+                continue
+            percent = await self.hardware_call(battery.read_percent, self.io)
+            self.battery.record(percent, time.monotonic())
+            delay = battery.REFRESH_SECONDS
 
     async def restore_dpi(self, controls):
         """Put back the DPI Gillete last set (see the daemon's device preferences).
@@ -681,6 +718,7 @@ class DeviceSession:
             tasks = [asyncio.create_task(self.process_frames(router)),
                      asyncio.create_task(self.process_controls(controls)),
                      asyncio.create_task(self.watch_held_input()),
+                     asyncio.create_task(self.watch_battery()),
                      asyncio.create_task(self.watch_keymap()),
                      asyncio.create_task(self.stop_requested.wait())]
             done, _ = await asyncio.wait([*tasks, self.failure], return_when=asyncio.FIRST_COMPLETED)

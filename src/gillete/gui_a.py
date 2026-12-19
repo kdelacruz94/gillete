@@ -17,11 +17,12 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, 
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import gui_diagnostics
+from .battery import view as battery_view
 from .device_images import DeviceImages, downloads_enabled
 from .gui import RELOADED, ActionDialog, settle_rules
 from .gui_a_mouse import MouseTab, OTHER
 from .gui_a_pages import MacrosPage, ProfilesPage, SettingsPage, scrolled
-from .gui_a_parts import Choice, ElidedLabel, Toast, mouse_mark, push, restyle, text
+from .gui_a_parts import Choice, ElidedLabel, Toast, battery_icon, mouse_mark, push, restyle, text
 from .gui_a_style import SHEET, palette
 from .gui_diagnostics import DiagnosticsPanel
 from .gui_hardware import HardwareJob, HardwarePanel
@@ -548,6 +549,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
 
     def show_states(self, state):
         """The top bar and the tray tooltip, from each mouse's state."""
+        self.update_mouse_tabs()
         states = {model: self.mouse_state(model) for model in MODELS}
         if state is None:
             self.service_label.setText('Service unavailable' if self.service.last_error else 'Service not running')
@@ -562,8 +564,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             for model in MODELS:
                 profile = state['devices'][model].get('profile') if state else None
                 name = self.config.profiles[profile].name if profile in self.config.profiles else profile
-                lines.append(f'{SHORT_MODEL[model]}: ' + (name if states[model].level == 'active' and name else
-                                                          states[model].headline))
+                level = battery_view(model, state['devices'][model] if state else None)
+                summary = name if states[model].level == 'active' and name else states[model].headline
+                lines.append(f'{SHORT_MODEL[model]}: {summary}' + (f' · {level.label}' if level.label else ''))
             self.tray.setToolTip('Gillete: ' + ('; '.join(lines) if state else 'service not running'))
 
     def service_command_failed(self, command, error):
@@ -641,12 +644,27 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, 'Cannot create profile from mouse', str(error))
 
+    def update_mouse_tabs(self):
+        compact = self.width() < 1240 or self.fontMetrics().height() > 21
+        state = self.service.last
+        for index, model in enumerate(MODELS, 1):
+            level = battery_view(model, state['devices'][model] if state else None)
+            button = self.tabs.buttons[model]
+            name = SHORT_MODEL[model] if compact else MODEL_NAMES[model]
+            if self.width() < 1090:
+                name = f'V{index + 1}'
+            button.setText(f'{name}  {level.label or "–"}')
+            button.setToolTip(f'{MODEL_NAMES[model]}  ·  Ctrl+{index}\n{level.detail}')
+            button.setAccessibleDescription(level.detail)
+            key = (level.percent, level.stale)
+            if getattr(button, 'battery_key', None) != key:
+                button.battery_key = key
+                button.setIcon(battery_icon(level))
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        compact = self.width() < 1120 or self.fontMetrics().height() > 21
         self.brand.setVisible(self.width() >= 960)
-        for model in MODELS:
-            self.tabs.buttons[model].setText(SHORT_MODEL[model] if compact else MODEL_NAMES[model])
+        self.update_mouse_tabs()
         if self.toast.isVisible():
             self.toast.place()
 

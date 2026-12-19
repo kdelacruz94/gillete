@@ -39,7 +39,7 @@ class RouteIdentityChanged(ProtocolError):
 def validate_query(command):
     pair, data = (command.category, command.operation), command.payload
     allowed = {**{(c.category, c.operation): c.payload for c in BOOTSTRAP.values()},
-               (0, 0x82): bytes(22), (4, 0x85): b'\1' + bytes(6),
+               (0, 0x82): bytes(22), (7, 0x80): bytes(2), (4, 0x85): b'\1' + bytes(6),
                (4, 0x86): b'\1' + bytes(37),
                **{(5, op): b'' for op in (0x80, 0x81, 0x84)}}
     valid = pair in allowed and data == allowed[pair]

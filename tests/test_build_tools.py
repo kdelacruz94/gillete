@@ -91,7 +91,8 @@ def test_the_version_is_written_only_in_pyproject():
     version = build_arch.project_version(ROOT)
     literal = re.compile(rf'(?<![\w.]){re.escape(version)}(?![\w.])')
     shipped = [ROOT / 'PKGBUILD', ROOT / 'MANIFEST.in', *(ROOT / 'src/gillete').rglob('*.py'),
-               *(ROOT / 'tools').glob('*.py'), *(ROOT / 'tests').glob('*.py'), *(ROOT / 'packaging').iterdir()]
+               *(ROOT / 'tools').glob('*.py'), *(ROOT / 'tests').glob('*.py'),
+               *(p for p in (ROOT / 'packaging').rglob('*') if p.is_file() and '__pycache__' not in p.parts)]
     assert [str(path.relative_to(ROOT)) for path in shipped if literal.search(path.read_text())] == []
 
 

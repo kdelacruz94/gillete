@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from .gui_a_style import ACCENT, BG, SHEET, palette
+from .gui_a_style import ACCENT, BG, ERROR, MUTED, SHEET, palette
 
 
 def mouse_mark():
@@ -21,6 +21,23 @@ def mouse_mark():
         painter.drawLine(QPointF(32, 13), QPointF(32, 23))
         painter.drawLine(QPointF(11, 32), QPointF(53, 32))
     return image
+
+
+def battery_icon(level):
+    """Keep the state legible at tab size. The adjacent text carries the exact percentage."""
+    image = QPixmap(48, 48)
+    image.fill(Qt.GlobalColor.transparent)
+    ink = QColor(MUTED if level.stale or level.percent is None else ERROR if level.low else ACCENT)
+    with QPainter(image) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(ink, 3))
+        painter.drawRoundedRect(QRectF(2, 12, 38, 24), 4, 4)
+        painter.fillRect(QRectF(43, 19, 4, 10), ink)
+        if level.percent:
+            painter.fillRect(QRectF(6, 16, max(2, 30 * level.percent / 100), 16), ink)
+        elif level.percent is None:
+            painter.drawLine(QPointF(13, 24), QPointF(29, 24))
+    return QIcon(image)
 
 
 class ElidedLabel(QLabel):

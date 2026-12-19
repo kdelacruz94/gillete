@@ -18,6 +18,8 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=build_identity(), help="Show which build this is and exit")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("devices", help="Read-only connected-device discovery")
+    battery = sub.add_parser('battery', help='Show battery levels from the service without waking the mice')
+    battery.add_argument('--json', action='store_true', help='Print just the battery data as JSON')
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")
     snapshot.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
     recovery = sub.add_parser("recover", help="Explicitly restore a matching mouse from its recovery journal")
@@ -50,6 +52,16 @@ def main(argv=None):
     try:
         if args.command == "devices":
             print(json.dumps([d.json() for d in discover()], indent=2))
+        elif args.command == 'battery':
+            from .battery import summary
+            from .mapping_view import MODEL_NAMES
+            from .service import request
+            levels = summary(asyncio.run(request('status', config_path=store.path if args.config else None)))
+            if args.json:
+                print(json.dumps(levels))
+            else:
+                for model, level in levels.items():
+                    print(f"{MODEL_NAMES[model]} · {level['detail']}")
         elif args.command == 'daemon':
             import logging
             from .service import Daemon

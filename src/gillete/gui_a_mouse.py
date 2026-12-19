@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHea
                                QMessageBox, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from .battery import view as battery_view
 from .gui_a_dpi import DpiCard
 from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, host, push, restyle, text
 from .gui_a_style import FROM_MOUSE, HYPERSHIFT, MUTED
@@ -561,6 +562,8 @@ class MouseTab(QWidget):
         connection, connection_layout = card('Connection')
         self.link_line = text()
         connection_layout.addWidget(self.link_line)
+        self.battery_line = text(heading=True, wrap=True)
+        connection_layout.addWidget(self.battery_line)
         if self.model == MODELS[1]:
             connection_layout.addWidget(text('Side plate: 12-button (the only plate Gillete supports)', muted=True, small=True))
         connection_layout.addWidget(text(CARE[self.model], muted=True, small=True, wrap=True))
@@ -703,6 +706,9 @@ class MouseTab(QWidget):
         self.banner_text.setText(banner)
         restyle(self.banner, info=level == 'info', error=level == 'error')
         state = status['devices'][self.model] if status else None
+        level = battery_view(self.model, state)
+        self.battery_line.setText(level.detail if level.label else f'Battery · {level.detail}')
+        restyle(self.battery_line, error=level.low and not level.stale, muted=level.stale or not level.label)
         controlled = bool(state and (state.get('requested') or state.get('active')))
         self.owner.setText('Background service isn’t reachable. Start it in Settings.' if state is None else
                            'Gillete' if summary.level == 'active' else

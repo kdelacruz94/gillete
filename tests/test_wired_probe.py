@@ -119,6 +119,7 @@ class Mouse(wired.WiredQueryHID):
             if self.verification_error and self.mode_queries == 3: raise DeviceUnavailable('Unplugged')
             return self.mode
         if pair == (0, 0x85): return b'\1'
+        if pair == (7, 0x80): return bytes((0, 204))
         if pair == (0, 0x82): return b'wired-test' + bytes(12)
         if pair == (5, 0x80):
             if self.preflight_error: raise DeviceStatusError(3)

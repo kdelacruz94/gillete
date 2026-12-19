@@ -47,6 +47,43 @@ window starts a separate `gillete daemon` process for that file instead.
 Programs that a button starts from a command line run in their own transient
 systemd scope, outside the service's control group.
 
+### Mouse batteries
+
+Both mouse tabs show a battery icon and the last reported percentage.
+Hover a tab or open **Status** for the age of the reading. A red icon means
+20% or less. The V2 takes an AA and the V3 charges over USB-C. The cable
+label identifies the connection only. Gillete does not estimate hours left.
+
+With software control active, the service reads each mouse on connection.
+After five minutes the next input from that wireless mouse triggers a refresh.
+The wired V3 can refresh every five minutes without movement if its firmware
+answers the query. A `~` marks a reading at least ten minutes old, a failed
+refresh or a mouse waking up. A dash means there is no reading for the
+current session. Without software control you can still use **Read mouse**
+for a one-time receiver reading.
+
+`gillete battery` prints both levels. `gillete battery --json` returns just
+the battery information, keyed by model. Both read the service cache. Opening
+the editor or checking the bar sends no battery queries to idle mice.
+
+#### Optional Noctalia bar widget
+
+The Arch package includes a local Noctalia v5 plugin (plugin API 43).
+With Noctalia running and `gtk-launch` installed, run these commands once
+using the default XDG data directory.
+
+```sh
+mkdir -p ~/.local/share/noctalia/plugins
+ln -s /usr/share/gillete/noctalia/gillete-battery ~/.local/share/noctalia/plugins/gillete-battery
+noctalia msg config-reload
+noctalia msg plugins enable gillete/mouse-battery
+```
+
+Add **Gillete mouse batteries** to the bar in Noctalia settings. Include
+each monitor that overrides the default widget list. The widget checks
+the service every 30 seconds. Hover for both readings and click to open
+Gillete. Remove the widget from the bar and disable the plugin to undo it.
+
 ### Software input needs the `input` group
 
 Reading mouse settings and saving to mouse memory use the hidraw nodes the

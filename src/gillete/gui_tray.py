@@ -8,6 +8,7 @@ DiagnosticsPanel), and optionally ``discovered``, its latest device list.
 from PySide6.QtGui import QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from .battery import view as battery_view
 from .model import MODELS
 from .profile_status import mouse_state
 
@@ -58,6 +59,9 @@ class TrayMenu:
             # The pin is only a preference: say when the mouse is not being remapped.
             suffix = '' if summary.level == 'active' else ' (error)' if summary.level == 'error' else ' (inactive)'
             state = self.service.last['devices'][model] if self.service.last else None
+            level = battery_view(model, state)
+            if level.label:
+                name += f' · {level.label}'
             active_id = state['profile'] if state else None
             active_name = (config.profiles[active_id].name if active_id in config.profiles
                            else (active_id or ''))
