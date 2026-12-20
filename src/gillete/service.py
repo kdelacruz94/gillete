@@ -830,7 +830,10 @@ class Daemon:
             def as_pair(value: object) -> tuple[int, int]:
                 if not isinstance(value, (list, tuple)) or len(value) != 2:
                     raise ValueError('Invalid DPI pair')
-                return (int(value[0]), int(value[1]))
+                x, y = value
+                if type(x) is not int or type(y) is not int:
+                    raise ValueError('Invalid DPI pair')
+                return x, y
 
             raw_dpi = draft.get('dpi')
             raw_stages = draft.get('stages')
@@ -1356,18 +1359,19 @@ class Daemon:
             async for event in monitor.events():
                 if isinstance(event, ReadyEvent):
                     guard.set_owner(event.owner)
-                    self.sleep_monitor_ready = True
-                    if event.suspended and not self.suspended:
+                    self.sleep_monitor_ready = guard.owner is not None
+                    if self.sleep_monitor_ready and event.suspended and not self.suspended:
                         guard.suspended = True
                         await self._on_suspend()
                 elif isinstance(event, NameOwnerChangedEvent):
-                    guard.handle_name_owner_changed(
+                    if guard.handle_name_owner_changed(
                         sender=event.sender,
                         path=event.path,
                         interface=event.interface,
                         member=event.member,
                         params=event.params,
-                    )
+                    ):
+                        self.sleep_monitor_ready = guard.owner is not None
                 elif isinstance(event, PrepareForSleepEvent):
                     if not self.sleep_monitor_ready:
                         guard.rejected += 1

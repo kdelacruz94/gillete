@@ -254,7 +254,7 @@ class GioSleepMonitor:
                 return
 
         conn: Any = None
-        subscriptions: list[int] = []
+        filter_id: int | None = None
         close_reason = 'Suspend monitor disconnected'
         try:
             address = self.bus_address or Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM, cancellable)
@@ -276,109 +276,92 @@ class GioSleepMonitor:
 
             conn.connect('closed', on_closed)
 
-            def on_owner_changed(
-                _connection: Any,
-                sender: str | None,
-                path: str | None,
-                interface: str | None,
-                member: str | None,
-                parameters: Any,
-            ) -> None:
-                unpacked = parameters.unpack() if parameters is not None else ()
-                if not isinstance(unpacked, tuple):
-                    unpacked = (unpacked,)
-                self._emit(NameOwnerChangedEvent(sender, path, interface, member, unpacked))
+            # The high-level signal callback drops the destination, and unpack()
+            # erases nested variant types. Inspect the original messages in wire
+            # order on this private connection, before passing them to the guard.
+            startup = threading.Lock()
+            ready = changed = False
 
-            def on_prepare_for_sleep(
-                _connection: Any,
-                sender: str | None,
-                path: str | None,
-                interface: str | None,
-                member: str | None,
-                parameters: Any,
-            ) -> None:
-                unpacked = parameters.unpack() if parameters is not None else ()
-                if not isinstance(unpacked, tuple):
-                    unpacked = (unpacked,)
-                self._emit(PrepareForSleepEvent(sender, path, interface, member, unpacked))
+            def inspect_message(_conn: Any, msg: Any, incoming: bool, _data: Any) -> Any:
+                nonlocal changed
+                if not incoming or msg.get_message_type() != Gio.DBusMessageType.SIGNAL:
+                    return msg
+                if msg.get_destination() is not None:
+                    return None
+                sender = msg.get_sender()
+                header = msg.get_path(), msg.get_interface(), msg.get_member()
+                event: NameOwnerChangedEvent | PrepareForSleepEvent
+                if (sender == DBUS_BUS_NAME and header == (DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+                        and msg.get_signature() == 'sss'):
+                    params = msg.get_body().unpack()
+                    if params[0] != self.bus_name:
+                        return None
+                    event = NameOwnerChangedEvent(sender, *header, params)
+                elif header == (self.object_path, self.interface, self.member) and msg.get_signature() == 'b':
+                    event = PrepareForSleepEvent(sender, *header, msg.get_body().unpack())
+                else:
+                    return None
+                with startup:
+                    if ready:
+                        self._emit(event)
+                    else:
+                        changed = True
+                return None
 
-            # Subscribe before querying GetNameOwner so no ownership transition
-            # can be missed between the initial read and signal delivery.
-            subscriptions.append(
-                conn.signal_subscribe(
-                    DBUS_BUS_NAME,
-                    DBUS_INTERFACE,
-                    NAME_OWNER_CHANGED,
-                    DBUS_PATH,
-                    self.bus_name,
-                    Gio.DBusSignalFlags.NONE,
-                    on_owner_changed,
-                )
-            )
-            subscriptions.append(
-                conn.signal_subscribe(
-                    self.bus_name,
-                    self.interface,
-                    self.member,
-                    self.object_path,
-                    None,
-                    Gio.DBusSignalFlags.NONE,
-                    on_prepare_for_sleep,
-                )
-            )
+            filter_id = conn.add_filter(inspect_message, None)
+            # Wait for both match rules to be installed before taking a snapshot.
+            # The bus removes them automatically when this connection closes.
+            for rule in (
+                f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',"
+                f"member='{NAME_OWNER_CHANGED}',path='{DBUS_PATH}',arg0='{self.bus_name}'",
+                f"type='signal',sender='{self.bus_name}',interface='{self.interface}',"
+                f"member='{self.member}',path='{self.object_path}'",
+            ):
+                conn.call_sync(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'AddMatch',
+                               GLib.Variant('(s)', (rule,)), GLib.VariantType('()'),
+                               Gio.DBusCallFlags.NONE, 2000, cancellable)
 
-            owner: str | None = None
-            try:
-                reply = conn.call_sync(
-                    DBUS_BUS_NAME,
-                    DBUS_PATH,
-                    DBUS_INTERFACE,
-                    'GetNameOwner',
-                    GLib.Variant('(s)', (self.bus_name,)),
-                    GLib.VariantType('(s)'),
-                    Gio.DBusCallFlags.NONE,
-                    2000,
-                    cancellable,
-                )
-                unpacked_owner = reply.unpack()
-                if len(unpacked_owner) == 1 and isinstance(unpacked_owner[0], str):
-                    owner = unpacked_owner[0]
-            except GLib.Error as error:
-                if 'NameHasNoOwner' not in str(error):
-                    raise
-
-            initial_suspended = False
-            if owner is not None:
+            # Never publish a snapshot crossed by a transition, even if the
+            # name moved away and back to the same unique owner during Get.
+            while True:
+                with startup:
+                    changed = False
                 try:
-                    prop = conn.call_sync(
-                        self.bus_name,
-                        self.object_path,
-                        DBUS_PROPERTIES_INTERFACE,
-                        'Get',
-                        GLib.Variant('(ss)', (self.interface, PREPARING_FOR_SLEEP)),
-                        GLib.VariantType('(v)'),
-                        Gio.DBusCallFlags.NONE,
-                        2000,
-                        cancellable,
+                    reply = conn.call_sync(
+                        DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'GetNameOwner',
+                        GLib.Variant('(s)', (self.bus_name,)), GLib.VariantType('(s)'),
+                        Gio.DBusCallFlags.NONE, 2000, cancellable,
                     )
-                    unpacked_prop = prop.unpack()
-                    if len(unpacked_prop) == 1 and type(unpacked_prop[0]) is bool:
-                        initial_suspended = unpacked_prop[0]
-                except GLib.Error:
-                    # Test doubles or minimal logind implementations may omit the property.
-                    pass
+                    owner = reply.unpack()[0]
+                except GLib.Error as error:
+                    if Gio.DBusError.get_remote_error(error) != 'org.freedesktop.DBus.Error.NameHasNoOwner':
+                        raise
+                    owner = None
 
-            self._emit(ReadyEvent(owner=owner, suspended=initial_suspended))
+                initial_suspended = False
+                if owner is not None:
+                    try:
+                        prop = conn.call_sync(
+                            owner, self.object_path, DBUS_PROPERTIES_INTERFACE, 'Get',
+                            GLib.Variant('(ss)', (self.interface, PREPARING_FOR_SLEEP)),
+                            GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 2000, cancellable,
+                        )
+                        initial_suspended = prop.unpack()[0] is True
+                    except GLib.Error:
+                        # Minimal implementations may omit the property.
+                        pass
+                with startup:
+                    if not changed:
+                        self._emit(ReadyEvent(owner=owner, suspended=initial_suspended))
+                        ready = True
+                        break
             glib_loop.run()
         except Exception as error:
             close_reason = f'Suspend monitor disconnected: {error}'
         finally:
             if conn is not None:
-                for sub_id in subscriptions:
-                    try:
-                        conn.signal_unsubscribe(sub_id)
-                    except Exception:
-                        pass
+                if filter_id is not None:
+                    conn.remove_filter(filter_id)
                 try:
                     if not conn.is_closed():
                         conn.close_sync(None)

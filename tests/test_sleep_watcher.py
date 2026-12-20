@@ -398,12 +398,32 @@ async def main():
     owner2 = Gio.DBusConnection.new_for_address_sync(addr, flags, None, None)
     spoofer = Gio.DBusConnection.new_for_address_sync(addr, flags, None, None)
 
-    owner1.call_sync(
+    spoofer.call_sync(
         'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
         'RequestName', GLib.Variant('(su)', (BUS_NAME, 0)),
         GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 2000, None,
     )
 
+    # Transfer the name while the initial property call is outstanding. A
+    # delayed True from the previous owner must not suspend the new session.
+    original_call = Gio.DBusConnection.call_sync
+    transferred = False
+
+    def call_with_transfer(conn, destination, path, interface, method, *args):
+        nonlocal transferred
+        if method == 'Get' and path == LOGIN1_PATH and not transferred:
+            transferred = True
+            bus = ('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus')
+            options = (GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 2000, None)
+            original_call(spoofer, *bus, 'ReleaseName', GLib.Variant('(s)', (BUS_NAME,)), *options)
+            original_call(owner1, *bus, 'RequestName', GLib.Variant('(su)', (BUS_NAME, 0)), *options)
+            # Fence incoming traffic on the watcher before supplying the stale reply.
+            original_call(conn, *bus, 'GetNameOwner', GLib.Variant('(s)', (BUS_NAME,)),
+                          GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, 2000, None)
+            return GLib.Variant('(v)', (GLib.Variant('b', True),))
+        return original_call(conn, destination, path, interface, method, *args)
+
+    Gio.DBusConnection.call_sync = call_with_transfer
     daemon = Daemon(ProfileStore(root / 'profiles.json'))
     model = MODELS[0]
     daemon.requested.add(model)
@@ -418,6 +438,7 @@ async def main():
             while not daemon.sleep_monitor_ready:
                 await asyncio.sleep(0.01)
         assert daemon.sleep_guard.owner == owner1.get_unique_name()
+        assert transferred and not stop.is_set()
         assert monitor.unique_name is not None
 
         # 1. Spoofer sends broadcast PrepareForSleep(true)
@@ -442,6 +463,22 @@ async def main():
         assert not daemon.suspended
         assert not stop.is_set()
         assert daemon.sleep_guard.owner == owner1.get_unique_name()
+
+        # Gio's high-level callbacks omit the destination and unpack nested variants.
+        # Even the genuine owner must send a broadcast with exactly signature b.
+        owner1.emit_signal(monitor.unique_name, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE,
+                           'PrepareForSleep', GLib.Variant('(b)', (True,)))
+        owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE,
+                           'PrepareForSleep', GLib.Variant('(v)', (GLib.Variant('b', True),)))
+        # A real, redundant wake acts as an ordered barrier on the same connection.
+        rejected = daemon.sleep_guard.rejected
+        owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE,
+                           'PrepareForSleep', GLib.Variant('(b)', (False,)))
+        owner1.flush_sync(None)
+        async with asyncio.timeout(2):
+            while daemon.sleep_guard.rejected == rejected and not stop.is_set():
+                await asyncio.sleep(0.01)
+        assert not stop.is_set() and not daemon.suspended
 
         # 5. Real owner1 sends PrepareForSleep(true) -> must suspend
         owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, 'PrepareForSleep', GLib.Variant('(b)', (True,)))
@@ -478,6 +515,17 @@ async def main():
             while daemon.suspended:
                 await asyncio.sleep(0.01)
         assert not daemon.suspended
+
+        # Readiness is revoked when no authenticated owner remains.
+        owner2.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'ReleaseName', GLib.Variant('(s)', (BUS_NAME,)),
+            GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 2000, None,
+        )
+        async with asyncio.timeout(2):
+            while daemon.sleep_guard.owner is not None:
+                await asyncio.sleep(0.01)
+        assert not daemon.sleep_monitor_ready
     finally:
         await monitor.close()
         try:
