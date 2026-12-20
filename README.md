@@ -93,6 +93,24 @@ each monitor that overrides the default widget list. The widget checks
 the service every 30 seconds. Hover for both readings and click to open
 Gillete. Remove the widget from the bar and disable the plugin to undo it.
 
+##### Noctalia plugin contract
+
+Downstream desktop deployers that pin Noctalia plugins (such as
+[dotfiles PR #308](https://github.com/kdelacruz94/dotfiles/pull/308)) admit
+this widget as a package-managed overlay. Keep these four invariants aligned
+with any packaging or README change:
+
+1. Keep the plugin ID `gillete/mouse-battery` (never a `terminal-config/` ID
+   or another existing Noctalia plugin ID).
+2. Install the packaged plugin at `/usr/share/gillete/noctalia/gillete-battery/`
+   with no symlinks inside, root-owned, mode `755` for directories and `644`
+   for regular files only.
+3. Document and use the exact symlink name `gillete-battery` pointing to the
+   absolute target `/usr/share/gillete/noctalia/gillete-battery` (not a
+   relative link or a copied directory).
+4. Declare any additional Noctalia plugin shipped by Gillete in the dotfiles
+   overlay manifest before enabling it.
+
 ### Software input needs the `input` group
 
 Reading mouse settings and saving to mouse memory use the hidraw nodes the

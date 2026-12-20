@@ -85,7 +85,8 @@ logger = logging.getLogger(__name__)
 
 
 SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep',
-                               'power-read', 'power-apply', 'polling-profile', 'sensitivity-profile'})
+                               'power-read', 'power-apply', 'polling-profile', 'sensitivity-profile',
+                               'extras-read', 'extras-apply'})
 
 
 def settings_view(raw, model, product):
@@ -436,6 +437,8 @@ class Daemon:
                                                        and model in self.wake_at),
                                     'waking': bool(getattr(self.sessions.get(model), 'waking', False)),
                                     'sleeping': bool(getattr(self.sessions.get(model), 'sleeping', False)),
+                                    **({'side_plate': getattr(self.sessions.get(model), 'side_plate', '12-button')}
+                                       if model == MODELS[1] else {}),
                                     'action_error': getattr(self.sessions.get(model), 'action_error', ''),
                                     'active_macros': sum(not job.done() for job in self.sessions[model].engine.macros.jobs.values()) if self.sessions.get(model) and self.sessions[model].engine else 0,
                                     'mode': (None if config is None else
@@ -724,8 +727,9 @@ class Daemon:
                     'profile_sensitivity': self.preferences.profile_sensitivity(model)}
         if command == 'power-apply':
             from .power_controls import PowerDraft, max_battery_preset
-            allowed = {'preset', 'idle_sleep_seconds', 'low_power_percent', 'led_max_battery_brightness',
-                       'smart_illumination', 'rgb_brightness', 'polling'}
+            allowed = {'preset', 'idle_sleep_seconds', 'low_power_percent', 'battery_curve',
+                       'led_max_battery_brightness', 'smart_illumination', 'rgb_brightness',
+                       'chroma_effect', 'chroma_color', 'polling'}
             if set(request) - allowed:
                 raise ValueError('Invalid power settings field')
             preset = request.get('preset')
@@ -738,9 +742,12 @@ class Daemon:
             draft = PowerDraft(
                 idle_sleep_seconds=request.get('idle_sleep_seconds', base.idle_sleep_seconds),
                 low_power_percent=request.get('low_power_percent', base.low_power_percent),
+                battery_curve=request.get('battery_curve', base.battery_curve),
                 led_max_battery_brightness=request.get('led_max_battery_brightness', base.led_max_battery_brightness),
                 smart_illumination=request.get('smart_illumination', base.smart_illumination),
                 rgb_brightness=request.get('rgb_brightness', base.rgb_brightness),
+                chroma_effect=request.get('chroma_effect', base.chroma_effect),
+                chroma_color=request.get('chroma_color', base.chroma_color),
             )
             polling = request.get('polling')
             if polling is not None and type(polling) is not int:
@@ -749,6 +756,25 @@ class Daemon:
             return {**await session.read_power(),
                     'profile_polling': self.preferences.profile_polling(model),
                     'profile_sensitivity': self.preferences.profile_sensitivity(model),
+                    'outcome': outcome.get('status', 'applied') if isinstance(outcome, dict) else 'applied'}
+        if command == 'extras-read':
+            return await session.read_extras()
+        if command == 'extras-apply':
+            from .hardware_extras import ExtrasDraft
+            allowed = {'wheel_mode', 'scroll_stage', 'scroll_acceleration',
+                       'scroll_browsing_mode', 'smart_tracking', 'lift_off_distance'}
+            if set(request) - allowed:
+                raise ValueError('Invalid scroll or sensor settings field')
+            draft = ExtrasDraft(
+                wheel_mode=request.get('wheel_mode'),
+                scroll_stage=request.get('scroll_stage'),
+                scroll_acceleration=request.get('scroll_acceleration'),
+                scroll_browsing_mode=request.get('scroll_browsing_mode'),
+                smart_tracking=request.get('smart_tracking'),
+                lift_off_distance=request.get('lift_off_distance'),
+            )
+            outcome = await session.apply_extras(draft)
+            return {**await session.read_extras(),
                     'outcome': outcome.get('status', 'applied') if isinstance(outcome, dict) else 'applied'}
         if command == 'settings-apply':
             reviewed, draft = request.get('reviewed'), request.get('draft')

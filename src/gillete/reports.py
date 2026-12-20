@@ -34,6 +34,15 @@ class Frame:
 WIRELESS_EVENTS = (0x09, 0x35)
 LINK_DOWN_STATE = 0x02
 LINK_UP_STATE = 0x03
+SIDE_PLATE_EVENT = 0x0E
+SIDE_PLATES = {0: 'none', 1: '2-button', 2: '7-button', 3: '12-button', 4: '6-button'}
+
+
+def side_plate_notice(interface: str, raw: bytes) -> str | None:
+    """Decode an interface-01 V3 swappable side-plate change notice (05 0E <status>)."""
+    if interface == '01' and len(raw) == 16 and raw[0] == 5 and raw[1] == SIDE_PLATE_EVENT and raw[2] in SIDE_PLATES:
+        return SIDE_PLATES[raw[2]]
+    return None
 
 
 def notification_kind(interface: str, raw: bytes) -> str | None:
@@ -83,15 +92,16 @@ TRANSLATED = {0x68: 'dpi_up', 0x69: 'dpi_down', 0x6A: 'wheel_tilt_left', 0x6B: '
               0x6C: 'ring_finger', 0x54: 'top_front', 0x6D: 'top_rear', 0x50: 'profile_button'}
 BUTTONS = {1: 'left_click', 2: 'right_click', 4: 'wheel_click',
            0x20: 'wheel_tilt_left', 0x40: 'wheel_tilt_right'}
+TWO_BUTTON_EXTRA = {0x08: 'side_1', 0x10: 'side_2'}
 V3_ONLY = {'ring_finger', 'top_front', 'top_rear', 'profile_button'}
 
 
-def decode_wired(model, interface, raw):
+def decode_wired(model, interface, raw, *, side_plate: str | None = None):
     if (model != MODELS[1] or interface not in ('00', '01', '02')
             or len(raw) != (16 if interface == '01' else 8)
             or interface == '01' and raw[0] not in range(1, 6)):
         raise ProtocolError('Input does not match the captured V3 wired report layout')
-    return decode(model, interface, raw)
+    return decode(model, interface, raw, side_plate=side_plate)
 
 
 def mapped(usages, mapping, model):
@@ -103,16 +113,17 @@ def mapped(usages, mapping, model):
     return controls
 
 
-def decode(model: str, interface: str, raw: bytes) -> Frame | None:
+def decode(model: str, interface: str, raw: bytes, *, side_plate: str | None = None) -> Frame | None:
     if model not in MODELS or not raw:
         raise ProtocolError('Unknown mouse or empty HID input')
     if interface == '00':
         if len(raw) != 8:
             raise ProtocolError('Unknown pointer report length')
         buttons, reserved, pan, wheel, x, y = struct.unpack('<BBbbhh', raw)
-        if reserved or buttons & ~sum(BUTTONS):
+        button_map = {**BUTTONS, **TWO_BUTTON_EXTRA} if (model == MODELS[1] and side_plate == '2-button') else BUTTONS
+        if reserved or buttons & ~sum(button_map):
             raise ProtocolError('Unsupported button plate or pointer report bits')
-        held = frozenset(control for bit, control in BUTTONS.items() if buttons & bit)
+        held = frozenset(control for bit, control in button_map.items() if buttons & bit)
         motion = tuple((axis, value) for axis, value in (('REL_X', x), ('REL_Y', y)) if value)
         pulses = []
         if wheel:

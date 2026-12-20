@@ -181,7 +181,8 @@ class Action:
                 raise ConfigurationError("Choose a valid DPI action")
             if self.target == "clutch":
                 integer(self.value, "Sensitivity clutch (%)", 5, 200)
-        if self.kind == "device" and self.target not in {"wheel_mode_cycle", "onboard_profile_cycle"}:
+        if self.kind == "device" and self.target not in {"wheel_mode_cycle", "onboard_profile_cycle",
+                                                         "scroll_stage_up", "scroll_stage_down"}:
             raise ConfigurationError("Unknown native device action")
         if self.kind == "scroll":
             if self.axis not in {"REL_WHEEL", "REL_HWHEEL"}:
@@ -274,7 +275,8 @@ class Profile:
                 if (action.kind not in STANDALONE_KINDS
                         or action.kind == 'hypershift' and action.playback != 'held'
                         or action.kind == 'scroll' and action.playback != 'once'
-                        or action.kind == 'dpi' and action.target not in {'up', 'down'}):
+                        or action.kind == 'dpi' and action.target not in {'up', 'down'}
+                        or action.kind == 'device' and action.target not in {'wheel_mode_cycle', 'onboard_profile_cycle'}):
                     raise ConfigurationError('This standalone alternative requires the Linux service')
 
     def resolve(self, model: str, control: str, shifted: bool = False) -> Action:

@@ -200,7 +200,10 @@ class ActionDialog(QDialog):
         self.device_action = QComboBox()
         self.device_action.addItem('Cycle wheel mode', 'wheel_mode_cycle')
         self.device_action.addItem('Cycle onboard profile', 'onboard_profile_cycle')
-        self.device_action.setCurrentIndex(1 if action.target == 'onboard_profile_cycle' else 0)
+        if not standalone_model:
+            self.device_action.addItem('Next HyperScroll preset', 'scroll_stage_up')
+            self.device_action.addItem('Previous HyperScroll preset', 'scroll_stage_down')
+        self.device_action.setCurrentIndex(max(0, self.device_action.findData(action.target)))
         form.addRow('Native device action', self.device_action)
         self.support_note = QLabel()
         self.support_note.setWordWrap(True)

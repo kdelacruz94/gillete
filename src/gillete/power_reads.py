@@ -21,6 +21,7 @@ CHARGING_STATES = {
 DISCHARGE_CURVES = {0: 'alkaline', 1: 'nimh', 2: 'lithium'}
 SMART_DIM_MODES = {0: 'half', 1: 'quarter', 2: 'off'}
 REGION_NAMES = {0: 'all', 1: 'scroll_wheel', 4: 'logo', 5: 'backlight', 10: 'side_panel', 15: 'dock'}
+CHROMA_EFFECTS = {0: 'off', 1: 'static', 2: 'breathing', 3: 'spectrum', 5: 'reactive'}
 
 POWER_GETTERS = frozenset({
     (0, 0x85),
@@ -34,6 +35,7 @@ POWER_GETTERS = frozenset({
     (7, 0x94),
     (7, 0x95),
     (15, 0x80),
+    (15, 0x82),
     (15, 0x84),
 })
 
@@ -129,6 +131,25 @@ def decode_chroma_brightness(raw: bytes) -> dict:
     return {'profile': raw[0], 'region': raw[1], 'raw': raw_level, 'percent': min(100, percent)}
 
 
+def decode_chroma_effect(raw: bytes) -> dict:
+    if len(raw) < 6:
+        raise ProtocolError('Unexpected chroma-effect response size')
+    effect_id, flags, rate, num_colors = raw[2], raw[3], raw[4], raw[5]
+    colors = []
+    for idx in range(min(num_colors, (len(raw) - 6) // 3)):
+        off = 6 + idx * 3
+        colors.append(f'#{raw[off]:02x}{raw[off + 1]:02x}{raw[off + 2]:02x}')
+    return {
+        'profile': raw[0],
+        'region': raw[1],
+        'effect_id': effect_id,
+        'effect': CHROMA_EFFECTS.get(effect_id, f'unknown({effect_id})'),
+        'flags': flags,
+        'rate': rate,
+        'colors': colors,
+    }
+
+
 def recommendations(report: dict) -> list[str]:
     """Actionable hardware battery-saving tips derived from live power readings."""
     tips = []
@@ -202,5 +223,17 @@ def read_power(io) -> dict:
                     pass
         if brightness:
             report['chroma_brightness'] = brightness
+        effects = {}
+        for region_id in region_ids[:8]:
+            name = REGION_NAMES.get(region_id, f'region_{region_id}')
+            raw, err = _try_query(io, Command(15, 0x82, bytes((1, region_id)) + bytes(78)))
+            if err is None:
+                report['raw'][f'chroma_effect_{name}'] = raw.hex()
+                try:
+                    effects[name] = decode_chroma_effect(raw)
+                except ProtocolError:
+                    pass
+        if effects:
+            report['chroma_effects'] = effects
     report['recommendations'] = recommendations(report)
     return report

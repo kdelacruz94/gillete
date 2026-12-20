@@ -7,7 +7,7 @@ PowerTransaction.
 
 import asyncio
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QSpinBox, QWidget
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QSpinBox, QVBoxLayout, QWidget
 
 from .device_prefs import DevicePreferences, preference_path
 from .gui_a_parts import card, push, restyle, text
@@ -18,6 +18,10 @@ from .service import request
 
 SMART_DIM_ITEMS = (('Off (dim to off)', 'off'), ('Quarter (25%)', 'quarter'),
                    ('Half (50%)', 'half'), ('Disabled', 'disabled'))
+BATTERY_CURVE_ITEMS = (('Alkaline', 'alkaline'), ('NiMH rechargeable', 'nimh'), ('Lithium', 'lithium'))
+CHROMA_EFFECT_ITEMS = (('Keep current', None), ('Off', 'off'), ('Static', 'static'),
+                       ('Breathing', 'breathing'), ('Spectrum cycling', 'spectrum'),
+                       ('Reactive', 'reactive'))
 POLLING_CHOICES = (('Default (unchanged)', None), ('125 Hz (max battery)', 125),
                    ('500 Hz (balanced)', 500), ('1000 Hz (gaming)', 1000))
 
@@ -41,7 +45,10 @@ class PowerCard:
         layout.addWidget(self.tip)
 
         self.controls_box = QWidget()
-        controls = QHBoxLayout(self.controls_box)
+        controls_outer = QVBoxLayout(self.controls_box)
+        controls_outer.setContentsMargins(0, 0, 0, 0)
+        controls_outer.setSpacing(8)
+        controls = QHBoxLayout()
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(10)
         controls.addWidget(text('Sleep (min)'))
@@ -55,8 +62,18 @@ class PowerCard:
         self.low_power.setSingleStep(5)
         self.low_power.setAccessibleName('Hardware low-power mode battery percentage')
         controls.addWidget(self.low_power)
+        self.battery_curve = None
         self.rgb_spin = None
         self.smart_dim = None
+        self.chroma_effect = None
+        self.chroma_color = None
+        if not self.is_v3:
+            controls.addWidget(text('Battery type'))
+            self.battery_curve = QComboBox()
+            for label, value in BATTERY_CURVE_ITEMS:
+                self.battery_curve.addItem(label, value)
+            self.battery_curve.setAccessibleName('V2 AA battery chemistry discharge curve')
+            controls.addWidget(self.battery_curve)
         if self.is_v3:
             controls.addWidget(text('RGB (%)'))
             self.rgb_spin = QSpinBox()
@@ -71,6 +88,27 @@ class PowerCard:
             self.smart_dim.setAccessibleName('V3 Pro smart illumination dimming')
             controls.addWidget(self.smart_dim)
         controls.addStretch(1)
+        controls_outer.addLayout(controls)
+        if self.is_v3:
+            effect_row = QHBoxLayout()
+            effect_row.setContentsMargins(0, 0, 0, 0)
+            effect_row.setSpacing(10)
+            effect_row.addWidget(text('RGB effect'))
+            self.chroma_effect = QComboBox()
+            for label, value in CHROMA_EFFECT_ITEMS:
+                self.chroma_effect.addItem(label, value)
+            self.chroma_effect.setAccessibleName('V3 Pro Chroma quick lighting effect')
+            self.chroma_effect.currentIndexChanged.connect(lambda _idx: self.set_enabled(self.job is None))
+            effect_row.addWidget(self.chroma_effect)
+            effect_row.addWidget(text('Color'))
+            self.chroma_color = QLineEdit('#00ff00')
+            self.chroma_color.setMaxLength(7)
+            self.chroma_color.setFixedWidth(90)
+            self.chroma_color.setPlaceholderText('#00ff00')
+            self.chroma_color.setAccessibleName('V3 Pro RGB effect hex color')
+            effect_row.addWidget(self.chroma_color)
+            effect_row.addStretch(1)
+            controls_outer.addLayout(effect_row)
         layout.addWidget(self.controls_box)
 
         actions = QHBoxLayout()
@@ -255,10 +293,16 @@ class PowerCard:
             return
         payload = {'idle_sleep_seconds': self.sleep_min.value() * 60,
                    'low_power_percent': self.low_power.value()}
+        if not self.is_v3 and self.battery_curve is not None:
+            payload['battery_curve'] = self.battery_curve.currentData()
         if self.is_v3 and self.rgb_spin is not None and self.smart_dim is not None:
             payload['rgb_brightness'] = self.rgb_spin.value()
             payload['led_max_battery_brightness'] = self.rgb_spin.value()
             payload['smart_illumination'] = self.smart_dim.currentData()
+            if self.chroma_effect is not None and self.chroma_effect.currentData() is not None:
+                payload['chroma_effect'] = self.chroma_effect.currentData()
+                if self.chroma_color is not None and self.chroma_effect.currentData() in ('static', 'breathing', 'reactive'):
+                    payload['chroma_color'] = self.chroma_color.text().strip() or '#00ff00'
         self.send('power-apply', payload, 'Saving hardware power settings…')
 
     def apply_max_battery(self):
@@ -284,9 +328,13 @@ class PowerCard:
         self.read_button.setEnabled(enabled and connected)
         self.preset_button.setEnabled(enabled and connected)
         self.apply_button.setEnabled(writable)
-        for widget in (self.sleep_min, self.low_power, self.rgb_spin, self.smart_dim):
+        for widget in (self.sleep_min, self.low_power, self.battery_curve,
+                       self.rgb_spin, self.smart_dim, self.chroma_effect):
             if widget is not None:
                 widget.setEnabled(writable)
+        if self.chroma_color is not None and self.chroma_effect is not None:
+            self.chroma_color.setEnabled(
+                writable and self.chroma_effect.currentData() in ('static', 'breathing', 'reactive'))
 
     def show_view(self, view):
         self.view = view
@@ -308,12 +356,27 @@ class PowerCard:
             parts.append(f'low-power {low_pct}%')
         if isinstance(polling, int):
             parts.append(f'{polling} Hz')
+        if not self.is_v3 and self.battery_curve is not None:
+            curve = view.get('battery_curve')
+            idx = self.battery_curve.findData(curve)
+            if idx >= 0:
+                self.battery_curve.setCurrentIndex(idx)
+                parts.append(f'battery {curve}')
         if self.is_v3:
             rgb = view.get('chroma_brightness') or {}
             levels = [info['percent'] for info in rgb.values() if isinstance(info, dict) and 'percent' in info]
             if levels and self.rgb_spin is not None:
                 self.rgb_spin.setValue(max(levels))
                 parts.append(f'RGB {max(levels)}%')
+            effects = view.get('chroma_effects') or {}
+            first_effect = next((info for info in effects.values() if isinstance(info, dict) and info.get('effect')), None)
+            if first_effect is not None:
+                color = (first_effect.get('colors') or [''])[0]
+                parts.append(f"effect {first_effect['effect']}" + (f' {color}' if color else ''))
+                if color and self.chroma_color is not None:
+                    self.chroma_color.setText(color)
+            if self.chroma_effect is not None:
+                self.chroma_effect.setCurrentIndex(0)
             si = view.get('smart_illumination')
             if isinstance(si, dict) and self.smart_dim is not None:
                 key = si['mode'] if si.get('enabled') else 'disabled'

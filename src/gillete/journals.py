@@ -17,7 +17,7 @@ MAX_FILES = 4096
 
 FINISHED = frozenset({'normal-mode-restored', 'applied-readback-verified', 'rolled-back-readback-verified',
                       'restored-readback-verified'})
-SERVICE_KINDS = frozenset({'driver-mode', 'device-setting', 'device-settings', 'device-power'})
+SERVICE_KINDS = frozenset({'driver-mode', 'device-setting', 'device-settings', 'device-power', 'device-extras'})
 
 MODE_STEP = 'Unplug and replug the receiver, or enable and disable the mouse'
 NATIVE_STEP = ('Undo or recover it from the native save view: '
@@ -137,7 +137,7 @@ def scan_interrupted(directory, owned_leases=()):
         if kind == 'driver-mode':
             if status in ('prepared', 'driver-mode-active') and path.name not in owned:
                 result.append(_entry(path, document, MODE_STEP))
-        elif kind in (None, 'device-setting', 'device-settings', 'device-power'):
+        elif kind in (None, 'device-setting', 'device-settings', 'device-power', 'device-extras'):
             if kind is None and not isinstance(document.get('entries'), list):
                 continue
             if status in ('prepared', 'restore-required', 'recovery-required'):

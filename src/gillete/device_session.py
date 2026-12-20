@@ -26,10 +26,11 @@ from .hid import TransportBusy, device_io
 from .hypershift import availability
 from .keyboard_map import KeyboardLost
 from .macros import KeyLedger
+from .model import MODELS
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
 from .profiles import PreparedConfig
-from .reports import decode, notification_kind
+from .reports import decode, decode_wired, notification_kind, side_plate_notice
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
 
@@ -214,6 +215,7 @@ class DeviceSession:
         self.launch_waiters = set()
         self.needs_mode_check = False
         self.sleeping = False
+        self.side_plate = '12-button'
         self.last_input_at = 0.0
         # The PreparedConfig the full preflight (device checks and native
         # macro verification) ran against, and the last one the device check
@@ -346,10 +348,19 @@ class DeviceSession:
                     raise DeviceUnavailable('Mouse input disconnected')
                 decoder = self.hardware.decode if self.hardware else decode
                 interface = self.fds[fd]
-                frame = decoder(self.device.model, interface, raw)
+                if decoder in (decode, decode_wired):
+                    frame = decoder(self.device.model, interface, raw, side_plate=self.side_plate)
+                else:
+                    frame = decoder(self.device.model, interface, raw)
                 if frame is not None:
                     self.frames.put_nowait((time.monotonic(), self.engine.generation, frame))
                 else:
+                    if self.device.model == MODELS[1]:
+                        plate = side_plate_notice(interface, raw)
+                        if plate is not None:
+                            if self.side_plate != plate:
+                                logger.info('%s: detected side plate %s', self.device.model, plate)
+                            self.side_plate = plate
                     notice = notification_kind(interface, raw)
                     if notice == 'link_down':
                         was_sleeping = self.sleeping
@@ -845,6 +856,19 @@ class DeviceSession:
             if wrote:
                 self.last_polling_write_at = time.monotonic()
         return outcome
+
+    async def read_extras(self):
+        """Read-only V3 HyperScroll Pro and V2/V3 optical sensor settings."""
+        if not self.ready or self.io is None:
+            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
+        from .hardware_extras import read_extras
+        return await self.hardware_call(read_extras, self.io)
+
+    async def apply_extras(self, draft):
+        """Apply journaled V3 HyperScroll Pro or V2/V3 sensor calibration changes."""
+        if not self.ready or self.controls is None:
+            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
+        return await self.hardware_call(self.controls.apply_extras, draft)
 
     async def run(self):
         tasks = []

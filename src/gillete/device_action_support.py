@@ -60,6 +60,8 @@ def support(action, model, snapshot=None):
             return Support(True, 'No effect: only one onboard slot is assigned. Use Switch profile for Linux profiles.')
         return Support(False, 'Cycling multiple onboard slots from the Linux service is not implemented. '
                               'Use Switch profile for Linux profiles, or choose another software mapping.')
+    if action.target in ('scroll_stage_up', 'scroll_stage_down'):
+        return Support(True, 'Cycles the V3 Pro HyperScroll Pro presets through the running service.')
     try:
         decode_wheel_mode(bytes.fromhex(snapshot.metadata['wheel_mode']))
     except (KeyError, TypeError, ValueError):

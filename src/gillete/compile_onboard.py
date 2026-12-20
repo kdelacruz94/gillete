@@ -104,6 +104,8 @@ def encode_action(action: Action, model: str) -> bytes:
     if action.kind == 'device':
         if model != MODELS[1]:
             raise SoftwareOnly('This native device action is supported only on the V3')
+        if action.target not in {'wheel_mode_cycle', 'onboard_profile_cycle'}:
+            raise SoftwareOnly('HyperScroll preset cycling requires the Linux service')
         return bytes.fromhex('12010100000000' if action.target == 'wheel_mode_cycle' else '07010400000000')
     if action.kind == "disabled":
         return bytes(7)

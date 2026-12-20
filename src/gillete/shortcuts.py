@@ -76,7 +76,10 @@ DPI_TARGET_LABELS = {"up": "DPI up", "down": "DPI down", "cycle_up": "DPI cycle 
 
 def describe(action) -> str:
     if action.kind == 'device':
-        return {'wheel_mode_cycle': 'Cycle wheel mode', 'onboard_profile_cycle': 'Cycle onboard profile'}[action.target]
+        return {'wheel_mode_cycle': 'Cycle wheel mode',
+                'onboard_profile_cycle': 'Cycle onboard profile',
+                'scroll_stage_up': 'Next HyperScroll preset',
+                'scroll_stage_down': 'Previous HyperScroll preset'}[action.target]
     if action.kind == "scroll":
         direction = ("up" if action.value > 0 else "down") if action.axis == "REL_WHEEL" else ("right" if action.value > 0 else "left")
         if action.playback == "once":

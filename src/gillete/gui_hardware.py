@@ -605,6 +605,10 @@ class HardwarePanel(QWidget):
                 summary = 'Restore the normal input mode from this interrupted service session?'
             elif document.get('kind') in ('device-setting', 'device-settings'):
                 summary = 'Restore the original device settings from this journal?'
+            elif document.get('kind') == 'device-power':
+                summary = 'Restore the original hardware power and lighting settings from this journal?'
+            elif document.get('kind') == 'device-extras':
+                summary = 'Restore the original HyperScroll and optical sensor settings from this journal?'
             elif document.get('kind') == 'native-macro-profile-transaction':
                 from .native_profile_transaction import validate_recovery, recovery
                 preview = validate_recovery(document, path)

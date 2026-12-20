@@ -269,6 +269,9 @@ def restore(device: Device, journal: Path, dependencies=None) -> dict:
         if document.get('kind') == 'device-power':
             from .power_controls import PowerTransaction
             return PowerTransaction(io, journal, serial).restore(document)
+        if document.get('kind') == 'device-extras':
+            from .hardware_extras import ExtrasTransaction
+            return ExtrasTransaction(io, journal, serial).restore(document)
         if document.get("kind") is not None:
             raise ProtocolError("Unknown recovery journal kind")
         return Programmer(io, journal, serial, inventory(io)).restore(dependencies)

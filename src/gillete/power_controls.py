@@ -15,23 +15,33 @@ import os
 from pathlib import Path
 
 from .onboard import durable_json
-from .power_reads import SMART_DIM_MODES, decode_chroma_brightness, decode_idle_sleep, decode_low_power_percent
+from .power_reads import (CHROMA_EFFECTS, DISCHARGE_CURVES, SMART_DIM_MODES,
+                          decode_chroma_brightness, decode_chroma_effect,
+                          decode_idle_sleep, decode_low_power_percent)
 from .protocol import Command, ProtocolError
 
 
 WIRELESS_PRODUCTS = (0xB4, 0xE8)
 V3_RGB_REGIONS = (('rgb_scroll_wheel', 1), ('rgb_logo', 4))
+V3_EFFECT_REGIONS = (('chroma_effect_scroll_wheel', 1), ('chroma_effect_logo', 4))
 SMART_DIM_BY_NAME = {name: code for code, name in SMART_DIM_MODES.items()}
 SMART_DIM_CHOICES = ('off', 'quarter', 'half', 'disabled')
+CURVE_BY_NAME = {name: code for code, name in DISCHARGE_CURVES.items()}
+CURVE_CHOICES = ('alkaline', 'nimh', 'lithium')
+EFFECT_BY_NAME = {name: code for code, name in CHROMA_EFFECTS.items()}
+EFFECT_CHOICES = ('off', 'static', 'breathing', 'spectrum', 'reactive')
 
 # (category, setter, getter, query_payload, allowed_products)
 POWER_SPECS = {
     'idle_sleep_seconds': (7, 0x03, 0x83, bytes(2), WIRELESS_PRODUCTS),
     'low_power_percent': (7, 0x01, 0x81, bytes(1), WIRELESS_PRODUCTS),
+    'battery_curve': (7, 0x14, 0x94, bytes(1), (0xB4,)),
     'led_max_battery_brightness': (7, 0x02, 0x82, bytes(1), (0xE8,)),
     'smart_illumination': (7, 0x13, 0x93, bytes((1, 0, 0)), (0xE8,)),
     'rgb_scroll_wheel': (15, 0x04, 0x84, bytes((1, 1, 0)), (0xE8,)),
     'rgb_logo': (15, 0x04, 0x84, bytes((1, 4, 0)), (0xE8,)),
+    'chroma_effect_scroll_wheel': (15, 0x02, 0x82, bytes((1, 1)) + bytes(78), (0xE8,)),
+    'chroma_effect_logo': (15, 0x02, 0x82, bytes((1, 4)) + bytes(78), (0xE8,)),
 }
 
 
@@ -63,6 +73,44 @@ def encode_smart_illumination(value: str, before: bytes | None = None) -> bytes:
     return bytes((profile, 1, SMART_DIM_BY_NAME[value]))
 
 
+def encode_battery_curve(value: str) -> bytes:
+    if not isinstance(value, str) or value not in CURVE_CHOICES:
+        raise ProtocolError('Battery chemistry curve must be one of: alkaline, nimh, lithium')
+    return bytes((CURVE_BY_NAME[value],))
+
+
+def parse_rgb_hex(color: str) -> tuple[int, int, int]:
+    if not isinstance(color, str):
+        raise ProtocolError('RGB color must be a #RRGGBB hex string')
+    raw = color.strip().removeprefix('#')
+    if len(raw) != 6:
+        raise ProtocolError('RGB color must be a #RRGGBB hex string')
+    try:
+        return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+    except ValueError as error:
+        raise ProtocolError('RGB color must be a #RRGGBB hex string') from error
+
+
+def encode_chroma_effect(effect: str, color: str | None, *, region: int, profile: int = 1) -> bytes:
+    if not isinstance(effect, str) or effect not in EFFECT_CHOICES:
+        raise ProtocolError('Chroma effect must be one of: off, static, breathing, spectrum, reactive')
+    effect_id = EFFECT_BY_NAME[effect]
+    if effect in ('off', 'spectrum'):
+        return bytes((profile, region, effect_id, 0, 0, 0))
+    if effect == 'breathing' and not color:
+        return bytes((profile, region, effect_id, 0, 0, 0))
+    r, g, b = parse_rgb_hex(color or '#00ff00')
+    rate = 2 if effect == 'reactive' else 0
+    return bytes((profile, region, effect_id, 0, rate, 1, r, g, b))
+
+
+def _trim_effect_bytes(raw: bytes) -> bytes:
+    if len(raw) < 6:
+        return raw
+    needed = 6 + raw[5] * 3
+    return raw[:needed] if needed <= len(raw) else raw
+
+
 def validate_field_bytes(name: str, raw: bytes, product: int):
     if name not in POWER_SPECS or product not in POWER_SPECS[name][4]:
         raise ProtocolError(f'Power setting {name} is not supported on this mouse')
@@ -72,6 +120,9 @@ def validate_field_bytes(name: str, raw: bytes, product: int):
             raise ProtocolError('Idle sleep bytes out of supported 60..900 s range')
     elif name == 'low_power_percent':
         decode_low_power_percent(raw)
+    elif name == 'battery_curve':
+        if len(raw) != 1 or raw[0] not in DISCHARGE_CURVES:
+            raise ProtocolError('Unexpected battery-curve payload')
     elif name == 'led_max_battery_brightness':
         if len(raw) != 1:
             raise ProtocolError('Unexpected LED max battery brightness payload length')
@@ -80,15 +131,20 @@ def validate_field_bytes(name: str, raw: bytes, product: int):
             raise ProtocolError('Unexpected smart-illumination payload')
     elif name in ('rgb_scroll_wheel', 'rgb_logo'):
         decode_chroma_brightness(raw)
+    elif name in ('chroma_effect_scroll_wheel', 'chroma_effect_logo'):
+        decode_chroma_effect(raw)
 
 
 @dataclass(frozen=True)
 class PowerDraft:
     idle_sleep_seconds: int | None = None
     low_power_percent: int | None = None
+    battery_curve: str | None = None
     led_max_battery_brightness: int | None = None
     smart_illumination: str | None = None
     rgb_brightness: int | None = None
+    chroma_effect: str | None = None
+    chroma_color: str | None = None
 
 
 def max_battery_preset(product: int) -> PowerDraft:
@@ -107,6 +163,10 @@ def _target_bytes(draft: PowerDraft, product: int, before: dict[str, bytes]) -> 
         after['idle_sleep_seconds'] = encode_idle_sleep(draft.idle_sleep_seconds)
     if draft.low_power_percent is not None:
         after['low_power_percent'] = encode_low_power_percent(draft.low_power_percent)
+    if draft.battery_curve is not None:
+        if product != 0xB4:
+            raise ProtocolError('Battery chemistry curve is supported only on the Naga V2 HyperSpeed')
+        after['battery_curve'] = encode_battery_curve(draft.battery_curve)
     if draft.led_max_battery_brightness is not None:
         if product != 0xE8:
             raise ProtocolError('LED max battery brightness is supported only on the wireless V3 Pro')
@@ -124,6 +184,13 @@ def _target_bytes(draft: PowerDraft, product: int, before: dict[str, bytes]) -> 
         for field_name, region in V3_RGB_REGIONS:
             profile = before[field_name][0] if len(before.get(field_name, b'')) == 3 else 1
             after[field_name] = bytes((profile, region, level))
+    if draft.chroma_effect is not None:
+        if product != 0xE8:
+            raise ProtocolError('Chroma RGB effects are supported only on the wireless V3 Pro')
+        for field_name, region in V3_EFFECT_REGIONS:
+            profile = before[field_name][0] if len(before.get(field_name, b'')) >= 6 else 1
+            after[field_name] = encode_chroma_effect(draft.chroma_effect, draft.chroma_color,
+                                                     region=region, profile=profile)
     return after
 
 
@@ -133,6 +200,10 @@ def requested_fields(draft: PowerDraft, product: int) -> list[str]:
         fields.append('idle_sleep_seconds')
     if draft.low_power_percent is not None:
         fields.append('low_power_percent')
+    if draft.battery_curve is not None:
+        if product != 0xB4:
+            raise ProtocolError('Battery chemistry curve is supported only on the Naga V2 HyperSpeed')
+        fields.append('battery_curve')
     if draft.led_max_battery_brightness is not None:
         if product != 0xE8:
             raise ProtocolError('LED max battery brightness is supported only on the wireless V3 Pro')
@@ -145,6 +216,10 @@ def requested_fields(draft: PowerDraft, product: int) -> list[str]:
         if product != 0xE8:
             raise ProtocolError('RGB brightness is supported only on the wireless V3 Pro')
         fields.extend(name for name, _region in V3_RGB_REGIONS)
+    if draft.chroma_effect is not None:
+        if product != 0xE8:
+            raise ProtocolError('Chroma RGB effects are supported only on the wireless V3 Pro')
+        fields.extend(name for name, _region in V3_EFFECT_REGIONS)
     return fields
 
 
@@ -166,7 +241,10 @@ class PowerTransaction:
         for name in POWER_SPECS:
             if name in names:
                 category, _setter, getter, payload, _products = POWER_SPECS[name]
-                result[name] = self.io._exchange(Command(category, getter, payload))
+                raw = self.io._exchange(Command(category, getter, payload))
+                if name.startswith('chroma_effect_'):
+                    raw = _trim_effect_bytes(raw)
+                result[name] = raw
         return result
 
     def write(self, values: dict[str, bytes], selected=None):

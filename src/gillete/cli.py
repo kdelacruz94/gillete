@@ -30,10 +30,15 @@ def main(argv=None):
     power_set.add_argument('--sleep-seconds', type=int, help='Hardware idle sleep timeout (60..900 s)')
     power_set.add_argument('--low-power', type=int, help='Low-power mode battery threshold (5..100%%)')
     power_set.add_argument('--polling', type=int, choices=(125, 500, 1000), help='Receiver polling rate in Hz')
+    power_set.add_argument('--battery-curve', choices=('alkaline', 'nimh', 'lithium'),
+                           help='V2 AA battery chemistry discharge curve')
     power_set.add_argument('--rgb-brightness', type=int, help='V3 Pro RGB brightness (0..100%%)')
     power_set.add_argument('--led-max-battery', type=int, help='V3 Pro max LED brightness on battery (0..100%%)')
     power_set.add_argument('--smart-dim', choices=('off', 'quarter', 'half', 'disabled'),
                            help='V3 Pro smart illumination dimming mode')
+    power_set.add_argument('--effect', choices=('off', 'static', 'breathing', 'spectrum', 'reactive'),
+                           help='V3 Pro Chroma quick RGB lighting effect')
+    power_set.add_argument('--color', help='V3 Pro Chroma effect hex color (#RRGGBB)')
     power_set.add_argument('--json', action='store_true', help='Print result as JSON')
     power_poll = power_sub.add_parser('polling', help='Configure flash-safe per-profile polling rate override')
     power_poll.add_argument('--model', required=True, choices=('v2', 'v3'))
@@ -41,6 +46,23 @@ def main(argv=None):
     power_poll.add_argument('--hz', required=True, choices=('125', '500', '1000', 'off'),
                             help='Polling rate for this profile, or off to clear')
     power_poll.add_argument('--json', action='store_true', help='Print result as JSON')
+    extras = sub.add_parser('extras', help='Inspect or tune V3 HyperScroll Pro and V2/V3 optical sensor settings')
+    extras.add_argument('--model', choices=('v2', 'v3'), help='Target only one mouse model')
+    extras.add_argument('--json', action='store_true', help='Print the scroll and sensor report as JSON')
+    extras_sub = extras.add_subparsers(dest='extras_action')
+    extras_set = extras_sub.add_parser('set', help='Apply journaled, readback-verified scroll or sensor settings')
+    extras_set.add_argument('--model', required=True, choices=('v2', 'v3'))
+    extras_set.add_argument('--wheel-mode', choices=('tactile', 'free_spin', 'smart_reel'),
+                            help='V3 Pro wheel mode')
+    extras_set.add_argument('--scroll-stage',
+                            choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom'),
+                            help='V3 Pro HyperScroll haptic preset')
+    extras_set.add_argument('--scroll-accel', choices=('on', 'off'), help='V3 Pro scroll acceleration')
+    extras_set.add_argument('--browsing-mode', choices=('on', 'off'), help='V3 Pro haptic browsing mode')
+    extras_set.add_argument('--smart-tracking', choices=('on', 'off'), help='Optical sensor Smart Tracking')
+    extras_set.add_argument('--lift-off', choices=('low', 'medium', 'high'),
+                            help='Optical sensor lift-off distance')
+    extras_set.add_argument('--json', action='store_true', help='Print result as JSON')
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")
     snapshot.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
     recovery = sub.add_parser("recover", help="Explicitly restore a matching mouse from its recovery journal")
@@ -93,10 +115,13 @@ def main(argv=None):
                 for key, value in (('preset', args.preset),
                                    ('idle_sleep_seconds', args.sleep_seconds),
                                    ('low_power_percent', args.low_power),
+                                   ('battery_curve', args.battery_curve),
                                    ('polling', args.polling),
                                    ('rgb_brightness', args.rgb_brightness),
                                    ('led_max_battery_brightness', args.led_max_battery),
-                                   ('smart_illumination', args.smart_dim)):
+                                   ('smart_illumination', args.smart_dim),
+                                   ('chroma_effect', args.effect),
+                                   ('chroma_color', args.color)):
                     if value is not None:
                         payload[key] = value
                 if not payload:
@@ -131,6 +156,40 @@ def main(argv=None):
                     print(json.dumps(results, indent=2))
                 else:
                     print_power_report(results, MODEL_NAMES)
+        elif args.command == 'extras':
+            from .mapping_view import MODEL_NAMES
+            from .service import request
+            cfg = store.path if args.config else None
+            if args.extras_action == 'set':
+                model = MODELS[0 if args.model == 'v2' else 1]
+                payload = {}
+                for key, value in (('wheel_mode', args.wheel_mode),
+                                   ('scroll_stage', args.scroll_stage),
+                                   ('scroll_acceleration', None if args.scroll_accel is None else args.scroll_accel == 'on'),
+                                   ('scroll_browsing_mode', None if args.browsing_mode is None else args.browsing_mode == 'on'),
+                                   ('smart_tracking', None if args.smart_tracking is None else args.smart_tracking == 'on'),
+                                   ('lift_off_distance', args.lift_off)):
+                    if value is not None:
+                        payload[key] = value
+                if not payload:
+                    raise ValueError('Choose at least one scroll or sensor setting to change')
+                info = asyncio.run(request('extras-apply', model=model, settings=payload, config_path=cfg))
+                if args.json:
+                    print(json.dumps({model: info}, indent=2))
+                else:
+                    print_extras_report({model: info}, MODEL_NAMES)
+            else:
+                targets = [MODELS[0 if args.model == 'v2' else 1]] if args.model else list(MODELS)
+                results = {}
+                for model in targets:
+                    try:
+                        results[model] = asyncio.run(request('extras-read', model=model, config_path=cfg))
+                    except RuntimeError as error:
+                        results[model] = {'error': str(error)}
+                if args.json:
+                    print(json.dumps(results, indent=2))
+                else:
+                    print_extras_report(results, MODEL_NAMES)
         elif args.command == 'daemon':
             import logging
             from .service import Daemon
@@ -211,11 +270,42 @@ def print_power_report(results, model_names):
         if info.get('chroma_brightness'):
             parts = [f"{k}={v['percent']}%" for k, v in info['chroma_brightness'].items()]
             print(f"  RGB brightness:     {', '.join(parts)}")
+        if info.get('chroma_effects'):
+            parts = [f"{k}={v['effect']}" + (f"({','.join(v['colors'])})" if v.get('colors') else '')
+                     for k, v in info['chroma_effects'].items()]
+            print(f"  RGB effects:        {', '.join(parts)}")
         if info.get('profile_polling'):
             parts = [f"{k}={v} Hz" for k, v in sorted(info['profile_polling'].items())]
             print(f"  Profile polling:    {', '.join(parts)}")
         for tip in info.get('recommendations') or ():
             print(f"  Tip: {tip}")
+
+
+def print_extras_report(results, model_names):
+    for model, info in results.items():
+        print(f"{model_names[model]}:")
+        if 'error' in info:
+            print(f"  {info['error']}")
+            continue
+        if 'wheel_mode' in info:
+            print(f"  Wheel mode:         {info['wheel_mode']}")
+        if 'scroll_stage' in info:
+            st = info['scroll_stage']
+            print(f"  HyperScroll preset: {st['name']} (stage {st['stage']})")
+        if 'scroll_stage_info' in info:
+            stages = ', '.join(info['scroll_stage_info'].get('stages') or ())
+            if stages:
+                print(f"  Available presets:  {stages}")
+        if 'scroll_acceleration' in info:
+            print(f"  Scroll accel:       {'on' if info['scroll_acceleration'] else 'off'}")
+        if 'scroll_browsing_mode' in info:
+            print(f"  Browsing mode:      {'on' if info['scroll_browsing_mode'] else 'off'}")
+        if 'smart_tracking' in info:
+            print(f"  Smart Tracking:     {'on' if info['smart_tracking'] else 'off'}")
+        if 'lift_off_distance' in info:
+            print(f"  Lift-off distance:  {info['lift_off_distance']['distance']}")
+        if info.get('unsupported'):
+            print(f"  Unavailable:        {', '.join(sorted(info['unsupported']))}")
 
 
 def owned_leases():

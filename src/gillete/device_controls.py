@@ -11,7 +11,7 @@ from uuid import uuid4
 from .onboard import durable_json
 from .device_action_support import decode_wheel_mode
 from .journals import SERVICE, finished
-from .protocol import Command, ProtocolError
+from .protocol import Command, DeviceUnavailable, ProtocolError
 from .settings import (POLLING, SPECS, SettingsPlan, SettingsTransaction, Stages, decode_dpi, decode_polling,
                        encode_dpi, plan as plan_settings, query, validate_pair)
 
@@ -21,6 +21,8 @@ class Controls:
         self.io, self.snapshot, self.state = io, snapshot, state
 
     def read(self, category, operation, payload):
+        if (category, operation) == (0x15, 0x80):
+            return self.io._exchange(Command(category, operation, payload))
         return self.io.execute(Command(category, operation, payload))
 
     def write_checked(self, category, setter, getter, before, after, query):
@@ -115,6 +117,12 @@ class Controls:
         path = self.state / f'power-{uuid4().hex}.json'
         return PowerTransaction(self.io, path, self.snapshot.serial, mode=3, owner=SERVICE).apply(draft)
 
+    def apply_extras(self, draft):
+        """Apply journaled HyperScroll Pro and optical sensor changes in driver mode."""
+        from .hardware_extras import ExtrasTransaction
+        path = self.state / f'extras-{uuid4().hex}.json'
+        return ExtrasTransaction(self.io, path, self.snapshot.serial, mode=3, owner=SERVICE).apply(draft)
+
     def require_writable(self):
         if self.io.product == 0xE7:
             raise ProtocolError('Wired DPI and polling writes still need hardware validation')
@@ -153,6 +161,27 @@ class Controls:
             # Switching hardware banks also replaces the stored fallback map.
             # Keep this unavailable until that full transition is implemented.
             raise ProtocolError('Multiple onboard-bank cycling is not integrated with the service yet')
+        if target in ('scroll_stage_up', 'scroll_stage_down'):
+            self.require_writable()
+            query_stage = bytes((1, 0))
+            before = self.read(0x15, 0x80, query_stage)
+            if len(before) != 2 or not 1 <= before[1] <= 6:
+                raise ProtocolError('Unrecognized HyperScroll active stage response')
+            count = getattr(self, '_scroll_stage_count', None)
+            if count is None:
+                try:
+                    info = self.io._exchange(Command(0x15, 0x87, bytes((before[0],)) + bytes(8)))
+                    count = info[1] if len(info) >= 3 and 1 <= info[1] <= 6 else 6
+                except DeviceUnavailable:
+                    raise
+                except (OSError, ProtocolError):
+                    count = 6
+                self._scroll_stage_count = count
+            limit = max(count, before[1])
+            step = 1 if target == 'scroll_stage_up' else -1
+            nxt = ((before[1] - 1 + step) % limit) + 1
+            self.write_checked(0x15, 0x00, 0x80, before, bytes((before[0], nxt)), query_stage)
+            return
         if target != 'wheel_mode_cycle':
             raise ProtocolError('Unsupported native control')
         query = bytes((1, 0))
@@ -163,7 +192,7 @@ class Controls:
 
 def restore_setting(io, path, document):
     signature = (document.get('category'), document.get('setter'), document.get('getter'))
-    if signature not in {(4, 6, 0x86), (2, 0x30, 0xB0)}:
+    if signature not in {(4, 6, 0x86), (2, 0x30, 0xB0), (0x15, 0x00, 0x80)}:
         raise ProtocolError('Unsupported device-setting recovery')
     if document.get('serial') != io.device_serial() or document.get('product') != io.product:
         raise ProtocolError('Setting journal belongs to another mouse')
@@ -175,13 +204,17 @@ def restore_setting(io, path, document):
         Stages.decode(before, io.product)
         if query != b'\1' + bytes(37):
             raise ProtocolError('Invalid DPI recovery table')
+    elif signature[0] == 0x15:
+        if io.product not in (0xE7, 0xE8) or query != b'\1\0' or len(before) != 2 or not 1 <= before[1] <= 6:
+            raise ProtocolError('Invalid HyperScroll stage recovery')
     elif io.product not in (0xE7, 0xE8) or query != b'\1\0' or before not in (b'\1\0', b'\1\1', b'\1\2'):
         raise ProtocolError('Invalid wheel-mode recovery')
     category, setter, getter = signature
     document['status'] = 'restore-required'
     durable_json(path, document)
     io._exchange(Command(category, setter, before))
-    if io.execute(Command(category, getter, query)) != before:
+    readback = (io._exchange if (category, getter) == (0x15, 0x80) else io.execute)(Command(category, getter, query))
+    if readback != before:
         raise ProtocolError('Setting restore readback mismatch')
     document['status'] = 'restored-readback-verified'
     durable_json(path, document)
