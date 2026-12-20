@@ -37,6 +37,7 @@ class Engine:
         self.disarmed: set[str] = set()
         self.shift_holders: set[str] = set()
         self.on_hold_changed: Callable[[], None] | None = None
+        self.on_profile_changed: Callable[[str], None] | None = None
         self.shift_latched = False
         self.generation = 0
         self.instance = f"device:{id(self)}"
@@ -170,6 +171,8 @@ class Engine:
     async def change_profile(self, profile: Profile):
         await self.cancel()
         self.profile = profile
+        if self.on_profile_changed is not None:
+            self.on_profile_changed(profile.id)
 
     async def disconnect(self):
         await self.cancel(preserve_pointer=False)

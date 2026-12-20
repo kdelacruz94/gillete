@@ -12,8 +12,8 @@ from .onboard import durable_json
 from .device_action_support import decode_wheel_mode
 from .journals import SERVICE, finished
 from .protocol import Command, ProtocolError
-from .settings import (SPECS, SettingsPlan, SettingsTransaction, Stages, decode_dpi, encode_dpi,
-                       plan as plan_settings, query, validate_pair)
+from .settings import (POLLING, SPECS, SettingsPlan, SettingsTransaction, Stages, decode_dpi, decode_polling,
+                       encode_dpi, plan as plan_settings, query, validate_pair)
 
 
 class Controls:
@@ -90,6 +90,24 @@ class Controls:
                  'dpi': encode_dpi(before['dpi'], target, product)}
         self.transaction(SettingsPlan(before, after))
         return True
+
+    def set_polling(self, hz: int) -> bool:
+        """Set receiver polling rate (125, 500 or 1000 Hz) via journaled transaction; False if unchanged."""
+        product = self.io.product
+        self.require_writable()
+        if type(hz) is not int or hz not in POLLING:
+            raise ProtocolError('Supported receiver polling rates are 125, 500 and 1000 Hz')
+        before = self.io.execute(query('polling'))
+        if decode_polling(before, product) == hz:
+            return False
+        self.transaction(SettingsPlan({'polling': before}, {'polling': bytes((POLLING[hz],))}))
+        return True
+
+    def apply_power(self, draft):
+        """Apply journaled hardware power/lighting changes in driver mode."""
+        from .power_controls import PowerTransaction
+        path = self.state / f'power-{uuid4().hex}.json'
+        return PowerTransaction(self.io, path, self.snapshot.serial, mode=3, owner=SERVICE).apply(draft)
 
     def require_writable(self):
         if self.io.product == 0xE7:

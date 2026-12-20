@@ -68,7 +68,11 @@ receiver reading.
 the battery information, keyed by model. Both read the service cache.
 `gillete power` performs an explicit read-only query of awake mice for their
 hardware idle-sleep timer, low-power threshold, polling rate and V3 RGB
-brightness without waking sleeping mice. Opening
+brightness without waking sleeping mice. `gillete power set` (and the
+**Battery & power saving** card on each mouse's Performance page) applies
+journaled, readback-verified power and RGB changes, and `gillete power polling`
+configures flash-safe per-profile polling rates (with asymmetric alt-tab
+debounce). Opening
 the editor or checking the bar sends no battery queries to idle mice.
 
 #### Optional Noctalia bar widget

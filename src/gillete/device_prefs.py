@@ -16,7 +16,7 @@ from pathlib import Path
 from .model import MODELS
 from .onboard import durable_json
 from .profiles import read_capped_bytes
-from .settings import DPI_MAX
+from .settings import DPI_MAX, POLLING
 
 
 logger = logging.getLogger(__name__)
@@ -36,12 +36,22 @@ def preference_path(profile_path: Path):
 
 
 def default_entry():
-    return {'dpi': None, 'keep_dpi': True}
+    return {'dpi': None, 'keep_dpi': True, 'profile_polling': {}}
 
 
 def valid_pair(value):
     return (isinstance(value, (list, tuple)) and len(value) == 2
             and all(type(v) is int and 100 <= v <= DPI_LIMIT for v in value))
+
+
+def valid_profile_polling(value):
+    if not isinstance(value, dict) or len(value) > 200:
+        return None
+    cleaned = {}
+    for profile_id, hz in value.items():
+        if isinstance(profile_id, str) and 1 <= len(profile_id) <= 256 and type(hz) is int and hz in POLLING:
+            cleaned[profile_id] = hz
+    return cleaned
 
 
 class DevicePreferences:
@@ -74,12 +84,37 @@ class DevicePreferences:
                     self.entries[model]['dpi'] = tuple(entry['dpi'])
                 if type(entry.get('keep_dpi')) is bool:
                     self.entries[model]['keep_dpi'] = entry['keep_dpi']
+                polling_map = valid_profile_polling(entry.get('profile_polling'))
+                if polling_map is not None:
+                    self.entries[model]['profile_polling'] = polling_map
         except (OSError, ValueError, RecursionError) as error:
             logger.warning('Device preferences in %s were not read (%s); using defaults', self.path, error)
         return self.entries
 
     def entry(self, model):
-        return dict(self.load()[model])
+        raw = self.load()[model]
+        return {'dpi': raw['dpi'], 'keep_dpi': raw['keep_dpi']}
+
+    def profile_polling(self, model) -> dict[str, int]:
+        return dict(self.load()[model]['profile_polling'])
+
+    def polling_target(self, model, profile_id: str) -> int | None:
+        return self.load()[model]['profile_polling'].get(profile_id)
+
+    def set_profile_polling(self, model, profile_id: str, hz: int | None) -> bool:
+        if not isinstance(profile_id, str) or not 1 <= len(profile_id) <= 256:
+            raise ValueError('Invalid profile ID')
+        mapping = self.load()[model]['profile_polling']
+        if hz is None:
+            return mapping.pop(profile_id, None) is not None
+        if type(hz) is not int or hz not in POLLING:
+            raise ValueError('Supported receiver polling rates are 125, 500 and 1000 Hz')
+        if mapping.get(profile_id) == hz:
+            return False
+        if len(mapping) >= 200 and profile_id not in mapping:
+            raise ValueError('Too many per-profile polling overrides')
+        mapping[profile_id] = hz
+        return True
 
     def restore_target(self, model):
         """The DPI to set when this mouse's session starts, or None."""
@@ -103,7 +138,10 @@ class DevicePreferences:
 
     def document(self):
         return {'version': VERSION,
-                'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None, 'keep_dpi': entry['keep_dpi']}
+                'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None,
+                                 'keep_dpi': entry['keep_dpi'],
+                                 **({'profile_polling': dict(sorted(entry['profile_polling'].items()))}
+                                    if entry['profile_polling'] else {})}
                          for model, entry in self.load().items()}}
 
     def save(self, document=None, *, writer=durable_json):

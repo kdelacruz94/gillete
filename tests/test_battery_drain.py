@@ -752,3 +752,186 @@ def test_power_inspector_enforces_read_only_getters_and_decodes_v2_and_v3():
     assert v3['chroma_brightness']['side_panel']['percent'] == 0
     assert any('RGB lighting is active' in tip for tip in v3['recommendations'])
     assert READ_COMMANDS == allowlist_before
+
+
+def test_power_transaction_journals_verifies_rolls_back_and_gates_wired_v3(tmp_path):
+    from gillete import journals, power_controls
+    from gillete.power_controls import PowerDraft, PowerTransaction, max_battery_preset
+    from gillete.protocol import ProtocolError
+
+    class PowerMouse:
+        def __init__(self, product, regs, *, fail_on_write=None):
+            self.product = product
+            self.regs = dict(regs)
+            self.writes = []
+            self.fail_on_write = fail_on_write
+
+        def device_serial(self):
+            return 'serial-1'
+
+        def execute(self, cmd):
+            if (cmd.category, cmd.operation) == (0, 0x84):
+                return b'\3\0'
+            return self._exchange(cmd)
+
+        def _exchange(self, cmd):
+            key = (cmd.category, cmd.operation)
+            # Getters
+            if key == (7, 0x83):
+                return self.regs['idle_sleep_seconds']
+            if key == (7, 0x81):
+                return self.regs['low_power_percent']
+            if key == (7, 0x82):
+                return self.regs['led_max_battery_brightness']
+            if key == (7, 0x93):
+                return self.regs['smart_illumination']
+            if key == (15, 0x84):
+                return self.regs['rgb_scroll_wheel' if cmd.payload[1] == 1 else 'rgb_logo']
+            # Setters
+            self.writes.append((key, cmd.payload))
+            if self.fail_on_write == key:
+                self.fail_on_write = None
+                raise ProtocolError('Simulated setter failure')
+            if key == (7, 0x03):
+                self.regs['idle_sleep_seconds'] = cmd.payload
+            elif key == (7, 0x01):
+                self.regs['low_power_percent'] = cmd.payload
+            elif key == (7, 0x02):
+                self.regs['led_max_battery_brightness'] = cmd.payload
+            elif key == (7, 0x13):
+                self.regs['smart_illumination'] = cmd.payload
+            elif key == (15, 0x04):
+                self.regs['rgb_scroll_wheel' if cmd.payload[1] == 1 else 'rgb_logo'] = cmd.payload
+            return cmd.payload
+
+    # Wired V3 (0xE7) stays strictly gated.
+    wired = PowerMouse(0xE7, {'idle_sleep_seconds': (300).to_bytes(2, 'big')})
+    with pytest.raises(ProtocolError, match='Wired'):
+        PowerTransaction(wired, tmp_path / 'wired.json', 'serial-1', mode=3).apply(PowerDraft(idle_sleep_seconds=60))
+    assert wired.writes == []
+
+    # V2 max-battery preset writes sleep=60s and low_power=30% and verifies readback.
+    v2 = PowerMouse(0xB4, {'idle_sleep_seconds': (180).to_bytes(2, 'big'), 'low_power_percent': bytes((13,))})
+    j_v2 = tmp_path / 'power-v2.json'
+    doc = PowerTransaction(v2, j_v2, 'serial-1', mode=3, owner='service').apply(max_battery_preset(0xB4))
+    assert doc['status'] == 'applied-readback-verified'
+    assert v2.regs['idle_sleep_seconds'] == (60).to_bytes(2, 'big')
+    assert v2.regs['low_power_percent'] == bytes((77,))
+    # Re-applying identical preset writes nothing.
+    writes_before = len(v2.writes)
+    assert PowerTransaction(v2, tmp_path / 'power-v2-noop.json', 'serial-1', mode=3).apply(
+        max_battery_preset(0xB4)) == {'status': 'unchanged'}
+    assert len(v2.writes) == writes_before
+
+    # V3 rollback on mid-transaction failure restores earlier modified registers cleanly.
+    v3_init = {
+        'idle_sleep_seconds': (300).to_bytes(2, 'big'),
+        'low_power_percent': bytes((77,)),
+        'led_max_battery_brightness': bytes((85,)),
+        'smart_illumination': bytes((1, 1, 1)),
+        'rgb_scroll_wheel': bytes((1, 1, 85)),
+        'rgb_logo': bytes((1, 4, 85)),
+    }
+    v3_fail = PowerMouse(0xE8, v3_init, fail_on_write=(15, 0x04))
+    j_fail = tmp_path / 'power-v3-fail.json'
+    with pytest.raises(ProtocolError, match='Simulated setter failure'):
+        PowerTransaction(v3_fail, j_fail, 'serial-1', mode=3, owner='service').apply(max_battery_preset(0xE8))
+    assert v3_fail.regs == v3_init
+    assert json.loads(j_fail.read_text())['status'] == 'rolled-back-readback-verified'
+
+    # An interrupted prepared power journal is listed by scan_interrupted and cleanly restored.
+    v3_rec = PowerMouse(0xE8, dict(v3_init, idle_sleep_seconds=(60).to_bytes(2, 'big')))
+    j_rec = tmp_path / 'power-interrupted.json'
+    durable_json(j_rec, {
+        'version': 1, 'kind': 'device-power', 'product': 0xE8, 'serial': 'serial-1', 'status': 'prepared',
+        'before': {'idle_sleep_seconds': (300).to_bytes(2, 'big').hex()},
+        'after': {'idle_sleep_seconds': (60).to_bytes(2, 'big').hex()},
+    })
+    assert any(e['kind'] == 'device-power' and e['path'] == str(j_rec) for e in journals.scan_interrupted(tmp_path))
+    restored = PowerTransaction(v3_rec, j_rec, 'serial-1', mode=3).restore(json.loads(j_rec.read_text()))
+    assert restored['status'] == 'restored-readback-verified'
+    assert v3_rec.regs['idle_sleep_seconds'] == (300).to_bytes(2, 'big')
+    assert power_controls.encode_idle_sleep(60) == b'\x00\x3c'
+
+
+def test_per_profile_polling_debounce_protects_flash_on_quick_alt_tab_and_persists(tmp_path, monkeypatch):
+    from gillete.device_prefs import DevicePreferences
+    from gillete.profiles import Configuration, Window
+
+    prefs = DevicePreferences(tmp_path / 'devices.json')
+    assert prefs.set_profile_polling(V3, 'default', 125) is True
+    assert prefs.set_profile_polling(V3, 'game', 1000) is True
+    prefs.save()
+    reloaded = DevicePreferences(tmp_path / 'devices.json')
+    assert reloaded.polling_target(V3, 'default') == 125
+    assert reloaded.polling_target(V3, 'game') == 1000
+    assert reloaded.set_profile_polling(V3, 'game', None) is True
+    assert reloaded.polling_target(V3, 'game') is None
+
+    async def check():
+        monkeypatch.setattr(sessions, 'POLLING_STEP_UP_SECONDS', .04)
+        monkeypatch.setattr(sessions, 'POLLING_STEP_DOWN_SECONDS', .25)
+        monkeypatch.setattr(sessions, 'POLLING_MIN_WRITE_INTERVAL_SECONDS', .02)
+
+        store = ProfileStore(tmp_path / 'profiles.json')
+        config = Configuration(profiles={
+            'default': Profile('default', 'Desktop', Layers()),
+            'game': Profile('game', 'Game', Layers()),
+        })
+        store.save(config, expected_revision=0)
+        daemon = Daemon(store)
+        daemon.coordinator.available = True
+        daemon.preferences.set_profile_polling(V3, 'default', 125)
+        daemon.preferences.set_profile_polling(V3, 'game', 1000)
+
+        polling_writes = []
+
+        class StubControls:
+            def set_polling(self, hz):
+                polling_writes.append(hz)
+                return True
+
+        mouse = fake_mouse(monkeypatch, daemon, tmp_path, model=V3)
+        mouse.device.product_id = 0xE8
+        monkeypatch.setattr(sessions, 'Controls', lambda *_a: StubControls())
+        session, unused = mouse.make()
+        unused.close()
+        writers = three_inputs(monkeypatch, session)
+        session.polling_target = lambda pid: daemon.preferences.polling_target(V3, pid)
+        daemon.sessions[V3] = session
+        daemon.tasks[V3] = asyncio.create_task(session.run())
+        try:
+            await until_ready(daemon, session, V3)
+            # Initial desktop profile steps down to 125 Hz after step-up/initial settle.
+            await until(lambda: polling_writes == [125], timeout=1.0)
+            assert session.current_polling == 125
+
+            # Switch to game profile -> steps UP promptly (POLLING_STEP_UP_SECONDS = 0.04s).
+            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            await until(lambda: polling_writes == [125, 1000], timeout=1.0)
+
+            # Quick alt-tab to desktop for 0.08s (< 0.25s step-down debounce), then back to game -> ZERO writes!
+            await session.engine.change_profile(daemon.coordinator.config.profiles['default'])
+            await asyncio.sleep(.08)
+            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            await asyncio.sleep(.10)
+            assert polling_writes == [125, 1000]
+
+            # Stay on desktop past step-down debounce -> cleanly steps down to 125 Hz.
+            await session.engine.change_profile(daemon.coordinator.config.profiles['default'])
+            await until(lambda: polling_writes == [125, 1000, 125], timeout=1.0)
+
+            # While sleeping, profile switch must NOT write over RF!
+            writers['01'].send(LINK_DOWN)
+            await until(lambda: session.sleeping)
+            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            await asyncio.sleep(.12)
+            assert polling_writes == [125, 1000, 125]
+            assert Window().address == ''
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[V3], return_exceptions=True)
+
+    asyncio.run(check())

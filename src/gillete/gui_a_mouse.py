@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHea
 from .battery import view as battery_view
 from .gui_a_dpi import DpiCard
 from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, host, push, restyle, text
+from .gui_a_power import PowerCard
 from .gui_a_style import FROM_MOUSE, HYPERSHIFT, MUTED
 from .gui_photo import PhotoStage
 from .mapping_labels import LAYER_NAMES, explicit, hypershift_line
@@ -534,11 +535,12 @@ class MouseTab(QWidget):
 
     def performance_cards(self):
         self.dpi_card = DpiCard(self)
+        self.power_card = PowerCard(self)
         frame, layout = card('Direct settings', 'Read the active slot, then choose Edit DPI and polling. '
                             'You can review the changes before writing them.')
         self.direct_settings = frame
         layout.addWidget(self.perf_host)
-        return [self.dpi_card.frame, frame]
+        return [self.dpi_card.frame, self.power_card.frame, frame]
 
     def memory_cards(self):
         slots = ('The V2 has one onboard slot.' if self.model == MODELS[0] else
@@ -718,6 +720,7 @@ class MouseTab(QWidget):
         self.take_over.setVisible(state is not None and not controlled)
         self.direct_settings.setVisible(not self.dpi_card.connected())
         self.dpi_card.status_changed(self.subtabs.current == 'perf' and self.isVisible())
+        self.power_card.status_changed()
 
     @staticmethod
     def banner_message(summary, link):

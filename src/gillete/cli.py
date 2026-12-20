@@ -20,9 +20,27 @@ def main(argv=None):
     sub.add_parser("devices", help="Read-only connected-device discovery")
     battery = sub.add_parser('battery', help='Show battery levels from the service without waking the mice')
     battery.add_argument('--json', action='store_true', help='Print just the battery data as JSON')
-    power = sub.add_parser('power', help='Read hardware sleep, low-power, polling and lighting settings from awake mice')
-    power.add_argument('--model', choices=('v2', 'v3'), help='Inspect only one mouse model')
+    power = sub.add_parser('power', help='Inspect or tune hardware sleep, low-power, polling and RGB settings')
+    power.add_argument('--model', choices=('v2', 'v3'), help='Target only one mouse model')
     power.add_argument('--json', action='store_true', help='Print the hardware power report as JSON')
+    power_sub = power.add_subparsers(dest='power_action')
+    power_set = power_sub.add_parser('set', help='Apply journaled, readback-verified hardware power/RGB settings')
+    power_set.add_argument('--model', required=True, choices=('v2', 'v3'))
+    power_set.add_argument('--preset', choices=('max-battery',), help='Recommended maximum-battery hardware preset')
+    power_set.add_argument('--sleep-seconds', type=int, help='Hardware idle sleep timeout (60..900 s)')
+    power_set.add_argument('--low-power', type=int, help='Low-power mode battery threshold (5..100%%)')
+    power_set.add_argument('--polling', type=int, choices=(125, 500, 1000), help='Receiver polling rate in Hz')
+    power_set.add_argument('--rgb-brightness', type=int, help='V3 Pro RGB brightness (0..100%%)')
+    power_set.add_argument('--led-max-battery', type=int, help='V3 Pro max LED brightness on battery (0..100%%)')
+    power_set.add_argument('--smart-dim', choices=('off', 'quarter', 'half', 'disabled'),
+                           help='V3 Pro smart illumination dimming mode')
+    power_set.add_argument('--json', action='store_true', help='Print result as JSON')
+    power_poll = power_sub.add_parser('polling', help='Configure flash-safe per-profile polling rate override')
+    power_poll.add_argument('--model', required=True, choices=('v2', 'v3'))
+    power_poll.add_argument('--profile', required=True, help='Profile ID')
+    power_poll.add_argument('--hz', required=True, choices=('125', '500', '1000', 'off'),
+                            help='Polling rate for this profile, or off to clear')
+    power_poll.add_argument('--json', action='store_true', help='Print result as JSON')
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")
     snapshot.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
     recovery = sub.add_parser("recover", help="Explicitly restore a matching mouse from its recovery journal")
@@ -68,48 +86,51 @@ def main(argv=None):
         elif args.command == 'power':
             from .mapping_view import MODEL_NAMES
             from .service import request
-            targets = [MODELS[0 if args.model == 'v2' else 1]] if args.model else list(MODELS)
             cfg = store.path if args.config else None
-            results = {}
-            for model in targets:
-                try:
-                    results[model] = asyncio.run(request('power-read', model=model, config_path=cfg))
-                except RuntimeError as error:
-                    results[model] = {'error': str(error)}
-            if args.json:
-                print(json.dumps(results, indent=2))
+            if args.power_action == 'set':
+                model = MODELS[0 if args.model == 'v2' else 1]
+                payload = {}
+                for key, value in (('preset', args.preset),
+                                   ('idle_sleep_seconds', args.sleep_seconds),
+                                   ('low_power_percent', args.low_power),
+                                   ('polling', args.polling),
+                                   ('rgb_brightness', args.rgb_brightness),
+                                   ('led_max_battery_brightness', args.led_max_battery),
+                                   ('smart_illumination', args.smart_dim)):
+                    if value is not None:
+                        payload[key] = value
+                if not payload:
+                    raise ValueError('Choose --preset max-battery or at least one setting to change')
+                info = asyncio.run(request('power-apply', model=model, settings=payload, config_path=cfg))
+                if args.json:
+                    print(json.dumps({model: info}, indent=2))
+                else:
+                    print_power_report({model: info}, MODEL_NAMES)
+            elif args.power_action == 'polling':
+                model = MODELS[0 if args.model == 'v2' else 1]
+                hz = None if args.hz == 'off' else int(args.hz)
+                result = asyncio.run(request('polling-profile', model=model,
+                                             settings={'profile': args.profile, 'polling': hz}, config_path=cfg))
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    rules = result.get('profile_polling') or {}
+                    summary = ', '.join(f'{k}={v} Hz' for k, v in sorted(rules.items())) or 'none'
+                    print(f"{MODEL_NAMES[model]} profile polling: {summary}")
+                    if result.get('warning'):
+                        print(f"  Warning: {result['warning']}")
             else:
-                for model, info in results.items():
-                    print(f"{MODEL_NAMES[model]}:")
-                    if 'error' in info:
-                        print(f"  {info['error']}")
-                        continue
-                    if 'polling_hz' in info:
-                        print(f"  Polling rate:       {info['polling_hz']} Hz")
-                    if 'battery_percent' in info:
-                        charge = f" ({info['charging_status']})" if 'charging_status' in info else ''
-                        print(f"  Battery:            {info['battery_percent']}%{charge}")
-                    if 'idle_sleep_seconds' in info:
-                        sec = info['idle_sleep_seconds']
-                        print(f"  Idle sleep timeout: {sec} s ({sec / 60:.1f} min)")
-                    if 'low_power_percent' in info:
-                        active = ' [ACTIVE]' if info.get('low_power_active') else ''
-                        print(f"  Low-power mode at:  {info['low_power_percent']}%{active}")
-                    if 'battery_curve' in info:
-                        print(f"  Battery curve:      {info['battery_curve']}")
-                    if 'led_max_battery_brightness' in info and info['led_max_battery_brightness'] is not None:
-                        print(f"  LED max on battery: {info['led_max_battery_brightness']['percent']}%")
-                    if 'smart_illumination' in info:
-                        si = info['smart_illumination']
-                        print(f"  Smart illumination: {'on' if si['enabled'] else 'off'} ({si['mode']})")
-                    if 'time_to_dim' in info:
-                        td = info['time_to_dim']
-                        print(f"  Time to dim:        {'on' if td['enabled'] else 'off'} ({td['seconds']} s -> {td['dim_brightness']})")
-                    if info.get('chroma_brightness'):
-                        parts = [f"{k}={v['percent']}%" for k, v in info['chroma_brightness'].items()]
-                        print(f"  RGB brightness:     {', '.join(parts)}")
-                    for tip in info.get('recommendations') or ():
-                        print(f"  Tip: {tip}")
+                targets = [MODELS[0 if args.model == 'v2' else 1]] if args.model else list(MODELS)
+                results = {}
+                for model in targets:
+                    try:
+                        results[model] = asyncio.run(request('power-read', model=model, config_path=cfg))
+                    except RuntimeError as error:
+                        results[model] = {'error': str(error)}
+                if args.json:
+                    print(json.dumps(results, indent=2))
+                else:
+                    print_power_report(results, MODEL_NAMES)
         elif args.command == 'daemon':
             import logging
             from .service import Daemon
@@ -158,6 +179,43 @@ def main(argv=None):
         print(f"gillete: {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def print_power_report(results, model_names):
+    for model, info in results.items():
+        print(f"{model_names[model]}:")
+        if 'error' in info:
+            print(f"  {info['error']}")
+            continue
+        if 'polling_hz' in info:
+            print(f"  Polling rate:       {info['polling_hz']} Hz")
+        if 'battery_percent' in info:
+            charge = f" ({info['charging_status']})" if 'charging_status' in info else ''
+            print(f"  Battery:            {info['battery_percent']}%{charge}")
+        if 'idle_sleep_seconds' in info:
+            sec = info['idle_sleep_seconds']
+            print(f"  Idle sleep timeout: {sec} s ({sec / 60:.1f} min)")
+        if 'low_power_percent' in info:
+            active = ' [ACTIVE]' if info.get('low_power_active') else ''
+            print(f"  Low-power mode at:  {info['low_power_percent']}%{active}")
+        if 'battery_curve' in info:
+            print(f"  Battery curve:      {info['battery_curve']}")
+        if 'led_max_battery_brightness' in info and info['led_max_battery_brightness'] is not None:
+            print(f"  LED max on battery: {info['led_max_battery_brightness']['percent']}%")
+        if 'smart_illumination' in info:
+            si = info['smart_illumination']
+            print(f"  Smart illumination: {'on' if si['enabled'] else 'off'} ({si['mode']})")
+        if 'time_to_dim' in info:
+            td = info['time_to_dim']
+            print(f"  Time to dim:        {'on' if td['enabled'] else 'off'} ({td['seconds']} s -> {td['dim_brightness']})")
+        if info.get('chroma_brightness'):
+            parts = [f"{k}={v['percent']}%" for k, v in info['chroma_brightness'].items()]
+            print(f"  RGB brightness:     {', '.join(parts)}")
+        if info.get('profile_polling'):
+            parts = [f"{k}={v} Hz" for k, v in sorted(info['profile_polling'].items())]
+            print(f"  Profile polling:    {', '.join(parts)}")
+        for tip in info.get('recommendations') or ():
+            print(f"  Tip: {tip}")
 
 
 def owned_leases():

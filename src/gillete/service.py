@@ -84,7 +84,8 @@ KEYMAP_RETRY_SECONDS = 120
 logger = logging.getLogger(__name__)
 
 
-SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep', 'power-read'})
+SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep',
+                               'power-read', 'power-apply', 'polling-profile'})
 
 
 def settings_view(raw, model, product):
@@ -655,9 +656,51 @@ class Daemon:
             self.preferences.set_keep(model, keep, pair)
             await self.save_preferences()
             return {'model': model, **self.preference_view(model)}
+        if command == 'polling-profile':
+            self.refuse_without_configuration()
+            profile_id = request.get('profile')
+            polling = request.get('polling')
+            if not isinstance(profile_id, str) or profile_id not in self.coordinator.config.profiles:
+                raise ValueError('Unknown profile')
+            if polling is not None and type(polling) is not int:
+                raise ValueError('Polling rate must be 125, 500, 1000 or omitted')
+            changed = self.preferences.set_profile_polling(model, profile_id, polling)
+            if changed or self.preference_warning:
+                await self.save_preferences()
+            session = self.sessions.get(model)
+            if session is not None and session.ready:
+                session.notify_polling_change()
+            return {'model': model, 'profile_polling': self.preferences.profile_polling(model),
+                    'warning': self.preference_warning}
         session = self.live_session(model)
         if command == 'power-read':
-            return await session.read_power()
+            return {**await session.read_power(), 'profile_polling': self.preferences.profile_polling(model)}
+        if command == 'power-apply':
+            from .power_controls import PowerDraft, max_battery_preset
+            allowed = {'preset', 'idle_sleep_seconds', 'low_power_percent', 'led_max_battery_brightness',
+                       'smart_illumination', 'rgb_brightness', 'polling'}
+            if set(request) - allowed:
+                raise ValueError('Invalid power settings field')
+            preset = request.get('preset')
+            if preset is not None:
+                if preset != 'max-battery':
+                    raise ValueError('Unknown power preset')
+                base = max_battery_preset(session.device.product_id)
+            else:
+                base = PowerDraft()
+            draft = PowerDraft(
+                idle_sleep_seconds=request.get('idle_sleep_seconds', base.idle_sleep_seconds),
+                low_power_percent=request.get('low_power_percent', base.low_power_percent),
+                led_max_battery_brightness=request.get('led_max_battery_brightness', base.led_max_battery_brightness),
+                smart_illumination=request.get('smart_illumination', base.smart_illumination),
+                rgb_brightness=request.get('rgb_brightness', base.rgb_brightness),
+            )
+            polling = request.get('polling')
+            if polling is not None and type(polling) is not int:
+                raise ValueError('Polling rate must be 125, 500 or 1000 Hz')
+            outcome = await session.apply_power(draft, polling=polling)
+            return {**await session.read_power(), 'profile_polling': self.preferences.profile_polling(model),
+                    'outcome': outcome.get('status', 'applied') if isinstance(outcome, dict) else 'applied'}
         if command == 'settings-apply':
             reviewed, draft = request.get('reviewed'), request.get('draft')
             if (not isinstance(reviewed, dict) or not isinstance(draft, dict)
@@ -958,6 +1001,7 @@ class Daemon:
             session.snapshot_cache = self.snapshots
             session.dpi_target = lambda model=model: self.preferences.restore_target(model)
             session.dpi_changed = lambda pair, model=model: self.remember_dpi(model, pair)
+            session.polling_target = lambda profile_id, model=model: self.preferences.polling_target(model, profile_id)
             session.on_hold_changed = self.holds_changed
             self.sessions[model] = session
             task = asyncio.create_task(session.run())

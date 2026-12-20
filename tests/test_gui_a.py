@@ -1510,6 +1510,8 @@ def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeyp
         window.service.last['devices'][V2]['sleeping'] = True
         window.service_status(window.service.last)
         assert card.view is None and 'asleep' in card.summary.text()
+        assert 'asleep' in window.mice[V2].power_card.summary.text()
+        assert not window.mice[V2].power_card.read_button.isEnabled()
         assert len(calls) == 3  # Sleeping mouse never triggers a radio settings-read.
         # Hidden tray window throttles service polling from 1 s to 30 s (30x fewer wakeups).
         window.service.set_window_visible(False)

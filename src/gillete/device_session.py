@@ -59,6 +59,15 @@ HELD_CHECK_SECONDS = 15
 # Receivers whose stored-binding read can be reused when the same mouse
 # reconnects (the wired V3 always reads afresh).
 CACHED_PRODUCTS = (0xB4, 0xE8)
+# Flash-safe per-profile polling rate hysteresis:
+# - Stepping UP (e.g., 125 -> 1000 Hz entering a game) settles briefly to filter
+#   transient focus flashes.
+# - Stepping DOWN (e.g., 1000 -> 125 Hz leaving a game) waits longer so quick
+#   alt-tabs never write to the mouse.
+# - Minimum write spacing caps total writes even under rapid rule changes.
+POLLING_STEP_UP_SECONDS = 1.5
+POLLING_STEP_DOWN_SECONDS = 15.0
+POLLING_MIN_WRITE_INTERVAL_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -221,7 +230,11 @@ class DeviceSession:
         self.snapshot_cache = None
         self.dpi_target = None
         self.dpi_changed = None
+        self.polling_target = None
         self.on_hold_changed = None
+        self.current_polling = None
+        self.last_polling_write_at = 0.0
+        self.polling_changed = asyncio.Event()
         # Profile switches this session's buttons admitted; the daemon owns them.
         self.pins = set()
         from .control_trace import ControlTrace
@@ -631,6 +644,8 @@ class DeviceSession:
                                                    and generation == self.engine.generation))
             if self.resync is None and not self.sleeping:
                 self.battery_activity.set()
+                if self.polling_target is not None:
+                    self.polling_changed.set()
 
     async def process_controls(self, controls):
         while True:
@@ -717,17 +732,105 @@ class DeviceSession:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
         return await self.hardware_call(self.controls.read_settings)
 
+    def notify_polling_change(self, _profile_id=None):
+        self.polling_changed.set()
+
+    def seed_current_polling(self):
+        raw = getattr(self.snapshot, 'settings', {}).get('polling')
+        if not raw:
+            return
+        from .settings import decode_polling
+        try:
+            self.current_polling = decode_polling(bytes.fromhex(raw), self.device.product_id)
+        except (ValueError, ProtocolError):
+            self.current_polling = None
+
+    async def watch_profile_polling(self, controls):
+        """Apply opt-in per-profile polling rate with asymmetric anti-alt-tab debounce."""
+        if self.device.product_id == 0xE7:
+            return
+        self.polling_changed.set()
+        while not self.stop_requested.is_set():
+            await self.polling_changed.wait()
+            if self.stop_requested.is_set():
+                return
+            self.polling_changed.clear()
+            if self.polling_target is None or self.engine is None or not self.ready:
+                continue
+            if self.sleeping or self.waking:
+                continue
+            profile_id = self.engine.profile.id
+            target = self.polling_target(profile_id)
+            if target is None or target == self.current_polling:
+                continue
+            step_delay = (POLLING_STEP_DOWN_SECONDS
+                          if self.current_polling is not None and target < self.current_polling
+                          else POLLING_STEP_UP_SECONDS)
+            since_last = time.monotonic() - self.last_polling_write_at if self.last_polling_write_at else POLLING_MIN_WRITE_INTERVAL_SECONDS
+            min_gap = max(0.0, POLLING_MIN_WRITE_INTERVAL_SECONDS - since_last)
+            wait_seconds = max(step_delay, min_gap)
+            if wait_seconds > 0:
+                wake = asyncio.create_task(self.polling_changed.wait())
+                stop = asyncio.create_task(self.stop_requested.wait())
+                try:
+                    done, _ = await asyncio.wait((wake, stop), timeout=wait_seconds, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for waiter in (wake, stop):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(wake, stop, return_exceptions=True)
+                if self.stop_requested.is_set():
+                    return
+                if done:
+                    # Focus or configuration changed during debounce: re-evaluate with zero writes.
+                    continue
+            if self.sleeping or self.waking or self.stop_requested.is_set() or self.engine is None:
+                continue
+            if self.polling_target(self.engine.profile.id) != target or target == self.current_polling:
+                continue
+            try:
+                wrote = await self.hardware_call(controls.set_polling, target)
+            except Exception as error:
+                if retryable_session_error(error) or str(error).startswith(('Setting recovery required', 'Settings recovery required')):
+                    raise
+                self.action_error = 'Could not switch profile polling rate: ' + (str(error) or type(error).__name__)
+                logger.warning('%s: could not switch profile polling rate: %s', self.device.model, error)
+                continue
+            self.current_polling = target
+            if wrote:
+                self.last_polling_write_at = time.monotonic()
+                logger.info('%s: profile polling rate set to %d Hz', self.device.model, target)
+
     async def apply_settings(self, reviewed, draft):
         if not self.ready or self.controls is None:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        return await self.hardware_call(self.controls.apply_settings, reviewed, draft)
+        result = await self.hardware_call(self.controls.apply_settings, reviewed, draft)
+        if draft.polling is not None:
+            self.current_polling = draft.polling
+            self.last_polling_write_at = time.monotonic()
+        return result
 
     async def read_power(self):
         """Read-only hardware power and lighting state of an awake running session."""
         if not self.ready or self.io is None:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
         from .power_reads import read_power
-        return await self.hardware_call(read_power, self.io)
+        result = await self.hardware_call(read_power, self.io)
+        if isinstance(result.get('polling_hz'), int):
+            self.current_polling = result['polling_hz']
+        return result
+
+    async def apply_power(self, draft, *, polling=None):
+        """Apply journaled hardware power/lighting and optional polling changes."""
+        if not self.ready or self.controls is None:
+            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
+        outcome = await self.hardware_call(self.controls.apply_power, draft)
+        if polling is not None:
+            wrote = await self.hardware_call(self.controls.set_polling, polling)
+            self.current_polling = polling
+            if wrote:
+                self.last_polling_write_at = time.monotonic()
+        return outcome
 
     async def run(self):
         tasks = []
@@ -752,6 +855,8 @@ class DeviceSession:
                                  input_boundary=self.capture_pending)
             self.engine.macros.on_error = self.macro_failed
             self.engine.on_hold_changed = self.on_hold_changed
+            self.engine.on_profile_changed = self.notify_polling_change
+            self.seed_current_polling()
             self.preflight = self.coordinator.prepared
             self.validate_profiles(self.preflight)
             if not self.coordinator.available:
@@ -802,6 +907,8 @@ class DeviceSession:
                      asyncio.create_task(self.process_controls(controls)),
                      asyncio.create_task(self.watch_held_input()),
                      asyncio.create_task(self.watch_battery()),
+                     *([] if self.device.product_id == 0xE7
+                       else [asyncio.create_task(self.watch_profile_polling(controls))]),
                      asyncio.create_task(self.watch_keymap()),
                      asyncio.create_task(self.stop_requested.wait())]
             done, _ = await asyncio.wait([*tasks, self.failure], return_when=asyncio.FIRST_COMPLETED)
