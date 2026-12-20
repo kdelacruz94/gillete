@@ -48,7 +48,9 @@ class Recorder:
             if self.pointer_movement:
                 allowed |= {ecodes.REL_X, ecodes.REL_Y}
             if code in allowed:
-                step = Step("relative", axis=ecodes.REL[code], value=value)
+                axis = ecodes.REL[code]
+                axis_name = axis[0] if isinstance(axis, (list, tuple)) else axis
+                step = Step("relative", axis=axis_name, value=value)
         if step is None:
             return
         if (type(timestamp) not in (int, float) or not math.isfinite(timestamp) or timestamp < 0

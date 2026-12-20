@@ -5,6 +5,8 @@ Keeps candidate power/lighting getters isolated from the ordinary transport
 allowlist and never submits any setter command.
 """
 
+from typing import Any
+
 from .battery import BATTERY_QUERY, percentage
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
 from .settings import decode_polling
@@ -175,7 +177,7 @@ def read_power(io) -> dict:
     product = getattr(io, 'product', None)
     if product not in (0xB4, 0xE7, 0xE8):
         raise ProtocolError('Unsupported mouse product for power inspection')
-    report = {'product': product, 'raw': {}, 'unsupported': {}}
+    report: dict[str, Any] = {'product': product, 'raw': {}, 'unsupported': {}}
 
     def record(name, command, decoder):
         raw, err = _try_query(io, command)

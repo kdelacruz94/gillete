@@ -6,6 +6,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+from typing import Any
+
 import pytest
 
 from gillete import applications
@@ -25,12 +27,14 @@ def test_desktop_action_roundtrip_and_software_only_status():
     assert Action.parse(action.json()) == action
     with pytest.raises(SoftwareOnly, match='service'):
         encode_action(action, MODELS[0])
-    for identifier in ('/tmp/app.desktop', '../app.desktop', 'missing-suffix', 'bad\0.desktop', 123):
+    bad_ids: tuple[Any, ...] = ('/tmp/app.desktop', '../app.desktop', 'missing-suffix', 'bad\0.desktop', 123)
+    for identifier in bad_ids:
         with pytest.raises(ConfigurationError):
             Action('launch', desktop_id=identifier)
     with pytest.raises(ConfigurationError):
         Action('launch', desktop_id='app.desktop', argv=('/usr/bin/true',))
-    for identifier in ('app.desktop', 123):
+    disabled_ids: tuple[Any, ...] = ('app.desktop', 123)
+    for identifier in disabled_ids:
         with pytest.raises(ConfigurationError):
             Action('disabled', desktop_id=identifier)
 

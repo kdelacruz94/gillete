@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any, cast
 from uuid import uuid4
 
 from PySide6.QtCore import Qt
@@ -92,7 +93,9 @@ class RulesTable(QTableWidget):
                                        'Use * for any text and ? for one character', 'Executable path or pattern',
                                        'Apply to both mice or just one', 'Higher values win, from -10000 to 10000',
                                        'Enable this rule')):
-            self.horizontalHeaderItem(column).setToolTip(hint)
+            header_item = self.horizontalHeaderItem(column)
+            if header_item is not None:
+                header_item.setToolTip(hint)
         self.setColumnHidden(0, True)
         header = self.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -146,10 +149,20 @@ class RulesTable(QTableWidget):
             self.add_rule(rule)
         self.page.update_dirty()
 
+    def _combo(self, row: int, column: int) -> QComboBox:
+        return cast(QComboBox, self.cellWidget(row, column))
+
+    def _checkbox(self, row: int, column: int) -> QCheckBox:
+        return cast(QCheckBox, self.cellWidget(row, column))
+
+    def _cell_text(self, row: int, column: int) -> str:
+        item = self.item(row, column)
+        return item.text() if item is not None else ''
+
     def show_only(self, identifier):
         missing = False
         for row in range(self.rowCount()):
-            owner = self.cellWidget(row, 0).currentData()
+            owner = self._combo(row, 0).currentData()
             orphan = owner not in self.page.window.config.profiles
             missing |= orphan
             self.setRowHidden(row, owner != identifier and not orphan)
@@ -163,14 +176,14 @@ class RulesTable(QTableWidget):
         self.invalid_cell = None
         result = []
         for row in range(self.rowCount()):
-            choice = self.cellWidget(row, 0)
+            choice = self._combo(row, 0)
             try:
-                result.append(Rule(choice.currentData(), self.item(row, 1).text(),
-                                   self.item(row, 2).text(), self.item(row, 3).text(),
-                                   self.cellWidget(row, 4).currentData(), int(self.item(row, 5).text()),
-                                   self.cellWidget(row, 6).isChecked()))
+                result.append(Rule(choice.currentData(), self._cell_text(row, 1),
+                                   self._cell_text(row, 2), self._cell_text(row, 3),
+                                   self._combo(row, 4).currentData(), int(self._cell_text(row, 5)),
+                                   self._checkbox(row, 6).isChecked()))
             except ValueError as error:
-                column = 1 if not any(self.item(row, i).text() for i in (1, 2, 3)) else 5
+                column = 1 if not any(self._cell_text(row, i) for i in (1, 2, 3)) else 5
                 self.invalid_cell = row, column
                 if column == 5 and ('priority' in str(error).lower() or 'invalid literal' in str(error)):
                     error = ConfigurationError('Enter a whole number from -10000 to 10000 for priority.')
@@ -180,6 +193,8 @@ class RulesTable(QTableWidget):
 
 
 class ProfilesPage(QWidget):
+    window: Any
+
     def __init__(self, window):
         super().__init__()
         self.window = window
@@ -413,7 +428,7 @@ class ProfilesPage(QWidget):
     def refresh_rule_profiles(self):
         # Keep unsaved rule edits while profile names change.
         for row in range(self.rules.rowCount()):
-            choice = self.rules.cellWidget(row, 0)
+            choice = self.rules._combo(row, 0)
             identifier = choice.currentData()
             choice.blockSignals(True)
             try:
@@ -537,7 +552,7 @@ class ProfilesPage(QWidget):
             return
         # An unfinished row may not parse as a Rule yet. Check its owner
         # directly and keep drafts for the other profiles intact.
-        if any(self.rules.cellWidget(row, 0).currentData() == identifier for row in range(self.rules.rowCount())):
+        if any(self.rules._combo(row, 0).currentData() == identifier for row in range(self.rules.rowCount())):
             QMessageBox.information(self, 'Profile is in use',
                                     'Remove this profile’s window rules and save the rules before deleting it.')
             return
@@ -644,13 +659,15 @@ class ProfilesPage(QWidget):
         if self.rules.invalid_cell is None:
             return
         row, column = self.rules.invalid_cell
-        owner = self.rules.cellWidget(row, 0).currentData()
+        owner = self.rules._combo(row, 0).currentData()
         if owner in self.window.config.profiles:
             self.selected = owner
         self.search.clear()
         self.window.show_tab('profiles')
         self.rules.setCurrentCell(row, column)
-        self.rules.scrollToItem(self.rules.item(row, column))
+        cell_item = self.rules.item(row, column)
+        if cell_item is not None:
+            self.rules.scrollToItem(cell_item)
         self.rules.setFocus()
 
     def save_rules(self):
@@ -704,6 +721,7 @@ class ProfilesPage(QWidget):
 
 class MacrosPage(QWidget):
     """Reusable named macro library plus every button currently playing a macro."""
+    window: Any
 
     def __init__(self, window):
         super().__init__()
@@ -1020,7 +1038,10 @@ class MacrosPage(QWidget):
         terms = self.search.text().casefold().split()
         visible = 0
         for row in range(len(self.uses)):
-            values = ' '.join(self.table.item(row, column).text() for column in range(5)).casefold()
+            values = ' '.join(
+                item.text() for column in range(5)
+                if (item := self.table.item(row, column)) is not None
+            ).casefold()
             match = all(term in values for term in terms)
             self.table.setRowHidden(row, not match)
             visible += match
@@ -1032,6 +1053,8 @@ class MacrosPage(QWidget):
 
 
 class SettingsPage(QWidget):
+    window: Any
+
     def __init__(self, window):
         super().__init__()
         self.window = window
@@ -1134,6 +1157,11 @@ class SettingsPage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         direction = QBoxLayout.Direction
-        minimum = max(self.columns.itemAt(i).widget().minimumSizeHint().width() for i in range(2))
+        widths = [
+            widget.minimumSizeHint().width()
+            for i in range(2)
+            if (item := self.columns.itemAt(i)) is not None and (widget := item.widget()) is not None
+        ]
+        minimum = max(widths, default=0)
         self.columns.setDirection(direction.TopToBottom if self.width() < max(1040, minimum * 2 + 96)
                                   else direction.LeftToRight)

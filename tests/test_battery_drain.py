@@ -91,10 +91,13 @@ def test_notification_classification_and_wake_report_filtering():
     assert notification_kind('00', ZERO_8) is None
 
     assert not Frame('00:pointer').active
-    assert not decode(V2, '00', ZERO_8).active
-    assert not decode(V3, '02', ZERO_8).active
-    assert decode(V3, '00', MOTION).active
-    assert decode(V3, '02', PRESS).active
+    for frame, expected in (
+        (decode(V2, '00', ZERO_8), False),
+        (decode(V3, '02', ZERO_8), False),
+        (decode(V3, '00', MOTION), True),
+        (decode(V3, '02', PRESS), True),
+    ):
+        assert frame is not None and frame.active is expected
 
     for interface, raw in (('00', ZERO_8), ('02', ZERO_8), ('01', CONSUMER_ZERO),
                            ('01', LINK_DOWN), ('01', LINK_DOWN_V2),
@@ -637,7 +640,7 @@ def test_hotplug_filter_and_event_driven_supervisor_and_emergency_reload(tmp_pat
         daemon = Daemon(keys_store(tmp_path))
         daemon.coordinator.available = True
         daemon.sleep_monitor_ready = True
-        daemon.hotplug = SimpleNamespace(active=True, start=lambda: True, close=lambda: None)
+        monkeypatch.setattr(daemon, 'hotplug', SimpleNamespace(active=True, start=lambda: True, close=lambda: None))
         monkeypatch.setattr(service, 'discover', lambda: [])
         monkeypatch.setattr(service, 'SUPERVISE_IDLE_SECONDS', 5.0)
         monkeypatch.setattr(service, 'SUPERVISE_ACTIVE_SECONDS', 0.05)
@@ -907,18 +910,20 @@ def test_per_profile_polling_debounce_protects_flash_on_quick_alt_tab_and_persis
             assert session.current_polling == 125
 
             # Switch to game profile -> steps UP promptly (POLLING_STEP_UP_SECONDS = 0.04s).
-            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            cfg = daemon.coordinator.config
+            assert cfg is not None and session.engine is not None
+            await session.engine.change_profile(cfg.profiles['game'])
             await until(lambda: polling_writes == [125, 1000], timeout=1.0)
 
             # Quick alt-tab to desktop for 0.08s (< 0.25s step-down debounce), then back to game -> ZERO writes!
-            await session.engine.change_profile(daemon.coordinator.config.profiles['default'])
+            await session.engine.change_profile(cfg.profiles['default'])
             await asyncio.sleep(.08)
-            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            await session.engine.change_profile(cfg.profiles['game'])
             await asyncio.sleep(.10)
             assert polling_writes == [125, 1000]
 
             # Stay on desktop past step-down debounce EVEN while continuously moving the mouse -> steps down to 125 Hz!
-            await session.engine.change_profile(daemon.coordinator.config.profiles['default'])
+            await session.engine.change_profile(cfg.profiles['default'])
             for _ in range(10):
                 writers['00'].send(MOTION)
                 await asyncio.sleep(.035)
@@ -927,7 +932,7 @@ def test_per_profile_polling_debounce_protects_flash_on_quick_alt_tab_and_persis
             # While sleeping, profile switch must NOT write over RF!
             writers['01'].send(LINK_DOWN)
             await until(lambda: session.sleeping)
-            await session.engine.change_profile(daemon.coordinator.config.profiles['game'])
+            await session.engine.change_profile(cfg.profiles['game'])
             await asyncio.sleep(.12)
             assert polling_writes == [125, 1000, 125]
             assert Window().address == ''

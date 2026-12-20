@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import re
+from typing import Any
+
 from evdev import ecodes
 
 
@@ -25,12 +27,37 @@ REAL_MODIFIERS = ('Shift', 'Lock', 'Control', 'Mod1', 'Mod2', 'Mod3', 'Mod4', 'M
 LogCallback = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_char_p, C.c_void_p)
 
 
+NAME_FIELDS = ('rules', 'model', 'layout', 'variant', 'options')
+
+
 class Names(C.Structure):
-    _fields_ = [(name, C.c_char_p) for name in ('rules', 'model', 'layout', 'variant', 'options')]
+    _fields_ = [(name, C.c_char_p) for name in NAME_FIELDS]
 
 
 class XKB:
     """Small typed binding; all allocated C objects have explicit lifetimes."""
+    context_new: Any
+    context_unref: Any
+    context_set_log_fn: Any
+    keymap_new_from_names: Any
+    keymap_new_from_string: Any
+    keymap_get_as_string: Any
+    keymap_unref: Any
+    keymap_num_layouts: Any
+    keymap_layout_get_name: Any
+    keymap_key_by_name: Any
+    keymap_key_repeats: Any
+    keymap_mod_get_index: Any
+    state_new: Any
+    state_unref: Any
+    state_update_mask: Any
+    state_key_get_one_sym: Any
+    state_key_get_consumed_mods: Any
+    state_update_key: Any
+    state_serialize_mods: Any
+    state_serialize_layout: Any
+    keysym_from_name: Any
+
     def __init__(self):
         path = _xkbcommon_path()
         if not path:
@@ -90,15 +117,19 @@ class XKB:
                 raise ValueError('XKB source is invalid or exceeds the size limit')
             pointer = self.keymap_new_from_string(context, text.encode(), format, 0)
         elif format == 1:
-            values = Names(*(names[name].encode() for name, _ in Names._fields_))
+            if names is None:
+                raise ValueError('XKB RMLVO names are required when source text is omitted')
+            values = Names(*(names[name].encode() for name in NAME_FIELDS))
             pointer = self.keymap_new_from_names(context, C.byref(values), 0)
         else:
+            if names is None:
+                raise ValueError('XKB RMLVO names are required when source text is omitted')
             try:
                 function = self.lib.xkb_keymap_new_from_names2
             except AttributeError as error:
                 raise RuntimeError('XKB format2 requires libxkbcommon1.11 or newer') from error
             function.restype, function.argtypes = C.c_void_p, [C.c_void_p, C.POINTER(Names), C.c_int, C.c_int]
-            values = Names(*(names[name].encode() for name, _ in Names._fields_))
+            values = Names(*(names[name].encode() for name in NAME_FIELDS))
             pointer = function(context, C.byref(values), format, 0)
         if not pointer or self.errors[context]:
             if pointer: self.keymap_unref(pointer)
@@ -188,7 +219,7 @@ def compile_keymap(names, *, marker, source=None, format=1):
         raise ValueError('Expected XKB format1 or2')
     if not isinstance(marker, str) or not re.fullmatch(r'gillete-fkeys-[a-z0-9-]{1,64}', marker):
         raise ValueError('Expected a private Gillete keymap marker')
-    allowed = {name for name, _ in Names._fields_}
+    allowed = set(NAME_FIELDS)
     if (not isinstance(names, dict) or set(names) - allowed
             or any(not isinstance(value, str) or '\0' in value or len(value) > 4096 for value in names.values())):
         raise ValueError('Invalid keyboard rules/model/layout/variant/options')

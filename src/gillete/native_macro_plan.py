@@ -5,6 +5,7 @@ Existing byte-identical objects may be reused; no existing ID is overwritten.
 Execution belongs to the asset-aware transaction and its capability gates.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
@@ -57,7 +58,7 @@ def _ids(values, *, references=False):
 
 
 def preview_profile(profile, product, bank, baseline, *, catalog_ids, referenced_ids,
-                    available_bytes, slot_capacity, reusable=()):
+                    available_bytes, slot_capacity, reusable: Sequence[MacroAsset] = ()):
     """Compile a dependency preview without changing the profile or hardware.
 
     `referenced_ids` must include every normal/HyperShift binding, even unknown

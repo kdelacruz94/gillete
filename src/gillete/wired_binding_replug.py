@@ -7,6 +7,7 @@ import errno
 from pathlib import Path
 import signal
 import time
+from typing import Any
 
 from . import wired_binding_probe as base
 from . import wired_probe as wired
@@ -80,8 +81,8 @@ def exercise(prepared,root,opening,observe_route,observe_press,*,announce=lambda
     validate(prepared)
     if observe_route()!=prepared['usb_route']: raise ProtocolError('Wired enumeration changed since preparation')
     journal=root/'binding.json'
-    result={'version':1,'kind':'wired-binding-replug-result','usb_disconnect_observed':False,
-            'binding_retained':False,'physical_press_observed':False,'original_state_restored':False}
+    result: dict[str, Any] = {'version': 1, 'kind': 'wired-binding-replug-result', 'usb_disconnect_observed': False,
+            'binding_retained': False, 'physical_press_observed': False, 'original_state_restored': False}
     def stage(value):
         result['status']=value
         durable_json(root/'result.json',result)

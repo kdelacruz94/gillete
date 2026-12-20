@@ -36,7 +36,7 @@ class DeviceStatusError(ProtocolError):
                           5: "Unsupported command"}.get(status, f"Unknown status {status}"))
 
 
-def checksum(report: bytes) -> int:
+def checksum(report: bytes | bytearray) -> int:
     if len(report) != 90:
         raise ProtocolError("A report must contain exactly 90 bytes")
     return reduce(xor, report[2:88], 0)

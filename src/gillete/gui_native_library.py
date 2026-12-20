@@ -70,8 +70,8 @@ class NativeLibraryReview(QDialog):
         self.refresh()
 
     def selected(self):
-        return [self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) for row in range(self.table.rowCount())
-                if self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
+        return [item.data(Qt.ItemDataRole.UserRole) for row in range(self.table.rowCount())
+                if (item := self.table.item(row, 0)) is not None and item.checkState() == Qt.CheckState.Checked]
 
     def refresh(self, *_):
         selected = set(self.selected())

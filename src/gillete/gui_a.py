@@ -251,8 +251,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.discovery_job.start()
 
     def discovery_finished(self):
-        self.discovery_job.deleteLater()
-        self.discovery_job = None
+        if self.discovery_job is not None:
+            self.discovery_job.deleteLater()
+            self.discovery_job = None
 
     def devices_found(self, devices, error=None):
         self.discovered = list(devices)
@@ -474,7 +475,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
                       + (f' ({current.source})' if current.source else '') + '.', dialog)
         note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
-        dialog.layout().insertWidget(0, note)
+        dialog_layout = dialog.layout()
+        if isinstance(dialog_layout, QVBoxLayout):
+            dialog_layout.insertWidget(0, note)
         other = OTHER[model]
         also_other = None
         if control in MODEL_CONTROLS[other]:
@@ -498,12 +501,15 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             dialog.kind.currentIndexChanged.connect(sync_also_other)
             sync_also_other()
             dialog.also_other = also_other
-            dialog.layout().insertWidget(dialog.layout().count() - 1, also_other)
-        copy = dialog.findChild(QDialogButtonBox).addButton(f'Copy to {MODEL_NAMES[other]}',
-                                                           QDialogButtonBox.ButtonRole.ActionRole)
-        copy.setToolTip('Copies what this button does now, on both layers, to the other mouse')
-        copy.setEnabled(control in MODEL_CONTROLS[other])
-        copy.clicked.connect(lambda: self.copy_control(model, control, identifier))
+            if isinstance(dialog_layout, QVBoxLayout):
+                dialog_layout.insertWidget(dialog_layout.count() - 1, also_other)
+        buttons = dialog.findChild(QDialogButtonBox)
+        if buttons is not None:
+            copy = buttons.addButton(f'Copy to {MODEL_NAMES[other]}',
+                                     QDialogButtonBox.ButtonRole.ActionRole)
+            copy.setToolTip('Copies what this button does now, on both layers, to the other mouse')
+            copy.setEnabled(control in MODEL_CONTROLS[other])
+            copy.clicked.connect(lambda: self.copy_control(model, control, identifier))
         place_beside(dialog, anchor, self)
         self.editor = dialog
         try:
@@ -605,7 +611,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             lines = []
             for model in MODELS:
                 profile = state['devices'][model].get('profile') if state else None
-                name = self.config.profiles[profile].name if profile in self.config.profiles else profile
+                name = (self.config.profiles[profile].name
+                        if isinstance(profile, str) and profile in self.config.profiles else profile)
                 level = battery_view(model, state['devices'][model] if state else None)
                 summary = name if states[model].level == 'active' and name else states[model].headline
                 lines.append(f'{SHORT_MODEL[model]}: {summary}' + (f' · {level.label}' if level.label else ''))
@@ -639,8 +646,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.images.clear_cache()
 
     def image_job_finished(self):
-        self.image_job.deleteLater()
-        self.image_job = None
+        if self.image_job is not None:
+            self.image_job.deleteLater()
+            self.image_job = None
         self.refresh_mice()
         self.profiles_page.refresh_map()
 
@@ -657,8 +665,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         return True
 
     def applications_finished(self):
-        self.application_job.deleteLater()
-        self.application_job = None
+        if self.application_job is not None:
+            self.application_job.deleteLater()
+            self.application_job = None
         self.profiles_page.application_button.setEnabled(True)
 
     def create_profile_from_mouse(self, snapshot):
@@ -672,7 +681,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             name = available_name(f'{MODEL_NAMES[draft.model]} slot {draft.bank}', ' copy',
                                   {profile.name for profile in before.profiles.values()})
             review = MouseProfileReview(draft, identifier, name, self)
-            if review.exec() != QDialog.DialogCode.Accepted:
+            if review.exec() != QDialog.DialogCode.Accepted or review.profile is None:
                 return
             before.profiles[identifier] = review.profile
             self.config = before
@@ -699,8 +708,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             button.setToolTip(f'{MODEL_NAMES[model]}  ·  Ctrl+{index}\n{level.detail}')
             button.setAccessibleDescription(level.detail)
             key = (level.percent, level.stale)
-            if getattr(button, 'battery_key', None) != key:
-                button.battery_key = key
+            if button.property('battery_key') != key:
+                button.setProperty('battery_key', key)
                 button.setIcon(battery_icon(level))
 
     def set_background_throttling(self, active: bool):
@@ -757,7 +766,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             event.ignore()
         else:
             super().closeEvent(event)
-            QApplication.instance().quit()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def confirm_quit(self):
         return self.confirm_rules() and self.startup.confirm_quit()

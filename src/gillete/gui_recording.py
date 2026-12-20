@@ -154,7 +154,7 @@ class RecordingDialog(QDialog):
             return
         if event.type == ecodes.EV_REL:
             axes = {ecodes.REL_WHEEL, ecodes.REL_HWHEEL}
-            if self.recorder.pointer_movement:
+            if self.recorder is not None and self.recorder.pointer_movement:
                 axes |= {ecodes.REL_X, ecodes.REL_Y}
             if event.code not in axes:
                 return

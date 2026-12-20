@@ -49,13 +49,18 @@ class ProfileCoordinator:
         return None if self.prepared is None else self.prepared.config
 
     def selection(self, model: str, window: Window, prepared: PreparedConfig | None = None) -> tuple[str, str | None]:
-        prepared = prepared or self.prepared
-        identifier = prepared.config.decision(model, window).profile_id
-        return identifier, prepared.token(identifier)
+        active = prepared or self.prepared
+        if active is None:
+            raise RuntimeError('No profile configuration is loaded')
+        identifier = active.config.decision(model, window).profile_id
+        return identifier, active.token(identifier)
 
     async def switch(self, identity: str, engine: Engine, choice: tuple[str, str | None],
                      prepared: PreparedConfig | None = None):
-        await engine.change_profile((prepared or self.prepared).config.profiles[choice[0]])
+        active = prepared or self.prepared
+        if active is None:
+            raise RuntimeError('No profile configuration is loaded')
+        await engine.change_profile(active.config.profiles[choice[0]])
         self.selected[identity] = choice
 
     async def attach(self, identity: str, engine: Engine):
@@ -222,7 +227,7 @@ async def query_windows() -> list[Window]:
 
 
 class HyprlandWatcher:
-    def __init__(self, coordinator: ProfileCoordinator, runtime: Path | None = None, signature: str | None = None,
+    def __init__(self, coordinator: ProfileCoordinator | None, runtime: Path | None = None, signature: str | None = None,
                  *, on_config_reloaded=None, on_keymap_event=None):
         self.coordinator = coordinator
         self.runtime = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
@@ -250,6 +255,8 @@ class HyprlandWatcher:
         return path
 
     async def run(self):
+        coordinator = self.coordinator
+        assert coordinator is not None
         try:
             while True:
                 writer = None
@@ -260,7 +267,7 @@ class HyprlandWatcher:
                     if isinstance(error, (ConnectionRefusedError, FileNotFoundError)):
                         self.signature = ""
                     self.last_error = str(error)
-                    await self.coordinator.unavailable()
+                    await coordinator.unavailable()
                     await asyncio.sleep(1)
                 finally:
                     if writer:
@@ -270,7 +277,7 @@ class HyprlandWatcher:
                         except OSError:
                             pass  # A reset socket must not prevent reconnection.
         finally:
-            await self.coordinator.unavailable()
+            await coordinator.unavailable()
 
     async def monitor(self, reader):
         """Keep consuming events independently of the single window query.
@@ -281,6 +288,8 @@ class HyprlandWatcher:
         A result made stale only by title events still publishes the window
         identity and asks for one more query to pick up the newer title.
         """
+        coordinator = self.coordinator
+        assert coordinator is not None
         refresh = asyncio.Event()
         refresh.set()  # Subscribe before the initial query.
 
@@ -311,27 +320,27 @@ class HyprlandWatcher:
                 if kind is not None:
                     value = line[len(kind):].rstrip(b'\n')
                     identity = value if kind == b'activewindowv2>>' else value.split(b',', 1)[0]
-                    if focused[kind] is None and self.coordinator.available:
-                        current = (self.coordinator.window.address.removeprefix('0x').encode()
+                    if focused[kind] is None and coordinator.available:
+                        current = (coordinator.window.address.removeprefix('0x').encode()
                                    if kind == b'activewindowv2>>'
-                                   else self.coordinator.window.app_class.encode())
+                                   else coordinator.window.app_class.encode())
                         moved = identity != current
                     else:
                         moved = identity != focused[kind]
                     focused[kind] = identity
                 if kind is not None or line.startswith((b'windowtitle>>', b'windowtitlev2>>')):
-                    await self.coordinator.focus_event(moved=moved)
+                    await coordinator.focus_event(moved=moved)
                     refresh.set()
 
         async def queries():
             while True:
                 await refresh.wait()
                 refresh.clear()
-                revision = self.coordinator.focus_revision
+                revision = coordinator.focus_revision
                 window = await query_window(self.signature)
-                if await self.coordinator.focus_changed(window, revision=revision):
+                if await coordinator.focus_changed(window, revision=revision):
                     self.last_error = ''
-                    if revision != self.coordinator.focus_revision:
+                    if revision != coordinator.focus_revision:
                         refresh.set()
 
         jobs = [asyncio.create_task(events()), asyncio.create_task(queries())]

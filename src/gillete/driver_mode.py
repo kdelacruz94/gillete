@@ -25,6 +25,7 @@ class ModeLease:
             raise ProtocolError('Device mode readback mismatch')
 
     def record(self, status):
+        assert self.document is not None
         self.document['status'] = status
         durable_json(self.path, self.document)
         finished(self.path, self.document)

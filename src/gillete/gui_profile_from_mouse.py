@@ -57,7 +57,9 @@ class MouseProfileReview(QDialog):
                 support = device_support(action, draft.model, draft.snapshot)
                 if support is not None and support.available is not True:
                     choice.setToolTip(support.text)
-                    self.table.item(row, 2).setToolTip(support.text)
+                    cell = self.table.item(row, 2)
+                    if cell is not None:
+                        cell.setToolTip(support.text)
         layout.addWidget(self.table)
         self.note = QLabel()
         self.note.setWordWrap(True)

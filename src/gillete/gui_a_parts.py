@@ -88,8 +88,12 @@ def push(value, callback=None, *, small=False, primary=False, link=False):
     return button
 
 
+class CardFrame(QFrame):
+    title: QLabel | None = None
+
+
 def card(title=None, subtitle=None):
-    frame = QFrame()
+    frame = CardFrame()
     frame.setObjectName('card')
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(16, 14, 16, 14)
@@ -224,6 +228,8 @@ class Toast(QFrame):
 
     def place(self):
         parent = self.parentWidget()
+        if parent is None:
+            return
         max_w = max(200, parent.width() - 32)
         self.setMaximumWidth(max_w)
         self.message.setMaximumWidth(max(120, max_w - 80))

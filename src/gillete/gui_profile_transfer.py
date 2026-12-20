@@ -1,5 +1,7 @@
 """Review profile copies and optional program-rule activation before saving."""
 
+from typing import Any
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHeaderView,
                               QLabel, QTableWidgetItem, QVBoxLayout)
@@ -13,6 +15,8 @@ ALLOW_ACTIONS = 'Enable imported button actions'
 
 
 class ImportPreview(QDialog):
+    actions: Any
+
     def __init__(self, plan, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Import profiles — review')

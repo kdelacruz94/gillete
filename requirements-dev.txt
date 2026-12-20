@@ -7,3 +7,4 @@ PyGObject==3.58.1
 pycairo==1.29.2
 pytest==9.2.0
 ruff==0.17.6
+ty==1.5.0

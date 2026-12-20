@@ -259,6 +259,7 @@ def restore(device: Device, journal: Path, dependencies=None) -> dict:
             from .driver_mode import ModeLease
             lease = ModeLease(io, journal)
             lease.restore()
+            assert lease.document is not None
             return lease.document
         if document.get('kind') == 'device-setting':
             from .device_controls import restore_setting

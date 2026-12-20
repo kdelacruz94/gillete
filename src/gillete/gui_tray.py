@@ -6,9 +6,10 @@ DiagnosticsPanel), and optionally ``discovered``, its latest device list.
 """
 
 import asyncio
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtGui import QActionGroup, QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
 from .battery import view as battery_view
 from .gui_hardware import HardwareJob
@@ -17,9 +18,25 @@ from .profile_status import mouse_state
 from .service import request as service_request
 
 
-class TrayMenu:
+if TYPE_CHECKING:
+    class _TrayHost(QMainWindow):
+        store: Any
+        config: Any
+        service: Any
+        hardware: Any
+        diagnostics: Any
+        discovered: Any
+        tray: QSystemTrayIcon | None
+        tray_menu: QMenu
+        _tray_job: HardwareJob | None
+else:
+    _TrayHost = object
+
+
+class TrayMenu(_TrayHost):
     def install_tray(self):
         self.tray = None
+        self._tray_job = None
         self.tray_menu = QMenu(self)
         self.tray_menu.aboutToShow.connect(self.populate_tray_menu)
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -28,7 +45,9 @@ class TrayMenu:
             self.tray.setContextMenu(self.tray_menu)
             self.tray.activated.connect(self._tray_activated)
             self.tray.show()
-            QApplication.instance().setQuitOnLastWindowClosed(False)
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.setQuitOnLastWindowClosed(False)
 
     def _tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -144,8 +163,11 @@ class TrayMenu:
         return True
 
     def request_quit(self):
-        busy = self.has_active_jobs() if hasattr(self, 'has_active_jobs') else self.hardware.busy
+        active_check = getattr(self, 'has_active_jobs', None)
+        busy = active_check() if callable(active_check) else self.hardware.busy
         if busy or getattr(self, '_tray_job', None) is not None:
             QMessageBox.information(self, "Mouse operation in progress", "Wait for the current mouse operation to finish before quitting.")
         elif self.confirm_quit():
-            QApplication.instance().quit()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()

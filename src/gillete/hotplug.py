@@ -51,6 +51,8 @@ class HotplugWatch:
         return True
 
     def _readable(self):
+        if self.sock is None:
+            return
         triggered = False
         for _ in range(128):
             try:

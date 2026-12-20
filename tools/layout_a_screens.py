@@ -48,8 +48,11 @@ def main():
 
     devices = [Device(MODELS[0], 'Naga V2 HyperSpeed', '2.4 GHz', 0xB4, '/fake/v2', ''),
                Device(MODELS[1], 'Naga V3 Pro', '2.4 GHz', 0xE8, '/fake/v3', '')]
-    gui_diagnostics.discover = lambda: list(devices)
-    gui_hardware.discover = lambda: list(devices)
+    def fake_discover(sysfs: Path = Path('/sys'), dev_root: Path = Path('/dev')) -> list[Device]:
+        return list(devices)
+
+    gui_diagnostics.discover = fake_discover  # ty: ignore[invalid-assignment]
+    gui_hardware.discover = fake_discover  # ty: ignore[invalid-assignment]
     app = QApplication(sys.argv[:1])
     from gillete.gui_a import LayoutAWindow
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import fcntl
 import os
 from pathlib import Path
+from typing import Any
 
 from .onboard import durable_json
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
@@ -180,7 +181,7 @@ def read_extras(io) -> dict:
     product = getattr(io, 'product', None)
     if product not in ALL_PRODUCTS:
         raise ProtocolError('Unsupported mouse product for scroll/sensor inspection')
-    report = {'product': product, 'writable': product in WIRELESS_PRODUCTS, 'raw': {}, 'unsupported': {}}
+    report: dict[str, Any] = {'product': product, 'writable': product in WIRELESS_PRODUCTS, 'raw': {}, 'unsupported': {}}
 
     def record(name: str, command: Command, decoder):
         raw, err = _try_query(io, command)

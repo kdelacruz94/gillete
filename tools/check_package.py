@@ -85,7 +85,9 @@ def package_environment(stage, site):
 def main():
     root = Path(__file__).resolve().parents[1]
     version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']
-    pkgrel = re.search(r'^pkgrel=(\S+)$', (root / 'PKGBUILD').read_text(), re.MULTILINE).group(1)
+    match = re.search(r'^pkgrel=(\S+)$', (root / 'PKGBUILD').read_text(), re.MULTILINE)
+    assert match is not None
+    pkgrel = match.group(1)
     head = run(['git', '-C', str(root), 'rev-parse', 'HEAD'], stdout=subprocess.PIPE).stdout.strip()
     source, wheel, package = verified_artifacts(root / 'dist', head, version, pkgrel)
     with tarfile.open(source) as archive:
@@ -101,7 +103,7 @@ def main():
                        'power_controls', 'power_reads', 'hardware_extras',
                        'macro_library', 'gui_presets', 'gui_a_power', 'gui_a_extras',
                        'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
-                       'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut'):
+                       'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut', 'sleep_watcher'):
             assert f'gillete/{module}.py' in archive.namelist()
         for module in ('applications', 'gui_launch', 'gui_standalone', 'macro_reads', 'macro_inspection', 'firmware_probe', 'polling_reads',
                        'validation_plan', 'guided_service', 'validation_pad', 'mapping_view', 'dpi_probe', 'dpi_sensor_probe',

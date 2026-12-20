@@ -111,7 +111,7 @@ def trimmed(image: QImage, threshold: int) -> QImage:
         bottom = y
         left = min(left, first)
         right = max(right, row.rfind(1))
-    if top is None:
+    if top is None or bottom is None:
         raise ImageError('The picture is empty')
     return image.copy(QRect(left, top, right - left + 1, bottom - top + 1))
 
@@ -271,7 +271,7 @@ class DeviceImages:
         """Write a crop into the cache, then the marker naming the download it was made from."""
         self.cache.mkdir(parents=True, exist_ok=True)
         target = self.cache / FILES[key]
-        self.replace(target, lambda name: image.save(name, 'PNG'))
+        self.replace(target, lambda name: image.save(name, 'PNG'))  # ty: ignore[no-matching-overload]
         self.replace(Path(str(target) + MARKER), lambda name: Path(name).write_text(source.sha256 + '\n') > 0)
         return target
 

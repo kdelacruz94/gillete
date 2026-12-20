@@ -26,7 +26,7 @@ def _dbus_notify(summary: str, body: str, *, replaces_id: int = 0, timeout_ms: i
     if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
         return 0
     try:
-        from gi.repository import Gio, GLib
+        from gi.repository import Gio, GLib  # ty: ignore[missing-module-member]
     except ImportError:
         return 0
     try:

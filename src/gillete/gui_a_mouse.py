@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
@@ -99,7 +101,9 @@ class ButtonList(QTreeWidget):
         matches = {}
         for control, item in self.rows.items():
             name, standard, shifted = (item.text(i).casefold() for i in range(3))
-            if query in name or query in item.parent().text(0).casefold() or (
+            parent = item.parent()
+            parent_text = parent.text(0).casefold() if parent is not None else ''
+            if query in name or query in parent_text or (
                     query in standard and query in shifted):
                 matches[control] = 0
             elif query in standard:
@@ -110,11 +114,16 @@ class ButtonList(QTreeWidget):
         self.match_columns = matches
         for i in range(self.topLevelItemCount()):
             header = self.topLevelItem(i)
-            header.setHidden(all(header.child(j).isHidden() for j in range(header.childCount())))
+            if header is None:
+                continue
+            header.setHidden(all(
+                (child := header.child(j)) is not None and child.isHidden()
+                for j in range(header.childCount())
+            ))
             if query:
                 header.setExpanded(True)
         if not matches:
-            self.setCurrentItem(None)
+            self.setCurrentItem(cast(QTreeWidgetItem, None))
         elif query:
             control = self.current_control()
             if control not in matches:
@@ -127,13 +136,14 @@ class ButtonList(QTreeWidget):
         menu = event.key() == Qt.Key.Key_Menu or (event.key() == Qt.Key.Key_F10
                                                   and event.modifiers() == Qt.KeyboardModifier.ShiftModifier)
         control = self.current_control()
-        if menu and control:
-            rect = self.visualItemRect(self.currentItem())
+        current = self.currentItem()
+        if menu and control and current is not None:
+            rect = self.visualItemRect(current)
             self.menu_requested.emit(control, self.viewport().mapToGlobal(rect.center()))
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and control:
-            self.itemClicked.emit(self.currentItem(), self.match_columns.get(control, 0))
+            self.itemClicked.emit(current, self.match_columns.get(control, 0))
             event.accept()
             return
         super().keyPressEvent(event)
@@ -142,7 +152,7 @@ class ButtonList(QTreeWidget):
         # The Menu key arrives as a key press too, and is handled there.
         item = self.itemAt(event.pos()) if event.reason() != event.Reason.Keyboard else None
         control = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        if control:
+        if control and item is not None:
             self.setCurrentItem(item)
             self.menu_requested.emit(control, event.globalPos())
             event.accept()
@@ -151,6 +161,8 @@ class ButtonList(QTreeWidget):
 
 
 class CustomizePage(QWidget):
+    find: Any
+
     def __init__(self, tab):
         super().__init__()
         self.tab = tab
@@ -324,7 +336,9 @@ class CustomizePage(QWidget):
         pictures = self.tab.window.images.available(self.tab.model)
         listed = self.show_list and pictures
         # Reserve the page margins and picture frame even before Qt lays out the list.
-        width = max(400, self.width() - 48 - (self.list_panel.width() + self.layout().spacing() if listed else 0))
+        page_layout = self.layout()
+        spacing = page_layout.spacing() if page_layout is not None else 0
+        width = max(400, self.width() - 48 - (self.list_panel.width() + spacing if listed else 0))
         height = max(210, self.height() - 228)
         if view == 'side':
             label_width = min(width // 4, 215 if width >= 1100 else 180 if width >= 860 else 150)
@@ -440,6 +454,7 @@ class CustomizePage(QWidget):
 
 class MouseTab(QWidget):
     SUBTABS = (('cust', 'Customize'), ('perf', 'Performance'), ('mem', 'Mouse memory'), ('status', 'Status'))
+    window: Any
 
     def __init__(self, window, model):
         super().__init__()

@@ -69,6 +69,8 @@ class ReadOnlyHID:
         sys_char = Path('/sys/dev/char')
         if not sys_char.is_dir():
             return
+        if self.fd is None:
+            return
         st = os.fstat(self.fd)
         device_link = sys_char / f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}' / 'device'
         try:

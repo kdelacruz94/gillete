@@ -73,14 +73,17 @@ class PhotoStage(QWidget):
             self.update()
 
     def item_at(self, point):
+        stage = self.stage
+        if stage is None:
+            return None
         x, y = point.x(), point.y()
-        for item in self.stage.items:
+        for item in stage.items:
             if item.rect and QRectF(*item.rect).contains(x, y):
                 return item.control
-        for item in self.stage.items:
+        for item in stage.items:
             if QRectF(*item.hot).adjusted(-3, -3, 3, 3).contains(x, y):
                 return item.control
-        for item in self.stage.items:
+        for item in stage.items:
             if item.line and distance(item.line, x, y) <= 4:
                 return item.control
         return None
@@ -125,12 +128,15 @@ class PhotoStage(QWidget):
 
     def paint_mouse(self, painter):
         """Clip the two opaque side photographs to the device outline in crop coordinates."""
-        rect = QRectF(*self.stage.image)
-        if self.view != 'side' or self.image.hasAlphaChannel():
-            painter.drawImage(rect, self.image)
+        stage, image = self.stage, self.image
+        if stage is None or image is None:
+            return
+        rect = QRectF(*stage.image)
+        if self.view != 'side' or image.hasAlphaChannel():
+            painter.drawImage(rect, image)
             return
         shape = QPainterPath()
-        if self.model == MODELS[0] and self.image.size().toTuple() == (665, 265):
+        if self.model == MODELS[0] and image.size().toTuple() == (665, 265):
             shape.moveTo(20, 162)
             shape.lineTo(118, 103)
             shape.cubicTo(133, 78, 153, 67, 187, 71)
@@ -138,7 +144,7 @@ class PhotoStage(QWidget):
             shape.quadTo(636, 204, 596, 246)
             shape.lineTo(72, 246)
             shape.quadTo(38, 204, 20, 162)
-        elif self.model == MODELS[1] and self.image.size().toTuple() == (710, 275):
+        elif self.model == MODELS[1] and image.size().toTuple() == (710, 275):
             shape.moveTo(16, 167)
             shape.quadTo(29, 145, 48, 136)
             shape.lineTo(124, 102)
@@ -149,14 +155,14 @@ class PhotoStage(QWidget):
             shape.lineTo(29, 180)
             shape.lineTo(40, 159)
         else:
-            painter.drawImage(rect, self.image)
+            painter.drawImage(rect, image)
             return
         shape.closeSubpath()
         painter.save()
         painter.translate(rect.topLeft())
-        painter.scale(rect.width() / self.image.width(), rect.height() / self.image.height())
+        painter.scale(rect.width() / image.width(), rect.height() / image.height())
         painter.setClipPath(shape)
-        painter.drawImage(0, 0, self.image)
+        painter.drawImage(0, 0, image)
         painter.restore()
 
     def paintEvent(self, _event):
@@ -193,7 +199,7 @@ class PhotoStage(QWidget):
             painter.setBrush(color('#000000', 0.4))
             painter.drawEllipse(rect)
             return
-        if self.stage.key_shape:
+        if self.stage is not None and self.stage.key_shape:
             width = 3 if look.selected else 2.5 if look.lit else 1.5
             painter.setPen(QPen(color(ACCENT) if look.lit or look.selected else color('#c8ccd2', 0.67), width))
             painter.setBrush(color(ACCENT, 0.13) if look.lit or look.selected else Qt.BrushStyle.NoBrush)
