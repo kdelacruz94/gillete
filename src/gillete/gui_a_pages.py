@@ -791,6 +791,7 @@ class MacrosPage(QWidget):
         layout.addWidget(self.table, 1)
         self.empty = text(muted=True, wrap=True)
         layout.addWidget(self.empty, 1, Qt.AlignmentFlag.AlignTop)
+        self.update_library_buttons()
 
     def start_from(self, tab):
         self.mouse.setCurrentIndex(self.mouse.findData(tab.model))
@@ -831,6 +832,8 @@ class MacrosPage(QWidget):
         return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
     def update_library_buttons(self):
+        if not hasattr(self, 'library_list') or not hasattr(self, 'table'):
+            return
         has_sel = self.selected_library_id() in self.library_entries
         has_button = self.button.currentData() is not None and self.profile.currentData() in self.window.config.profiles
         for btn in (self.lib_edit, self.lib_rename, self.lib_duplicate, self.lib_delete):
