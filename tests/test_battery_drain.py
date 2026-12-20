@@ -199,9 +199,11 @@ def test_v2_and_v3_sleep_sequences_park_session_with_zero_radio_queries(
             status = daemon.status()
             assert status['devices'][model]['sleeping'] is True
             assert 'Asleep' in mouse_state(status, model).detail
-            # Live settings queries refuse without touching the radio while asleep.
+            # Live settings and power queries refuse without touching the radio while asleep.
             with pytest.raises(ValueError, match='asleep'):
                 await daemon.command({'command': 'settings-read', 'model': model})
+            with pytest.raises(ValueError, match='asleep'):
+                await daemon.command({'command': 'power-read', 'model': model})
             assert mode_queries == [] and battery_queries == []
 
             # Now the user wakes the mouse with real input.
@@ -264,8 +266,8 @@ def test_active_short_pauses_and_live_drag_send_zero_mode_checks_while_stationar
         try:
             asked = scripted_mode(session, [DRIVER])
 
-            # Active short pauses well below IDLE_GAP_SECONDS (60 s) send zero mode checks.
-            assert sessions.IDLE_GAP_SECONDS >= 60
+            # Active short pauses well below IDLE_GAP_SECONDS (300 s) send zero mode checks.
+            assert sessions.IDLE_GAP_SECONDS >= 300
             for _ in range(3):
                 writers['00'].send(MOTION)
                 await asyncio.sleep(.05)
@@ -550,11 +552,11 @@ def test_live_session_replay_reduces_actual_radio_exchanges_by_over_20x(
     """Run a real DeviceSession through an accelerated mixed active+sleep trace (1:50 time scale)
     and verify actual counted io.execute calls are >20x lower than the pre-fix baseline."""
     async def check():
-        # Scale all session intervals 1:50 while preserving exact ratios:
-        # IDLE_GAP: 60s -> 1.2s (old 2s -> 0.04s)
-        # HELD_CHECK: 15s -> 0.30s (old 1s -> 0.02s)
-        # REFRESH_SECONDS: 1800s -> 36s (old 300s -> 6s)
-        scale = 50.0
+        # Scale all session intervals 1:250 while preserving exact ratios:
+        # IDLE_GAP: 300s -> 1.2s (old 2s -> 0.008s)
+        # HELD_CHECK: 15s -> 0.06s (old 1s -> 0.004s)
+        # REFRESH_SECONDS: 3600s -> 14.4s (old 300s -> 1.2s)
+        scale = 250.0
         monkeypatch.setattr(sessions, 'IDLE_GAP_SECONDS', sessions.IDLE_GAP_SECONDS / scale)
         monkeypatch.setattr(sessions, 'HELD_CHECK_SECONDS', sessions.HELD_CHECK_SECONDS / scale)
         monkeypatch.setattr(battery, 'REFRESH_SECONDS', battery.REFRESH_SECONDS / scale)
@@ -619,3 +621,134 @@ def test_live_session_replay_reduces_actual_radio_exchanges_by_over_20x(
             await asyncio.gather(daemon.tasks[model], return_exceptions=True)
 
     asyncio.run(check())
+
+
+def test_hotplug_filter_and_event_driven_supervisor_and_emergency_reload(tmp_path, monkeypatch):
+    from gillete.focus import HyprlandWatcher
+    from gillete.hotplug import relevant_uevent
+
+    assert relevant_uevent(b'add@/devices/usb\0SUBSYSTEM=usb\0')
+    assert relevant_uevent(b'add@/class/hidraw/hidraw0\0SUBSYSTEM=hidraw\0')
+    assert relevant_uevent(b'remove@/class/input/event5\0SUBSYSTEM=input\0')
+    assert not relevant_uevent(b'change@/devices/power\0SUBSYSTEM=power_supply\0')
+    assert not relevant_uevent(b'')
+
+    async def check():
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        daemon.sleep_monitor_ready = True
+        daemon.hotplug = SimpleNamespace(active=True, start=lambda: True, close=lambda: None)
+        monkeypatch.setattr(service, 'discover', lambda: [])
+        monkeypatch.setattr(service, 'SUPERVISE_IDLE_SECONDS', 5.0)
+        monkeypatch.setattr(service, 'SUPERVISE_ACTIVE_SECONDS', 0.05)
+
+        ticks = []
+        original_once = daemon.supervise_once
+
+        async def counted_once():
+            ticks.append(1)
+            await original_once()
+
+        daemon.supervise_once = counted_once
+        assert daemon.supervisor_idle() is True
+        sup = asyncio.create_task(daemon.supervise())
+        try:
+            await until(lambda: len(ticks) == 1)
+            await asyncio.sleep(.12)
+            assert len(ticks) == 1  # Idle supervisor does NOT poll every 0.5 s.
+            # Triggering supervisor_wake (hotplug / ActivityWatch / command) wakes immediately.
+            daemon.supervisor_wake.set()
+            await until(lambda: len(ticks) == 2)
+        finally:
+            daemon.shutdown.set()
+            daemon.supervisor_wake.set()
+            await asyncio.wait_for(sup, 1)
+
+        # Hyprland configreloaded>> event wakes watch_emergency immediately even with a 60 s fallback.
+        reloaded = asyncio.Event()
+        watcher = HyprlandWatcher(daemon.coordinator, on_config_reloaded=reloaded.set)
+        server_reader = asyncio.StreamReader()
+        server_reader.feed_data(b'configreloaded>>\n')
+        server_reader.feed_eof()
+        monkeypatch.setattr('gillete.focus.query_window', lambda _sig: asyncio.sleep(10))
+        with pytest.raises(ConnectionError):
+            await watcher.monitor(server_reader)
+        assert reloaded.is_set()
+        assert service.EMERGENCY_CHECK_SECONDS >= 60
+
+    asyncio.run(check())
+
+
+def test_power_inspector_enforces_read_only_getters_and_decodes_v2_and_v3():
+    from gillete import power_reads
+    from gillete.hid import READ_COMMANDS
+    from gillete.protocol import Command, DeviceStatusError, ProtocolError
+
+    allowlist_before = frozenset(READ_COMMANDS)
+    for bad in (Command(7, 3, bytes(2)), Command(7, 1, bytes(1)), Command(15, 4, bytes(3)),
+                Command(0, 5, bytes(1)), Command(2, 0x0C, bytes(10)), Command(6, 0x8E, bytes(14))):
+        with pytest.raises(ProtocolError, match='read-only'):
+            power_reads.validate_getter(bad)
+
+    class FakeIO:
+        def __init__(self, product, replies):
+            self.product = product
+            self.replies = replies
+            self.seen = []
+
+        def execute(self, cmd):
+            return self._exchange(cmd)
+
+        def _exchange(self, cmd):
+            self.seen.append((cmd.category, cmd.operation, cmd.payload))
+            key = (cmd.category, cmd.operation, cmd.payload)
+            if key in self.replies:
+                val = self.replies[key]
+            elif (cmd.category, cmd.operation) in self.replies:
+                val = self.replies[(cmd.category, cmd.operation)]
+            else:
+                raise DeviceStatusError(5)
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+    v2_io = FakeIO(0xB4, {
+        (0, 0x85): bytes((1,)),              # 1000 Hz
+        (7, 0x80): bytes((0, 128)),          # 50%
+        (7, 0x83): (300).to_bytes(2, 'big'), # 300 s (5 min)
+        (7, 0x81): bytes((13,)),             # 5%
+        (7, 0x84): bytes((0, 0)),            # not_charging
+        (7, 0x95): bytes((0,)),              # low_power_active = False
+        (7, 0x94): bytes((0,)),              # alkaline
+    })
+    v2 = power_reads.read_power(v2_io)
+    assert v2['polling_hz'] == 1000
+    assert v2['battery_percent'] == 50
+    assert v2['idle_sleep_seconds'] == 300
+    assert v2['low_power_percent'] == 5
+    assert v2['battery_curve'] == 'alkaline'
+    assert len(v2['recommendations']) == 3
+
+    v3_io = FakeIO(0xE8, {
+        (0, 0x85): bytes((1,)),
+        (7, 0x80): bytes((0, 153)),
+        (7, 0x83): (300).to_bytes(2, 'big'),
+        (7, 0x81): bytes((13,)),
+        (7, 0x84): bytes((0, 0)),
+        (7, 0x95): bytes((0,)),
+        (7, 0x82): bytes((128,)),
+        (7, 0x8B): bytes((0, 1, 0, 60, 25)),
+        (7, 0x93): bytes((1, 1, 1)),
+        (15, 0x80): bytes((1, 1, 1, 1, 1, 4, 1, 1, 1, 1, 10, 1, 1, 1, 1)) + bytes(65),
+        (15, 0x84, bytes((1, 1, 0))): bytes((1, 1, 255)),
+        (15, 0x84, bytes((1, 4, 0))): bytes((1, 4, 128)),
+        (15, 0x84, bytes((1, 10, 0))): bytes((1, 10, 0)),
+    })
+    v3 = power_reads.read_power(v3_io)
+    assert v3['smart_illumination'] == {'profile': 1, 'enabled': True, 'mode': 'quarter'}
+    assert v3['time_to_dim'] == {'profile': 0, 'enabled': True, 'seconds': 60, 'dim_brightness': 25}
+    assert v3['chroma_brightness']['scroll_wheel']['percent'] == 100
+    assert v3['chroma_brightness']['logo']['percent'] == 51
+    assert v3['chroma_brightness']['side_panel']['percent'] == 0
+    assert any('RGB lighting is active' in tip for tip in v3['recommendations'])
+    assert READ_COMMANDS == allowlist_before

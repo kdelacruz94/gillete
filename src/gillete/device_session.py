@@ -38,9 +38,10 @@ from .stored_actions import from_snapshot, unresolved
 logger = logging.getLogger(__name__)
 
 # Input after a pause this long is checked against the mouse's mode even if no
-# link-down/link-up notice arrived. Razer's shortest hardware sleep timer is
-# 1 minute; receiver link notices handle shorter off/on cycles.
-IDLE_GAP_SECONDS = 60
+# link-down/link-up notice arrived. Receiver link notices handle actual sleeps
+# and off/on cycles immediately, so active reading pauses under 5 minutes need
+# no radio mode checks.
+IDLE_GAP_SECONDS = 300
 # An awake mouse answers that check in tens of milliseconds. Input waits this
 # long for the answer, so the first press after a pause is still translated.
 WAKE_PROBE_SECONDS = .3
@@ -336,11 +337,16 @@ class DeviceSession:
                 else:
                     notice = notification_kind(interface, raw)
                     if notice == 'link_down':
+                        was_sleeping = self.sleeping
                         self.sleeping = True
                         self.needs_mode_check = True
                         self.cancel_resync()
+                        if not was_sleeping:
+                            logger.info('%s: mouse asleep; session parked', self.device.model)
                         self.frames.put_nowait((time.monotonic(), self.engine.generation, LinkEvent('down')))
                     elif notice == 'link_up':
+                        if self.sleeping:
+                            logger.debug('%s: mouse radio link up', self.device.model)
                         self.sleeping = False
                         self.needs_mode_check = True
                     elif notice is None:
@@ -600,7 +606,9 @@ class DeviceSession:
                     previous = timestamp
                     self.last_input_at = timestamp
                 continue
-            self.sleeping = False
+            if self.sleeping:
+                logger.debug('%s: mouse awake', self.device.model)
+                self.sleeping = False
             if self.resync is None and (timestamp - previous > IDLE_GAP_SECONDS or self.needs_mode_check):
                 self.needs_mode_check = False
                 self.start_resync()
@@ -713,6 +721,13 @@ class DeviceSession:
         if not self.ready or self.controls is None:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
         return await self.hardware_call(self.controls.apply_settings, reviewed, draft)
+
+    async def read_power(self):
+        """Read-only hardware power and lighting state of an awake running session."""
+        if not self.ready or self.io is None:
+            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
+        from .power_reads import read_power
+        return await self.hardware_call(read_power, self.io)
 
     async def run(self):
         tasks = []

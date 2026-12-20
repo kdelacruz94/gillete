@@ -1204,6 +1204,10 @@ def start(store=None, *, background=False, start_service=False, layout=None):
         instance.received.connect(requested)
         if not background or window.tray is None:
             window.show()
+        elif hasattr(window, 'set_background_throttling'):
+            window.set_background_throttling(False)
+        else:
+            window.service.set_window_visible(False)
         if start_service:
             QTimer.singleShot(0, window.service.start_service)
         return app.exec()

@@ -138,8 +138,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         self.discovered = list(self.diagnostics.devices)
         self.diagnostics.refresh_button.clicked.connect(
             lambda: self.devices_found(self.diagnostics.devices, self.diagnostics.discovery_error))
-        # Mice without a session are found again every 10 s, so plugging,
-        # unplugging and cable/receiver changes show up without a click.
+        # Mice without a session are found again every 10 s while the window is
+        # shown, so plugging, unplugging and cable/receiver changes show up.
         self.discovery_timer = QTimer(self)
         self.discovery_timer.setInterval(DISCOVERY_MS)
         self.discovery_timer.timeout.connect(self.rediscover)
@@ -660,6 +660,31 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             if getattr(button, 'battery_key', None) != key:
                 button.battery_key = key
                 button.setIcon(battery_icon(level))
+
+    def set_background_throttling(self, active: bool):
+        """Run full polling while visible; throttle service polling and pause discovery in the tray."""
+        self.service.set_window_visible(active)
+        if active:
+            if not self.discovery_timer.isActive():
+                self.discovery_timer.start()
+        elif self.discovery_timer.isActive():
+            self.discovery_timer.stop()
+
+    def _sync_visibility_timers(self):
+        self.set_background_throttling(self.isVisible() and not self.isMinimized())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_visibility_timers()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._sync_visibility_timers()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange:
+            self._sync_visibility_timers()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

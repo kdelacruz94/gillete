@@ -229,10 +229,12 @@ async def query_windows() -> list[Window]:
 
 
 class HyprlandWatcher:
-    def __init__(self, coordinator: ProfileCoordinator, runtime: Path | None = None, signature: str | None = None):
+    def __init__(self, coordinator: ProfileCoordinator, runtime: Path | None = None, signature: str | None = None,
+                 *, on_config_reloaded=None):
         self.coordinator = coordinator
         self.runtime = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
         self.signature = signature if signature is not None else os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        self.on_config_reloaded = on_config_reloaded
         self.last_error = ""
 
     def socket_path(self):
@@ -300,6 +302,9 @@ class HyprlandWatcher:
                 line = await reader.readline()
                 if not line:
                     raise ConnectionError('Hyprland event stream disconnected')
+                if line.startswith(b'configreloaded>>') and self.on_config_reloaded is not None:
+                    self.on_config_reloaded()
+                    continue
                 kind = next((k for k in focused if line.startswith(k)), None)
                 moved = False
                 if kind is not None:

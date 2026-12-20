@@ -97,7 +97,7 @@ def main():
         assert not any('/evidence/' in name or '.local' in name for name in names)
     with zipfile.ZipFile(wheel) as archive:
         assert not any('evidence/' in name or '.local' in name for name in archive.namelist())
-        for module in ('battery', 'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
+        for module in ('battery', 'hotplug', 'power_reads', 'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
                        'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut'):
             assert f'gillete/{module}.py' in archive.namelist()
         for module in ('applications', 'gui_launch', 'gui_standalone', 'macro_reads', 'macro_inspection', 'firmware_probe', 'polling_reads',

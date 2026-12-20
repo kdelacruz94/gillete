@@ -25,8 +25,9 @@ INPUT_NODES = ('00', '01', '02')
 
 
 class ActivityWatch:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, on_wake=None):
         self.clock = clock
+        self.on_wake = on_wake
         self.watches = {}          # key -> list of (fd, interface_number)
         self.seen = {}             # key -> clock time of the first wake report since arming
         self.wake_on_release = {}  # key -> whether all-zero release frames wake (e.g. ButtonsHeld)
@@ -63,10 +64,14 @@ class ActivityWatch:
                 # The node went away (receiver unplugged): retrying finds out.
                 self.seen.setdefault(key, self.clock())
                 self.close(key)
+                if self.on_wake is not None:
+                    self.on_wake()
                 return
             if is_wake_report(interface, data, allow_release=allow_release):
                 self.seen.setdefault(key, self.clock())
                 self.close(key)
+                if self.on_wake is not None:
+                    self.on_wake()
                 return
 
     def watching(self, key):

@@ -29,6 +29,7 @@ from .diagnostics import transport_identity
 from .emergency import BindCollision, EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
+from .hotplug import HotplugWatch
 from .macros import key_label
 from .model import ConfigurationError, MODELS
 from .protocol import ProtocolError
@@ -56,12 +57,18 @@ DISABLE_REPLY_SECONDS = 10
 # An unchanged stat token skips reading the profile file, but the file is
 # still read and hashed this often in case a rewrite kept the same token.
 CONFIG_RECHECK_SECONDS = 10
+CONFIG_WATCH_SECONDS = 2.0
+# How often the supervisor runs a fallback discovery sweep when steady-state
+# (all requested mice have live ready sessions, no startup/recovery timer is
+# pending, and Linux netlink hotplug is active) versus while transitioning.
+SUPERVISE_ACTIVE_SECONDS = 0.5
+SUPERVISE_IDLE_SECONDS = 10.0
 # A pin waits at most this long for another program's lock on the profile file.
 SAVE_LOCK_SECONDS = 2
-# While any mouse session exists the emergency chord is re-read this often (a
-# Hyprland config reload clears every bind). A failed reinstall is retried
-# after 1, 2, 4 and 8 seconds, then at the check interval.
-EMERGENCY_CHECK_SECONDS = 10
+# While any mouse session exists, Hyprland's configreloaded event triggers an
+# immediate emergency-chord check; this periodic check is the fallback safety
+# sweep. A failed reinstall retries after 1, 2, 4 and 8 seconds, then here.
+EMERGENCY_CHECK_SECONDS = 60
 EMERGENCY_RETRY_SECONDS = 1
 # A startup enable whose shortcut install timed out or failed (not a bind
 # collision) is attempted this many times, 2 then 4 seconds apart.
@@ -77,7 +84,7 @@ KEYMAP_RETRY_SECONDS = 120
 logger = logging.getLogger(__name__)
 
 
-SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep'})
+SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep', 'power-read'})
 
 
 def settings_view(raw, model, product):
@@ -122,7 +129,9 @@ class Daemon:
         except Exception as error:
             failure = error
         self.coordinator = ProfileCoordinator(prepared)
-        self.focus = HyprlandWatcher(self.coordinator)
+        self.emergency_wake = asyncio.Event()
+        self.supervisor_wake = asyncio.Event()
+        self.focus = HyprlandWatcher(self.coordinator, on_config_reloaded=self.emergency_wake.set)
         self.emergency = None
         self.requested = set()
         self.startup_pending = set()
@@ -139,8 +148,9 @@ class Daemon:
         # start a session, the passive watches, and when each mouse's current
         # outage began (to log how long reconnecting took).
         self.wake_at = {}
-        self.activity = ActivityWatch()
-        self.recovery_activity = ActivityWatch()
+        self.activity = ActivityWatch(on_wake=self.supervisor_wake.set)
+        self.recovery_activity = ActivityWatch(on_wake=self.supervisor_wake.set)
+        self.hotplug = HotplugWatch(self.supervisor_wake.set)
         self.down_since = {}
         # Consecutive failures of sessions that input from the mouse started;
         # only these lengthen the wait for the next one (a long sleep does not).
@@ -430,6 +440,8 @@ class Daemon:
         if command == 'shutdown':
             self.startup_pending.clear()
             self.shutdown.set()
+            self.supervisor_wake.set()
+            self.emergency_wake.set()
             return self.status()
         if command == 'stop-actions':
             if self.shutdown.is_set():
@@ -522,15 +534,20 @@ class Daemon:
                                      + (str(error) or type(error).__name__)) from error
 
     async def watch_emergency(self):
-        """Re-read the stop chord while any session exists, starting ones included.
+        """Re-read the stop chord on Hyprland config reloads and on a fallback timer.
 
         A Hyprland config reload clears every bind but can leave the keymap,
         and so each session, healthy. A failed reinstall retries with backoff.
         """
         failures = 0
-        while True:
-            await asyncio.sleep(self.emergency_interval if not failures else
-                                min(self.emergency_interval, self.emergency_retry * 2 ** (failures - 1)))
+        while not self.shutdown.is_set():
+            delay = (self.emergency_interval if not failures else
+                     min(self.emergency_interval, self.emergency_retry * 2 ** (failures - 1)))
+            self.emergency_wake.clear()
+            try:
+                await asyncio.wait_for(self.emergency_wake.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
             if not self.sessions or self.emergency is None or self.shutdown.is_set():
                 failures = 0
                 continue
@@ -581,12 +598,14 @@ class Daemon:
             # been changed while it was disabled.
             self.snapshots.pop(model, None)
             self.forget_outage(model)
+            self.supervisor_wake.set()
         elif command == 'disable':
             self.startup_pending.discard(model)
             self.requested.discard(model)
             self.retry_counts.pop(model, None)
             self.last_retry_log.pop(model, None)
             self.forget_outage(model)
+            self.supervisor_wake.set()
             if model in self.sessions:
                 self.sessions[model].stop_requested.set()
                 try:
@@ -606,6 +625,8 @@ class Daemon:
         elif command == 'shutdown':
             self.startup_pending.clear()
             self.shutdown.set()
+            self.supervisor_wake.set()
+            self.emergency_wake.set()
         else:
             raise ValueError('Unknown service command')
         return self.status()
@@ -635,6 +656,8 @@ class Daemon:
             await self.save_preferences()
             return {'model': model, **self.preference_view(model)}
         session = self.live_session(model)
+        if command == 'power-read':
+            return await session.read_power()
         if command == 'settings-apply':
             reviewed, draft = request.get('reviewed'), request.get('draft')
             if (not isinstance(reviewed, dict) or not isinstance(draft, dict)
@@ -742,10 +765,48 @@ class Daemon:
                     self.errors[model] = 'Startup: ' + (str(error) or type(error).__name__)
                     logger.exception('%s: startup enable failed', model)
 
+    def supervisor_idle(self) -> bool:
+        """True when steady-state: all requested mice are ready or parked passively,
+        nothing is starting, and no short timed retry/recovery is active."""
+        if not self.hotplug.active or self.startup_pending or self.suspended or not self.seat_active:
+            return False
+        if not self.coordinator.available:
+            return False
+        now = time.monotonic()
+        for model in self.requested:
+            session = self.sessions.get(model)
+            if session is not None:
+                if not session.ready or (model in self.tasks and self.tasks[model].done()):
+                    return False
+                continue
+            # A mouse waiting passively on ActivityWatch needs no 0.5 s poll;
+            # ActivityWatch wakes supervisor_wake immediately on real input.
+            if model in self.wake_at and self.activity.watching(model) and now < self.retry_at.get(model, 0):
+                continue
+            return False
+        for record in self.mode_recovery.values():
+            if record.get('retry_at') and not record.get('wait_for_input'):
+                return False
+        return True
+
     async def supervise(self):
         while not self.shutdown.is_set():
+            self.supervisor_wake.clear()
             await self.supervise_once()
-            await asyncio.sleep(.5)
+            if self.shutdown.is_set():
+                break
+            timeout = SUPERVISE_IDLE_SECONDS if self.supervisor_idle() else SUPERVISE_ACTIVE_SECONDS
+            if self.supervisor_wake.is_set():
+                continue
+            wake = asyncio.create_task(self.supervisor_wake.wait())
+            stop = asyncio.create_task(self.shutdown.wait())
+            try:
+                await asyncio.wait((wake, stop), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in (wake, stop):
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(wake, stop, return_exceptions=True)
 
     def reset_retry(self, model=None):
         models = (model,) if model is not None else tuple(set(self.retry_counts) | set(self.retry_at) | set(self.last_retry_log))
@@ -759,6 +820,7 @@ class Daemon:
                 self.recovery_activity.disarm(key)
                 record.pop('wait_for_input', None)
                 record['retry_at'] = 0
+        self.supervisor_wake.set()
 
     async def collect_session(self, model, task):
         if self.tasks.get(model) is not task:
@@ -898,7 +960,9 @@ class Daemon:
             session.dpi_changed = lambda pair, model=model: self.remember_dpi(model, pair)
             session.on_hold_changed = self.holds_changed
             self.sessions[model] = session
-            self.tasks[model] = asyncio.create_task(session.run())
+            task = asyncio.create_task(session.run())
+            task.add_done_callback(lambda _t: self.supervisor_wake.set())
+            self.tasks[model] = task
             log = logger.debug if model in self.last_retry_log else logger.info
             log('%s: session starting', model)
 
@@ -1049,7 +1113,12 @@ class Daemon:
     async def watch_config(self):
         while not self.shutdown.is_set():
             await self.reload_config()
-            await asyncio.sleep(.5)
+            if self.shutdown.is_set():
+                break
+            try:
+                await asyncio.wait_for(self.shutdown.wait(), timeout=CONFIG_WATCH_SECONDS)
+            except asyncio.TimeoutError:
+                pass
 
     async def _terminate_subprocess(self, process):
         if process is None or process.returncode is not None:
@@ -1201,6 +1270,7 @@ class Daemon:
             path.unlink(missing_ok=True)
             server = await asyncio.start_unix_server(self.client, str(path), limit=16385)
             os.chmod(path, 0o600)
+            self.hotplug.start()
             jobs = [asyncio.create_task(self.focus.run()), asyncio.create_task(self.watch_sleep()),
                     asyncio.create_task(self.watch_seat()),
                     asyncio.create_task(self.watch_config()), asyncio.create_task(self.supervise()),
@@ -1233,6 +1303,7 @@ class Daemon:
                 session.stop_requested.set()
             self.activity.close_all()
             self.recovery_activity.close_all()
+            self.hotplug.close()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
             # Admitted profile switches settle (bounded by the file-lock wait).
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)

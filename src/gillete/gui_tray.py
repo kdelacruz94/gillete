@@ -43,6 +43,8 @@ class TrayMenu:
         return mouse_state(self.service.last, model, self.diagnostics.devices if discovered is None else discovered)
 
     def populate_tray_menu(self):
+        if self.service.timer.isActive():
+            self.service.poll()
         menu = self.tray_menu
         menu.clear()
         menu.addAction('Open Gillete', self.open_from_tray)

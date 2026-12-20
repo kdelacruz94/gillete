@@ -131,6 +131,9 @@ class ServicePanel(QWidget):
     command_finished = Signal(str, object)
     command_failed = Signal(str, str)  # A request that raised or that the service refused.
 
+    POLL_VISIBLE_MS = 1000
+    POLL_HIDDEN_MS = 30_000
+
     def __init__(self, store, parent=None):
         super().__init__(parent)
         self.store = store
@@ -185,9 +188,21 @@ class ServicePanel(QWidget):
         self.info.setPlaceholderText('Start the service to check focus, suspend and emergency stop status.')
         layout.addWidget(self.info)
         self.timer = QTimer(self)
-        self.timer.setInterval(1000)
+        self.timer.setInterval(self.POLL_VISIBLE_MS)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
+        self._window_visible = True
+
+    def set_window_visible(self, visible: bool):
+        """Poll every second while shown; back off to 30 s while hidden in the tray."""
+        visible = bool(visible)
+        was_visible = self._window_visible
+        self._window_visible = visible
+        target = self.POLL_VISIBLE_MS if visible else self.POLL_HIDDEN_MS
+        if self.timer.interval() != target:
+            self.timer.setInterval(target)
+        if visible and not was_visible and self.timer.isActive():
+            self.poll()
 
     def update_buttons(self, status):
         self.stop_button.setEnabled(status is not None)

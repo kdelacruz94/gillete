@@ -109,16 +109,18 @@ def test_expired_and_inactive_readings_are_not_shown_as_fresh():
     assert 'USB-C' in battery.view(V3, state).detail
     state['battery'] = level.status(20 + 2 * battery.REFRESH_SECONDS)
     stale = battery.view(V2, state)
-    assert stale.label == '~0%' and '1 h ago' in stale.detail and 'replace' not in stale.detail
+    assert stale.label == '~0%' and '2 h ago' in stale.detail and 'replace' not in stale.detail
     state['active'] = False
     assert battery.view(V2, state).percent is None
     assert battery.view(V2, None).percent is None
     assert battery.view(V3, {'active': True}).percent is None
 
 
-def test_refresh_cadence_is_30_min_normally_10_min_when_low_and_5_min_when_wired():
-    assert battery.refresh_interval(60) == 1800
-    assert battery.refresh_interval(None) == 1800
+def test_refresh_cadence_is_60_min_normally_20_min_at_30_pct_10_min_when_low_and_5_min_when_wired():
+    assert battery.refresh_interval(60) == 3600
+    assert battery.refresh_interval(None) == 3600
+    assert battery.refresh_interval(30) == 1200
+    assert battery.refresh_interval(25) == 1200
     assert battery.refresh_interval(20) == 600
     assert battery.refresh_interval(5) == 600
     assert battery.refresh_interval(60, wired=True) == 300
