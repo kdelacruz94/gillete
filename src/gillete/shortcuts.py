@@ -70,7 +70,8 @@ def friendly_key(key: str) -> str:
 
 
 PROFILE_TARGET_LABELS = {":next": "Next profile", ":prev": "Previous profile", ":automatic": "Automatic profiles"}
-DPI_TARGET_LABELS = {"up": "DPI up", "down": "DPI down", "cycle_up": "DPI cycle up", "cycle_down": "DPI cycle down"}
+DPI_TARGET_LABELS = {"up": "DPI up", "down": "DPI down", "cycle_up": "DPI cycle up",
+                     "cycle_down": "DPI cycle down", "on_the_fly": "On-the-fly DPI"}
 
 
 def describe(action) -> str:

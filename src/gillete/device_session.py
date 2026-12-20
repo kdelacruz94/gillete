@@ -231,6 +231,8 @@ class DeviceSession:
         self.dpi_target = None
         self.dpi_changed = None
         self.polling_target = None
+        self.sensitivity_target = None
+        self.external_shifted = None
         self.on_hold_changed = None
         self.current_polling = None
         self.last_polling_write_at = 0.0
@@ -864,7 +866,9 @@ class DeviceSession:
                                  dpi=lambda target: self.enqueue('dpi', target),
                                  device_action=lambda target: self.enqueue('native', target),
                                  select_profile=lambda target: self.enqueue('profile', target),
-                                 input_boundary=self.capture_pending)
+                                 input_boundary=self.capture_pending,
+                                 profile_sensitivity=self.sensitivity_target,
+                                 external_shifted=self.external_shifted)
             self.engine.macros.on_error = self.macro_failed
             self.engine.on_hold_changed = self.on_hold_changed
             self.engine.on_profile_changed = self.notify_polling_change

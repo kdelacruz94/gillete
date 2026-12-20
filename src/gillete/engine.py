@@ -25,7 +25,9 @@ class Engine:
                  dpi: Callable[[str], Awaitable[None]] | None = None,
                  stored: dict[tuple[str, bool], Action] | None = None,
                  device_action: Callable[[str], Awaitable[None]] | None = None,
-                 input_boundary: Callable[[], None] | None = None):
+                 input_boundary: Callable[[], None] | None = None,
+                 profile_sensitivity: Callable[[str], int] | None = None,
+                 external_shifted: Callable[[], bool] | None = None):
         self.model, self.profile, self.ledger = model, profile, ledger
         self.macros = MacroRunner(ledger)
         self.launch, self.select_profile = launch, select_profile
@@ -33,10 +35,13 @@ class Engine:
         self.stored = stored
         self.device_action = device_action
         self.input_boundary = input_boundary
+        self.profile_sensitivity = profile_sensitivity
+        self.external_shifted = external_shifted
         self.pressed: dict[str, Press] = {}
         self.disarmed: set[str] = set()
         self.shift_holders: set[str] = set()
         self.clutch_holders: dict[str, int] = {}
+        self.otf_holders: set[str] = set()
         self.on_hold_changed: Callable[[], None] | None = None
         self.on_profile_changed: Callable[[str], None] | None = None
         self.shift_latched = False
@@ -45,13 +50,20 @@ class Engine:
 
     @property
     def shifted(self) -> bool:
-        return self.shift_latched or bool(self.shift_holders)
+        return (self.shift_latched or bool(self.shift_holders)
+                or (self.external_shifted is not None and self.external_shifted()))
+
+    @property
+    def otf_active(self) -> bool:
+        return bool(self.otf_holders)
 
     @property
     def sensitivity_scale(self) -> int:
-        if not self.clutch_holders:
+        base = self.profile_sensitivity(self.profile.id) if self.profile_sensitivity is not None else 100
+        clutch = next(reversed(self.clutch_holders.values())) if self.clutch_holders else 100
+        if base == 100 and clutch == 100:
             return 100
-        return next(reversed(self.clutch_holders.values()))
+        return max(5, min(300, round(base * clutch / 100)))
 
     def owner(self, control: str, *, shifted: bool | None = None, kind: str = 'press') -> str:
         layer = 's' if (self.shifted if shifted is None else shifted) else 'n'
@@ -71,6 +83,15 @@ class Engine:
         if control in self.pressed:
             return self.pressed[control].action.kind != "passthrough"
         shifted = self.shifted
+        if self.otf_active and control in ('wheel_up', 'wheel_down'):
+            direction = 'up' if control == 'wheel_up' else 'down'
+            action = Action('dpi', target=direction)
+            owner = self.owner(control, shifted=shifted, kind='press')
+            self.pressed[control] = Press(action, owner, False)
+            if self.dpi is None:
+                raise RuntimeError("No DPI control adapter attached")
+            await self.dpi(direction)
+            return True
         action = self.resolve(control, shifted)
         owner_kind = ('macro' if (action.kind in {'macro', 'turbo'}
                                   or action.kind == 'scroll' and action.playback != 'once')
@@ -94,6 +115,8 @@ class Engine:
             if action.target == "clutch":
                 self.clutch_holders.pop(control, None)
                 self.clutch_holders[control] = action.value
+            elif action.target == "on_the_fly":
+                self.otf_holders.add(control)
             else:
                 if self.dpi is None:
                     raise RuntimeError("No DPI control adapter attached")
@@ -136,6 +159,7 @@ class Engine:
             if not self.shift_holders and self.on_hold_changed:
                 self.on_hold_changed()
         self.clutch_holders.pop(control, None)
+        self.otf_holders.discard(control)
         if press.action.kind == "keys":
             self.ledger.release(press.owner)
         elif (press.action.kind in {"macro", "turbo", "scroll"}) and press.action.playback == "held":
@@ -179,6 +203,7 @@ class Engine:
             if self.on_hold_changed:
                 self.on_hold_changed()
         self.clutch_holders.clear()
+        self.otf_holders.clear()
         self.shift_latched = False
         # Capture already-buffered physical reports using the old generation.
         # There is no await between this boundary and publishing the new one.

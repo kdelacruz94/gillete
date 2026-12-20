@@ -15,8 +15,9 @@ def pulse_playback_issue(control, action):
     if action.kind in ('macro', 'turbo', 'scroll') and action.playback == 'held':
         return (f'{control.replace("_", " ").title()}: held {action.kind} playback ends with each scroll event. '
                 'Choose Toggle on/off or assign a button that can be held.')
-    if action.kind == 'dpi' and action.target == 'clutch':
-        return (f'{control.replace("_", " ").title()}: sensitivity clutch needs a button that can stay pressed. '
+    if action.kind == 'dpi' and action.target in ('clutch', 'on_the_fly'):
+        label = 'sensitivity clutch' if action.target == 'clutch' else 'on-the-fly sensitivity'
+        return (f'{control.replace("_", " ").title()}: {label} needs a button that can stay pressed. '
                 'Assign it to a holdable button instead.')
     return ''
 

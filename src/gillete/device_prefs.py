@@ -36,7 +36,7 @@ def preference_path(profile_path: Path):
 
 
 def default_entry():
-    return {'dpi': None, 'keep_dpi': True, 'profile_polling': {}}
+    return {'dpi': None, 'keep_dpi': True, 'profile_polling': {}, 'profile_sensitivity': {}}
 
 
 def valid_pair(value):
@@ -54,30 +54,50 @@ def valid_profile_polling(value):
     return cleaned
 
 
+def valid_profile_sensitivity(value):
+    if not isinstance(value, dict) or len(value) > 200:
+        return None
+    cleaned = {}
+    for profile_id, pct in value.items():
+        if isinstance(profile_id, str) and 1 <= len(profile_id) <= 256 and type(pct) is int and 25 <= pct <= 300:
+            cleaned[profile_id] = pct
+    return cleaned
+
+
 class DevicePreferences:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.entries = None
+        self.options = {'inter_device_hypershift': False}
 
-    def read_mice(self):
+    def read_document(self):
         try:
             raw = read_capped_bytes(self.path, MAX_BYTES)
         except FileNotFoundError:
-            return {}
+            return {}, {}
         data = json.loads(raw)
-        if (not isinstance(data, dict) or set(data) != {'version', 'mice'}
+        if (not isinstance(data, dict) or not {'version', 'mice'} <= set(data)
+                or set(data) - {'version', 'mice', 'options'}
                 or type(data['version']) is not int or data['version'] != VERSION
-                or not isinstance(data['mice'], dict)):
+                or not isinstance(data['mice'], dict)
+                or ('options' in data and not isinstance(data['options'], dict))):
             raise ValueError('unrecognized contents')
-        return data['mice']
+        return data['mice'], data.get('options', {})
+
+    def read_mice(self):
+        return self.read_document()[0]
 
     def load(self):
         """Read the file once; a missing or damaged file means the defaults."""
         if self.entries is not None:
             return self.entries
         self.entries = {model: default_entry() for model in MODELS}
+        self.options = {'inter_device_hypershift': False}
         try:
-            for model, entry in self.read_mice().items():
+            mice, options = self.read_document()
+            if type(options.get('inter_device_hypershift')) is bool:
+                self.options['inter_device_hypershift'] = options['inter_device_hypershift']
+            for model, entry in mice.items():
                 if model not in MODELS or not isinstance(entry, dict):
                     continue
                 if valid_pair(entry.get('dpi')):
@@ -87,6 +107,9 @@ class DevicePreferences:
                 polling_map = valid_profile_polling(entry.get('profile_polling'))
                 if polling_map is not None:
                     self.entries[model]['profile_polling'] = polling_map
+                sens_map = valid_profile_sensitivity(entry.get('profile_sensitivity'))
+                if sens_map is not None:
+                    self.entries[model]['profile_sensitivity'] = sens_map
         except (OSError, ValueError, RecursionError) as error:
             logger.warning('Device preferences in %s were not read (%s); using defaults', self.path, error)
         return self.entries
@@ -116,6 +139,39 @@ class DevicePreferences:
         mapping[profile_id] = hz
         return True
 
+    def profile_sensitivity(self, model) -> dict[str, int]:
+        return dict(self.load()[model]['profile_sensitivity'])
+
+    def sensitivity_target(self, model, profile_id: str) -> int:
+        return self.load()[model]['profile_sensitivity'].get(profile_id, 100)
+
+    def set_profile_sensitivity(self, model, profile_id: str, percent: int | None) -> bool:
+        if not isinstance(profile_id, str) or not 1 <= len(profile_id) <= 256:
+            raise ValueError('Invalid profile ID')
+        mapping = self.load()[model]['profile_sensitivity']
+        if percent is None or percent == 100:
+            return mapping.pop(profile_id, None) is not None
+        if type(percent) is not int or not 25 <= percent <= 300:
+            raise ValueError('Per-profile sensitivity must be an integer between 25 and 300 percent')
+        if mapping.get(profile_id) == percent:
+            return False
+        if len(mapping) >= 200 and profile_id not in mapping:
+            raise ValueError('Too many per-profile sensitivity overrides')
+        mapping[profile_id] = percent
+        return True
+
+    def inter_device_hypershift(self) -> bool:
+        self.load()
+        return bool(self.options.get('inter_device_hypershift', False))
+
+    def set_inter_device_hypershift(self, enabled: bool) -> bool:
+        self.load()
+        target = bool(enabled)
+        if self.options.get('inter_device_hypershift', False) == target:
+            return False
+        self.options['inter_device_hypershift'] = target
+        return True
+
     def restore_target(self, model):
         """The DPI to set when this mouse's session starts, or None."""
         entry = self.load()[model]
@@ -137,12 +193,17 @@ class DevicePreferences:
             entry['dpi'] = tuple(pair)
 
     def document(self):
-        return {'version': VERSION,
-                'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None,
-                                 'keep_dpi': entry['keep_dpi'],
-                                 **({'profile_polling': dict(sorted(entry['profile_polling'].items()))}
-                                    if entry['profile_polling'] else {})}
-                         for model, entry in self.load().items()}}
+        doc = {'version': VERSION,
+               'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None,
+                                'keep_dpi': entry['keep_dpi'],
+                                **({'profile_polling': dict(sorted(entry['profile_polling'].items()))}
+                                   if entry['profile_polling'] else {}),
+                                **({'profile_sensitivity': dict(sorted(entry['profile_sensitivity'].items()))}
+                                   if entry['profile_sensitivity'] else {})}
+                        for model, entry in self.load().items()}}
+        if self.options.get('inter_device_hypershift'):
+            doc['options'] = {'inter_device_hypershift': True}
+        return doc
 
     def save(self, document=None, *, writer=durable_json):
         """Check the destination again in the worker, even if load used defaults."""

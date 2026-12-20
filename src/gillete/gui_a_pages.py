@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,17 +12,19 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboB
                                QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                                QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from .device_prefs import DevicePreferences, preference_path
 from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, push, restyle, text
 from .gui_applications import ApplicationPicker
 from .gui_profile_transfer import ImportPreview
 from .gui_photo import PhotoStage
 from .gui_rule_preview import RulePreviewDialog
-from .mapping_labels import hypershift_line, macro_summary, macro_uses
+from .mapping_labels import hypershift_line, macro_summary, macro_uses, set_override
 from .mapping_view import MODEL_NAMES
-from .model import ConfigurationError, MODELS, Profile
+from .model import Action, ConfigurationError, MODELS, Profile
 from .photo_layout import NAMES, Options, SHORT_MODEL, UNDERSIDE, groups
 from .profile_transfer import duplicate as duplicate_profile, export_document, plan_import, read_bundle, write_export
 from .profiles import Rule
+from .service import request as service_request
 
 
 def scrolled(widget):
@@ -698,12 +701,13 @@ class ProfilesPage(QWidget):
 
 
 class MacrosPage(QWidget):
-    """Every button whose action plays a macro; there is no separate macro library."""
+    """Reusable named macro library plus every button currently playing a macro."""
 
     def __init__(self, window):
         super().__init__()
         self.window = window
         self.uses = []
+        self.library_entries = {}
         layout = page_layout(self, 'Macros')
         setup, body = card('Assign a macro', 'Play a sequence of keys and pauses with one button. '
                            'This changes only the selected mouse and layer.')
@@ -732,17 +736,46 @@ class MacrosPage(QWidget):
             picker.currentIndexChanged.connect(self.show_assignment)
         self.load_buttons()
         layout.addWidget(setup)
+
+        lib_card, lib_body = card('Saved macro library',
+                                  'Reusable named macros. Edit once or assign any saved macro to the button chosen above.')
+        self.library_list = QListWidget()
+        self.library_list.setAccessibleName('Saved macro library')
+        self.library_list.setMaximumHeight(130)
+        self.library_list.itemDoubleClicked.connect(lambda _item: self.edit_library_macro())
+        self.library_list.currentItemChanged.connect(lambda *_: self.update_library_buttons())
+        lib_body.addWidget(self.library_list)
+        lib_tools = QHBoxLayout()
+        lib_tools.setSpacing(8)
+        self.lib_new = push('+ New macro…', self.new_library_macro, small=True)
+        self.lib_edit = push('Edit…', self.edit_library_macro, small=True)
+        self.lib_rename = push('Rename', self.rename_library_macro, small=True)
+        self.lib_duplicate = push('Duplicate', self.duplicate_library_macro, small=True)
+        self.lib_delete = push('Delete', self.delete_library_macro, small=True)
+        self.lib_assign = push('Assign to chosen button', self.assign_library_macro, primary=True, small=True)
+        for btn in (self.lib_new, self.lib_edit, self.lib_rename, self.lib_duplicate, self.lib_delete):
+            lib_tools.addWidget(btn)
+        lib_tools.addStretch(1)
+        lib_tools.addWidget(self.lib_assign)
+        lib_body.addLayout(lib_tools)
+        layout.addWidget(lib_card)
+
+        search_row = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         search_shortcuts(self.search)
         self.search.setPlaceholderText('Filter by profile, mouse, button or sequence')
         self.search.setAccessibleName('Filter assigned macros')
         self.search.textChanged.connect(self.filter_macros)
-        layout.addWidget(self.search)
+        search_row.addWidget(self.search, 1)
+        self.save_assigned_button = push('Save selected to library…', self.save_selected_to_library, small=True)
+        search_row.addWidget(self.save_assigned_button)
+        layout.addLayout(search_row)
         self.table = QTableWidget(0, 6)
         self.table.setAccessibleName('Assigned macros')
         self.table.setAlternatingRowColors(True)
         self.table.cellActivated.connect(lambda row, _column: self.window.edit_macro(self.uses[row]))
+        self.table.currentCellChanged.connect(lambda *_: self.update_library_buttons())
         self.table.setHorizontalHeaderLabels(['Profile', 'Mouse', 'Button', 'Layer', 'Macro', ''])
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -781,15 +814,166 @@ class MacrosPage(QWidget):
         if control is None or profile is None:
             self.assign.setEnabled(False)
             self.current.setText('Choose a button to see its current assignment before editing.')
+            self.update_library_buttons()
             return
         self.assign.setEnabled(True)
         labels = self.window.labels(profile, self.mouse.currentData())
         action = labels[control][int(self.layer.currentData())]
         self.current.setText(f'Current assignment · {action.value}')
+        self.update_library_buttons()
 
     def edit_sequence(self):
         self.window.edit_control(self.mouse.currentData(), self.button.currentData(), self.layer.currentData(),
                                  self.profile.currentData(), start_macro=True)
+
+    def selected_library_id(self) -> str | None:
+        item = self.library_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+
+    def update_library_buttons(self):
+        has_sel = self.selected_library_id() in self.library_entries
+        has_button = self.button.currentData() is not None and self.profile.currentData() in self.window.config.profiles
+        for btn in (self.lib_edit, self.lib_rename, self.lib_duplicate, self.lib_delete):
+            btn.setEnabled(has_sel)
+        self.lib_assign.setEnabled(has_sel and has_button)
+        self.save_assigned_button.setEnabled(0 <= self.table.currentRow() < len(self.uses))
+
+    def refresh_library(self):
+        selected = self.selected_library_id()
+        self.library_list.blockSignals(True)
+        self.library_list.clear()
+        try:
+            self.library_entries = self.window.macro_library.read()
+        except (OSError, ValueError):
+            self.library_entries = {}
+        for entry in self.library_entries.values():
+            item = QListWidgetItem(f'{entry.name}   ·   {macro_summary(entry.action)}')
+            item.setData(Qt.ItemDataRole.UserRole, entry.id)
+            item.setToolTip(f'{entry.name}\n{macro_summary(entry.action)}')
+            self.library_list.addItem(item)
+            if entry.id == selected:
+                self.library_list.setCurrentItem(item)
+        self.library_list.blockSignals(False)
+        self.update_library_buttons()
+
+    def new_library_macro(self):
+        from .gui import ActionDialog
+        name, ok = QInputDialog.getText(self, 'New library macro', 'Macro name:')
+        if not ok or not name.strip():
+            return
+        dialog = ActionDialog(Action(), self.window.config.profiles, self)
+        dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
+        dialog.playback.setCurrentIndex(dialog.playback.findData('once'))
+        dialog.setWindowTitle(f'New library macro · {name.strip()}')
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.action.kind != 'macro':
+            QMessageBox.information(self, 'Macro required', 'Choose Macro sequence (or Type text snippet) to save in the library.')
+            return
+        try:
+            entry = self.window.macro_library.add(name.strip(), dialog.action)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot save macro', str(error))
+            return
+        self.refresh_library()
+        for row in range(self.library_list.count()):
+            if self.library_list.item(row).data(Qt.ItemDataRole.UserRole) == entry.id:
+                self.library_list.setCurrentRow(row)
+                break
+        self.window.toast.show_message(f'Saved macro “{entry.name}” to library')
+
+    def edit_library_macro(self):
+        from .gui import ActionDialog
+        macro_id = self.selected_library_id()
+        entry = self.library_entries.get(macro_id)
+        if entry is None:
+            return
+        dialog = ActionDialog(entry.action, self.window.config.profiles, self)
+        dialog.setWindowTitle(f'Edit library macro · {entry.name}')
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.action.kind != 'macro':
+            QMessageBox.information(self, 'Macro required', 'Library entries must remain macro actions.')
+            return
+        try:
+            self.window.macro_library.update(macro_id, action=dialog.action)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot update macro', str(error))
+            return
+        self.refresh_library()
+        self.window.toast.show_message(f'Updated library macro “{entry.name}”')
+
+    def rename_library_macro(self):
+        macro_id = self.selected_library_id()
+        entry = self.library_entries.get(macro_id)
+        if entry is None:
+            return
+        name, ok = QInputDialog.getText(self, 'Rename library macro', 'Macro name:', text=entry.name)
+        if not ok or not name.strip():
+            return
+        try:
+            self.window.macro_library.update(macro_id, name=name.strip())
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot rename macro', str(error))
+            return
+        self.refresh_library()
+
+    def duplicate_library_macro(self):
+        macro_id = self.selected_library_id()
+        if macro_id not in self.library_entries:
+            return
+        try:
+            copy = self.window.macro_library.duplicate(macro_id)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot duplicate macro', str(error))
+            return
+        self.refresh_library()
+        self.window.toast.show_message(f'Duplicated macro as “{copy.name}”')
+
+    def delete_library_macro(self):
+        macro_id = self.selected_library_id()
+        entry = self.library_entries.get(macro_id)
+        if entry is None:
+            return
+        buttons = QMessageBox.StandardButton
+        if QMessageBox.question(self, 'Delete library macro', f'Delete “{entry.name}” from the library?',
+                                buttons.Yes | buttons.No, buttons.No) != buttons.Yes:
+            return
+        try:
+            self.window.macro_library.delete(macro_id)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot delete macro', str(error))
+            return
+        self.refresh_library()
+
+    def assign_library_macro(self):
+        macro_id = self.selected_library_id()
+        entry = self.library_entries.get(macro_id)
+        control = self.button.currentData()
+        profile_id = self.profile.currentData()
+        model = self.mouse.currentData()
+        shifted = bool(self.layer.currentData())
+        if entry is None or control is None or profile_id not in self.window.config.profiles:
+            return
+        self.window.change_profile(profile_id, lambda p: set_override(p, model, control, shifted, entry.action),
+                                   f'{NAMES[control]} → {entry.name}', models=(model,))
+
+    def save_selected_to_library(self):
+        row = self.table.currentRow()
+        if not 0 <= row < len(self.uses):
+            return
+        use = self.uses[row]
+        default_name = f'{NAMES[use.control]} macro'
+        name, ok = QInputDialog.getText(self, 'Save macro to library', 'Macro name:', text=default_name)
+        if not ok or not name.strip():
+            return
+        try:
+            entry = self.window.macro_library.add(name.strip(), use.action)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, 'Cannot save macro', str(error))
+            return
+        self.refresh_library()
+        self.window.toast.show_message(f'Saved “{entry.name}” to macro library')
 
     def refresh(self):
         config = self.window.config
@@ -801,6 +985,7 @@ class MacrosPage(QWidget):
         self.profile.setCurrentIndex(max(0, self.profile.findData(selected)))
         self.profile.blockSignals(False)
         self.show_assignment()
+        self.refresh_library()
         self.uses = macro_uses(config)
         self.table.setRowCount(len(self.uses))
         for row, use in enumerate(self.uses):
@@ -812,9 +997,11 @@ class MacrosPage(QWidget):
                 self.table.setItem(row, column, item)
             self.table.setCellWidget(row, 5, push('Edit', lambda u=use: self.window.edit_macro(u), small=True))
         self.search.setVisible(bool(self.uses))
+        self.save_assigned_button.setVisible(bool(self.uses))
         if not self.uses:
             self.search.clear()
         self.filter_macros()
+        self.update_library_buttons()
 
     def filter_macros(self):
         terms = self.search.text().casefold().split()
@@ -833,6 +1020,7 @@ class MacrosPage(QWidget):
 class SettingsPage(QWidget):
     def __init__(self, window):
         super().__init__()
+        self.window = window
         inner = QWidget()
         layout = page_layout(inner, 'Settings')
         self.columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
@@ -842,10 +1030,45 @@ class SettingsPage(QWidget):
             body.addWidget(panel)
             self.columns.addWidget(section, 1, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(self.columns)
+        cross, cross_body = card('Cross-mouse behavior',
+                                 'Share HyperShift state between both connected Naga mice while the service is running.')
+        self.inter_device_hs = QCheckBox('Inter-Device HyperShift (holding HyperShift on one mouse shifts both mice)')
+        self.inter_device_hs.setAccessibleName('Inter-Device HyperShift')
+        prefs = DevicePreferences(preference_path(window.store.path))
+        self.inter_device_hs.setChecked(prefs.inter_device_hypershift())
+        self.inter_device_hs.clicked.connect(self.toggle_inter_device_hs)
+        cross_body.addWidget(self.inter_device_hs)
+        self.cross_note = text(muted=True, small=True, wrap=True)
+        cross_body.addWidget(self.cross_note)
+        layout.addWidget(cross)
         layout.addStretch(1)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scrolled(inner))
+
+    def sync_state(self, state):
+        if isinstance(state, dict) and 'inter_device_hypershift' in state:
+            self.inter_device_hs.blockSignals(True)
+            self.inter_device_hs.setChecked(bool(state['inter_device_hypershift']))
+            self.inter_device_hs.blockSignals(False)
+
+    def toggle_inter_device_hs(self, checked: bool):
+        enabled = bool(checked)
+        if self.window.service.last is not None:
+            try:
+                asyncio.run(service_request('inter-device-hypershift', settings={'enabled': enabled},
+                                            config_path=self.window.store.path))
+                self.cross_note.setText('Saved and active in the running service.')
+                return
+            except (OSError, ValueError, RuntimeError) as error:
+                self.cross_note.setText(f'Service error ({error}); saving locally instead.')
+        try:
+            prefs = DevicePreferences(preference_path(self.window.store.path))
+            prefs.set_inter_device_hypershift(enabled)
+            prefs.save()
+            self.cross_note.setText('Saved locally. Takes effect when the service starts.')
+        except (OSError, ValueError) as error:
+            self.cross_note.setText(f'Could not save preference: {error}')
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

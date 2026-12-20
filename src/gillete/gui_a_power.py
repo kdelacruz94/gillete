@@ -9,6 +9,7 @@ import asyncio
 
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QSpinBox, QWidget
 
+from .device_prefs import DevicePreferences, preference_path
 from .gui_a_parts import card, push, restyle, text
 from .gui_hardware import HardwareJob
 from .model import MODELS
@@ -17,6 +18,8 @@ from .service import request
 
 SMART_DIM_ITEMS = (('Off (dim to off)', 'off'), ('Quarter (25%)', 'quarter'),
                    ('Half (50%)', 'half'), ('Disabled', 'disabled'))
+POLLING_CHOICES = (('Default (unchanged)', None), ('125 Hz (max battery)', 125),
+                   ('500 Hz (balanced)', 500), ('1000 Hz (gaming)', 1000))
 
 
 class PowerCard:
@@ -84,6 +87,39 @@ class PowerCard:
         self.message = text(wrap=True)
         self.message.setProperty('warning', True)
         layout.addWidget(self.message)
+
+        layout.addWidget(text('Per-profile polling & sensitivity', heading=True))
+        layout.addWidget(text('Tune receiver polling rate and instant software pointer speed per profile. '
+                              'Polling writes are debounced to protect flash; sensitivity applies instantly with zero flash writes.',
+                              muted=True, small=True, wrap=True))
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(8)
+        prof_row.addWidget(text('Profile'))
+        self.profile_picker = QComboBox()
+        self.profile_picker.setAccessibleName('Profile to tune')
+        self.profile_picker.currentIndexChanged.connect(self.load_profile_tuning)
+        prof_row.addWidget(self.profile_picker)
+        prof_row.addWidget(text('Polling'))
+        self.profile_polling_box = QComboBox()
+        self.profile_polling_box.setAccessibleName('Per-profile polling rate')
+        for label, hz in POLLING_CHOICES:
+            self.profile_polling_box.addItem(label, hz)
+        prof_row.addWidget(self.profile_polling_box)
+        prof_row.addWidget(text('Speed (%)'))
+        self.profile_sensitivity_spin = QSpinBox()
+        self.profile_sensitivity_spin.setRange(25, 300)
+        self.profile_sensitivity_spin.setSingleStep(5)
+        self.profile_sensitivity_spin.setValue(100)
+        self.profile_sensitivity_spin.setSuffix('%')
+        self.profile_sensitivity_spin.setAccessibleName('Per-profile pointer sensitivity percentage')
+        prof_row.addWidget(self.profile_sensitivity_spin)
+        self.profile_apply_button = push('Save profile tuning', self.apply_profile_tuning, small=True)
+        prof_row.addWidget(self.profile_apply_button)
+        prof_row.addStretch(1)
+        layout.addLayout(prof_row)
+        self.profile_summary = text(muted=True, small=True, wrap=True)
+        layout.addWidget(self.profile_summary)
+        self.sync_profiles()
         self.show_view(None)
 
     def sleeping(self):
@@ -97,6 +133,7 @@ class PowerCard:
         return bool(state and state.get('active') and not state.get('sleeping'))
 
     def status_changed(self):
+        self.sync_profiles()
         if not self.connected():
             if self.view is not None:
                 self.show_view(None)
@@ -107,6 +144,82 @@ class PowerCard:
             if self.view is None and self.job is None:
                 self.update_idle_summary()
             self.set_enabled(self.job is None)
+
+    def _preferences(self) -> DevicePreferences:
+        return DevicePreferences(preference_path(self.tab.window.store.path))
+
+    def sync_profiles(self):
+        profiles = self.tab.window.config.profiles
+        selected = self.profile_picker.currentData() or self.tab.profile_id()
+        current_ids = [self.profile_picker.itemData(i) for i in range(self.profile_picker.count())]
+        wanted_ids = list(profiles)
+        if current_ids != wanted_ids or any(
+                self.profile_picker.itemText(i) != profiles[pid].name for i, pid in enumerate(wanted_ids)):
+            self.profile_picker.blockSignals(True)
+            self.profile_picker.clear()
+            for pid, profile in profiles.items():
+                self.profile_picker.addItem(profile.name, pid)
+            idx = self.profile_picker.findData(selected)
+            self.profile_picker.setCurrentIndex(max(0, idx))
+            self.profile_picker.blockSignals(False)
+            self.load_profile_tuning()
+        else:
+            self.update_profile_summary()
+
+    def load_profile_tuning(self):
+        pid = self.profile_picker.currentData()
+        prefs = self._preferences()
+        hz = prefs.polling_target(self.model, pid) if pid else None
+        pct = prefs.sensitivity_target(self.model, pid) if pid else 100
+        self.profile_polling_box.setCurrentIndex(max(0, self.profile_polling_box.findData(hz)))
+        self.profile_sensitivity_spin.setValue(pct)
+        self.update_profile_summary()
+
+    def update_profile_summary(self):
+        profiles = self.tab.window.config.profiles
+        prefs = self._preferences()
+        polling = prefs.profile_polling(self.model)
+        sens = prefs.profile_sensitivity(self.model)
+        parts = []
+        for pid in sorted(set(polling) | set(sens)):
+            name = profiles[pid].name if pid in profiles else pid
+            bits = []
+            if pid in polling:
+                bits.append(f'{polling[pid]} Hz')
+            if pid in sens:
+                bits.append(f'{sens[pid]}% speed')
+            parts.append(f'{name}: {", ".join(bits)}')
+        self.profile_summary.setText('Active overrides: ' + ' · '.join(parts) if parts
+                                     else 'No per-profile polling or speed overrides set yet.')
+
+    def apply_profile_tuning(self):
+        pid = self.profile_picker.currentData()
+        if not pid:
+            return
+        hz = self.profile_polling_box.currentData()
+        pct = self.profile_sensitivity_spin.value()
+        sens_value = None if pct == 100 else pct
+        store = self.tab.window.store
+        if self.tab.window.service.last is not None:
+            try:
+                asyncio.run(request('polling-profile', model=self.model,
+                                    settings={'profile': pid, 'polling': hz}, config_path=store.path))
+                asyncio.run(request('sensitivity-profile', model=self.model,
+                                    settings={'profile': pid, 'sensitivity': sens_value}, config_path=store.path))
+                self.message.setText('')
+                self.update_profile_summary()
+                return
+            except (OSError, ValueError, RuntimeError) as error:
+                self.message.setText(f'Service error ({error}); saving locally instead.')
+        try:
+            prefs = self._preferences()
+            prefs.set_profile_polling(self.model, pid, hz)
+            prefs.set_profile_sensitivity(self.model, pid, sens_value)
+            prefs.save()
+            self.message.setText('')
+            self.update_profile_summary()
+        except (OSError, ValueError) as error:
+            self.message.setText(str(error))
 
     def update_idle_summary(self):
         if self.sleeping():

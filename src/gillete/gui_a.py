@@ -32,6 +32,7 @@ from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .focus import query_windows
 from .hypershift import availability, resolve_action
+from .macro_library import MacroLibrary, library_path
 from .mapping_labels import action_text, copy_control as copy_layers, explicit, label, set_at, set_override
 from .mapping_view import MODEL_NAMES, editing_action, view as mapping_view
 from .model import MODEL_CONTROLS, MODELS
@@ -54,6 +55,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         super().__init__()
         self.store, self.config = store, store.read()
         self.saved_config = deepcopy(self.config)
+        self.macro_library = MacroLibrary(library_path(store.path))
         self.images = images if images is not None else DeviceImages()
         self.application_job = None
         self.image_job = None
@@ -456,7 +458,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return
         layer = 'HyperShift' if shifted else 'Standard'
         dialog = ActionDialog(editing_action(profile, model, control, shifted, 'device'), self.config.profiles, self,
-                              control=control, model=model, snapshot=snapshot)
+                              control=control, model=model, snapshot=snapshot, macro_library=self.macro_library)
         if start_macro and dialog.kind.currentData() != 'macro':
             dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
             dialog.playback.setCurrentIndex(dialog.playback.findData('once'))
@@ -528,7 +530,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
     def edit_macro(self, use):
         profile = self.config.profiles[use.profile]
         model = use.model or MODELS[0]
-        dialog = ActionDialog(use.action, self.config.profiles, self, model=model, control=use.control)
+        dialog = ActionDialog(use.action, self.config.profiles, self, model=model, control=use.control,
+                              macro_library=self.macro_library)
         where = 'both mice' if use.model is None else MODEL_NAMES[use.model]
         dialog.setWindowTitle(f'{NAMES[use.control]} · {"HyperShift" if use.shifted else "Standard"} · '
                               f'{profile.name} · {where}')
@@ -565,6 +568,7 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         # Only the in-use markers change; rebuilding the page every second
         # would reset its scroll position, open lists and focus.
         self.profiles_page.update_in_use()
+        self.settings_page.sync_state(state)
         self.show_states(state)
 
     def show_states(self, state):

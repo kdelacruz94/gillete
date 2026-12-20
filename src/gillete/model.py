@@ -31,7 +31,7 @@ CONTROLS = frozenset(c for controls in MODEL_CONTROLS.values() for c in controls
 ACTION_KINDS = frozenset({"passthrough", "disabled", "keys", "macro", "turbo",
                           "hypershift", "profile", "launch", "scroll", "dpi", "device"})
 STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', 'scroll', 'dpi', 'device'})
-DPI_TARGETS = frozenset({"up", "down", "cycle_up", "cycle_down", "clutch"})
+DPI_TARGETS = frozenset({"up", "down", "cycle_up", "cycle_down", "clutch", "on_the_fly"})
 PROFILE_TARGETS = frozenset({":next", ":prev", ":automatic"})
 CLUTCH_DEFAULT = 50
 # Fields that only some kinds use. Parsing resets them to their defaults for

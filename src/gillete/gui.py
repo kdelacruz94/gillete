@@ -37,9 +37,9 @@ from .gui_rule_preview import RulePreviewDialog
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .gui_launch import InstalledApplicationPicker
-from .gui_presets import (CLUTCH_PRESETS, MEDIA_PRESETS, MOUSE_PRESETS, SHORTCUT_PRESETS,
+from .gui_presets import (CLUTCH_PRESETS, MACRO_INSERT_ITEMS, MEDIA_PRESETS, MOUSE_PRESETS, SHORTCUT_PRESETS,
                           KeyCaptureButton, initial_mouse_preset, initial_ui_kind,
-                          mouse_preset_action, mouse_preset_is_repeat)
+                          mouse_preset_action, mouse_preset_is_repeat, text_to_macro)
 from .gui_standalone import StandaloneDialog
 from .applications import desktop_application
 from .focus import query_windows
@@ -74,11 +74,12 @@ def overridden(view):
 
 
 class ActionDialog(QDialog):
-    def __init__(self, action: Action, profiles, parent=None, *, standalone_model=None, control=None, model=None, snapshot=None):
+    def __init__(self, action: Action, profiles, parent=None, *, standalone_model=None, control=None, model=None, snapshot=None, macro_library=None):
         super().__init__(parent)
         self.action = action
         self.standalone_model, self.control = standalone_model, control
         self.action_model, self.snapshot = model, snapshot
+        self.macro_library = macro_library
         self.setWindowTitle("Edit assignment")
         self.displayed_kind = None
         layout = QVBoxLayout(self)
@@ -93,10 +94,11 @@ class ActionDialog(QDialog):
         for label, kind in [("Keep stored mouse assignment", "passthrough"), ("Disabled", "disabled"),
                             ("Keyboard key / chord", "keys"), ("Multimedia", "ui:media"),
                             ("Mouse function", "ui:mouse"), ("Desktop shortcut", "ui:shortcut"),
-                            ("Scroll", "scroll"), ("Sensitivity / DPI", "dpi"),
-                            ("Macro sequence", "macro"), ("Turbo", "turbo"),
-                            ("HyperShift", "hypershift"), ("Switch profile", "profile"),
-                            ("Launch program / URL", "launch"), ("Native V3 control", "device")]:
+                            ("Type text snippet", "ui:text"), ("Scroll", "scroll"),
+                            ("Sensitivity / DPI", "dpi"), ("Macro sequence", "macro"),
+                            ("Turbo", "turbo"), ("HyperShift", "hypershift"),
+                            ("Switch profile", "profile"), ("Launch program / URL", "launch"),
+                            ("Native V3 control", "device")]:
             if standalone_model:
                 if kind not in STANDALONE_KINDS and kind not in ('ui:media', 'ui:mouse', 'ui:shortcut'):
                     continue
@@ -153,6 +155,14 @@ class ActionDialog(QDialog):
                     self.shortcut_action.setCurrentIndex(i)
                     break
         form.addRow("Desktop shortcut", self.shortcut_action)
+        self.snippet_text = QLineEdit()
+        self.snippet_text.setPlaceholderText('Text to type, e.g. hello@example.com')
+        self.snippet_text.setAccessibleName('Text snippet to type')
+        self.snippet_delay = spin(12, 0, 500)
+        self.snippet_delay.setSuffix(' ms')
+        self.snippet_delay.setAccessibleName('Typing delay per keystroke')
+        form.addRow("Text to type", self.snippet_text)
+        form.addRow("Keystroke delay", self.snippet_delay)
         self.scroll_axis = QComboBox()
         self.scroll_axis.addItem("Vertical (+ up / − down)", "REL_WHEEL")
         self.scroll_axis.addItem("Horizontal (+ right / − left)", "REL_HWHEEL")
@@ -168,6 +178,7 @@ class ActionDialog(QDialog):
             self.dpi_direction.addItem("Cycle stage down (wrap around)", "cycle_down")
             if control not in PULSE_CONTROLS:
                 self.dpi_direction.addItem("Sensitivity clutch (while held)", "clutch")
+                self.dpi_direction.addItem("On-the-fly sensitivity (hold + scroll)", "on_the_fly")
         dpi_idx = self.dpi_direction.findData(action.target) if action.kind == 'dpi' else 0
         self.dpi_direction.setCurrentIndex(max(0, dpi_idx))
         form.addRow("Sensitivity action", self.dpi_direction)
@@ -291,10 +302,25 @@ class ActionDialog(QDialog):
         tools = QHBoxLayout()
         self.macro_tools = tools
         button("Add step", lambda: self.add_step(Step("wait", milliseconds=100)), tools)
+        self.insert_button = QPushButton('Insert…')
+        self.insert_button.setAutoDefault(False)
+        insert_menu = QMenu(self.insert_button)
+        for item_label, item_steps in MACRO_INSERT_ITEMS:
+            insert_menu.addAction(item_label, lambda _checked=False, st=item_steps: self.insert_macro_steps(st))
+        self.insert_button.setMenu(insert_menu)
+        tools.addWidget(self.insert_button)
         button("Remove step", self.remove_step, tools)
         button("Move up", lambda: self.move_step(-1), tools)
         button("Move down", lambda: self.move_step(1), tools)
         button('Replace delays…', self.retime, tools)
+        self.library_button = None
+        if self.macro_library is not None:
+            self.library_button = QPushButton('Library…')
+            self.library_button.setAutoDefault(False)
+            self.library_menu = QMenu(self.library_button)
+            self.library_menu.aboutToShow.connect(self.populate_library_menu)
+            self.library_button.setMenu(self.library_menu)
+            tools.addWidget(self.library_button)
         layout.addLayout(tools)
         self.error = QLabel()
         self.error.setWordWrap(True)
@@ -322,6 +348,7 @@ class ActionDialog(QDialog):
         if kind not in {'keys', 'turbo'}:
             self.capture_button.cancel_capture()
         is_clutch = kind == 'dpi' and self.dpi_direction.currentData() == 'clutch'
+        is_otf = kind == 'dpi' and self.dpi_direction.currentData() == 'on_the_fly'
         mouse_repeat = kind == 'ui:mouse' and mouse_preset_is_repeat(self.mouse_action.currentData() or '')
         scroll_playback = kind == 'scroll' and not self.standalone_model
         self.hint.setText({
@@ -331,6 +358,7 @@ class ActionDialog(QDialog):
             'ui:media': 'Send volume, microphone, playback or brightness controls. Works on scroll wheels in HyperShift.',
             'ui:mouse': 'Send standard mouse buttons, double click, or single/continuous scroll.',
             'ui:shortcut': 'Common desktop and browser keyboard shortcuts. Saved as a standard key chord.',
+            'ui:text': 'Type a short ASCII text snippet via virtual keystrokes without touching your clipboard.',
             'turbo': 'Repeat the chord at the chosen interval. Press duration must be shorter than the interval.',
             'hypershift': ('Hold this button to activate the second layer.' if self.standalone_model else
                            'Activate the second layer while held, or toggle it with each press.'),
@@ -339,6 +367,7 @@ class ActionDialog(QDialog):
             'scroll': ('Emit one scroll step in mouse memory.' if self.standalone_model else
                        'Use a positive or negative amount to choose direction. Choose While held or Toggle for continuous scrolling.'),
             'dpi': ('Temporarily scale pointer speed while held (pure software, zero flash wear or latency).' if is_clutch else
+                    'Hold this button and scroll wheel up or down to step DPI stages live.' if is_otf else
                     'Move or cycle between the DPI stages configured on the mouse.'),
             'device': 'Use the built-in function on supported Naga V3 connections.',
         }.get(kind, ''))
@@ -374,6 +403,8 @@ class ActionDialog(QDialog):
         self.media_action.setEnabled(kind == 'ui:media')
         self.mouse_action.setEnabled(kind == 'ui:mouse')
         self.shortcut_action.setEnabled(kind == 'ui:shortcut')
+        self.snippet_text.setEnabled(kind == 'ui:text')
+        self.snippet_delay.setEnabled(kind == 'ui:text')
         self.target.setEnabled(kind == "profile")
         self.argv.setEnabled(kind == "launch")
         self.url.setEnabled(kind == "launch")
@@ -409,6 +440,8 @@ class ActionDialog(QDialog):
                 (self.media_action, kind == 'ui:media'),
                 (self.mouse_action, kind == 'ui:mouse'),
                 (self.shortcut_action, kind == 'ui:shortcut'),
+                (self.snippet_text, kind == 'ui:text'),
+                (self.snippet_delay, kind == 'ui:text'),
                 (self.target, kind == 'profile'),
                 (self.scroll_axis, kind == 'scroll'), (self.scroll_amount, kind == 'scroll'),
                 (self.dpi_direction, kind == 'dpi'), (self.clutch_row, is_clutch),
@@ -515,6 +548,57 @@ class ActionDialog(QDialog):
         if self.steps.currentRow() >= 0:
             self.steps.removeRow(self.steps.currentRow())
 
+    def insert_macro_steps(self, steps):
+        for step in steps:
+            self.add_step(step)
+        self.error.clear()
+
+    def populate_library_menu(self):
+        self.library_menu.clear()
+        try:
+            entries = self.macro_library.read()
+        except (OSError, ValueError) as error:
+            self.library_menu.addAction(f'Library error: {error}').setEnabled(False)
+            return
+        if entries:
+            load_menu = self.library_menu.addMenu('Load saved macro')
+            for entry in entries.values():
+                load_menu.addAction(entry.name, lambda _checked=False, a=entry.action: self.apply_library_macro(a))
+        else:
+            empty = self.library_menu.addAction('No saved library macros yet')
+            empty.setEnabled(False)
+        self.library_menu.addSeparator()
+        self.library_menu.addAction('Save current steps to library…', self.save_to_library)
+
+    def apply_library_macro(self, action: Action):
+        self.sequence_text.clear()
+        self.load_steps(action.steps)
+        idx = self.playback.findData(action.playback)
+        if idx >= 0:
+            self.playback.setCurrentIndex(idx)
+        self.count.setValue(action.count)
+        self.interval.setValue(action.interval_ms)
+        self.error.clear()
+
+    def save_to_library(self):
+        if self.macro_library is None:
+            return
+        try:
+            steps = self.read_steps()
+            macro = Action('macro', steps=steps, playback=self.playback.currentData(),
+                           count=self.count.value(), interval_ms=self.interval.value())
+        except ValueError as error:
+            self.error.setText(str(error))
+            return
+        name, accepted = QInputDialog.getText(self, 'Save macro to library', 'Macro name:')
+        if not accepted or not name.strip():
+            return
+        try:
+            self.macro_library.add(name.strip(), macro)
+            self.error.clear()
+        except (OSError, ValueError) as error:
+            self.error.setText(str(error))
+
     def move_step(self, direction):
         row = self.steps.currentRow()
         target = row + direction
@@ -537,6 +621,9 @@ class ActionDialog(QDialog):
                 self.action = mouse_preset_action(self.mouse_action.currentData(), interval_ms=self.interval.value())
             elif kind == 'ui:shortcut':
                 self.action = Action('keys', keys=tuple(self.shortcut_action.currentData()))
+            elif kind == 'ui:text':
+                delay = self.snippet_delay.value()
+                self.action = text_to_macro(self.snippet_text.text(), key_ms=delay, gap_ms=delay)
             elif kind == 'launch' and self.launch_type.currentData() == 'url':
                 self.action = open_url(self.url.text())
             else:

@@ -85,7 +85,7 @@ logger = logging.getLogger(__name__)
 
 
 SETTINGS_COMMANDS = frozenset({'settings-read', 'settings-apply', 'dpi-keep',
-                               'power-read', 'power-apply', 'polling-profile'})
+                               'power-read', 'power-apply', 'polling-profile', 'sensitivity-profile'})
 
 
 def settings_view(raw, model, product):
@@ -346,6 +346,16 @@ class Daemon:
         return [model for model, session in self.sessions.items()
                 if session.ready and getattr(session.engine, 'shift_holders', None)]
 
+    def other_mouse_shifted(self, model):
+        """True when Inter-Device HyperShift is on and another mouse holds/latches HyperShift."""
+        if not self.preferences.inter_device_hypershift():
+            return False
+        return any(
+            other != model and session.ready and getattr(session, 'engine', None) is not None
+            and (session.engine.shift_holders or session.engine.shift_latched)
+            for other, session in self.sessions.items()
+        )
+
     def holds_changed(self):
         # Called from input handling. Each viewer reads the latest state on
         # its own task, so a slow editor can never hold up a button release.
@@ -405,6 +415,7 @@ class Daemon:
                                                             and self.emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
                 'preference_warning': self.preference_warning,
+                'inter_device_hypershift': self.preferences.inter_device_hypershift(),
                 'owned_leases': sorted(str(s.lease.path) for m, s in self.sessions.items()
                                        if getattr(s, 'lease', None) and not (m in self.tasks and self.tasks[m].done())),
                 'devices': {model: {'requested': model in self.requested,
@@ -632,6 +643,16 @@ class Daemon:
             identifier = data.get('profile')
             if command == 'pin' and identifier == 'automatic': identifier = None
             await self.pin(model, identifier)
+        elif command == 'inter-device-hypershift':
+            payload = data.get('settings') if isinstance(data.get('settings'), dict) else data
+            enabled = payload.get('enabled')
+            if type(enabled) is not bool:
+                raise ValueError('Choose true or false for inter-device HyperShift')
+            changed = self.preferences.set_inter_device_hypershift(enabled)
+            if changed or self.preference_warning:
+                await self.save_preferences()
+            return {'inter_device_hypershift': self.preferences.inter_device_hypershift(),
+                    'warning': self.preference_warning}
         elif command == 'stop-actions':
             await self.stop_actions()
         elif command == 'shutdown':
@@ -683,9 +704,24 @@ class Daemon:
                 session.notify_polling_change()
             return {'model': model, 'profile_polling': self.preferences.profile_polling(model),
                     'warning': self.preference_warning}
+        if command == 'sensitivity-profile':
+            self.refuse_without_configuration()
+            profile_id = request.get('profile')
+            sensitivity = request.get('sensitivity')
+            if not isinstance(profile_id, str) or profile_id not in self.coordinator.config.profiles:
+                raise ValueError('Unknown profile')
+            if sensitivity is not None and type(sensitivity) is not int:
+                raise ValueError('Sensitivity must be an integer percentage (25..300) or omitted')
+            changed = self.preferences.set_profile_sensitivity(model, profile_id, sensitivity)
+            if changed or self.preference_warning:
+                await self.save_preferences()
+            return {'model': model, 'profile_sensitivity': self.preferences.profile_sensitivity(model),
+                    'warning': self.preference_warning}
         session = self.live_session(model)
         if command == 'power-read':
-            return {**await session.read_power(), 'profile_polling': self.preferences.profile_polling(model)}
+            return {**await session.read_power(),
+                    'profile_polling': self.preferences.profile_polling(model),
+                    'profile_sensitivity': self.preferences.profile_sensitivity(model)}
         if command == 'power-apply':
             from .power_controls import PowerDraft, max_battery_preset
             allowed = {'preset', 'idle_sleep_seconds', 'low_power_percent', 'led_max_battery_brightness',
@@ -710,7 +746,9 @@ class Daemon:
             if polling is not None and type(polling) is not int:
                 raise ValueError('Polling rate must be 125, 500 or 1000 Hz')
             outcome = await session.apply_power(draft, polling=polling)
-            return {**await session.read_power(), 'profile_polling': self.preferences.profile_polling(model),
+            return {**await session.read_power(),
+                    'profile_polling': self.preferences.profile_polling(model),
+                    'profile_sensitivity': self.preferences.profile_sensitivity(model),
                     'outcome': outcome.get('status', 'applied') if isinstance(outcome, dict) else 'applied'}
         if command == 'settings-apply':
             reviewed, draft = request.get('reviewed'), request.get('draft')
@@ -1013,6 +1051,8 @@ class Daemon:
             session.dpi_target = lambda model=model: self.preferences.restore_target(model)
             session.dpi_changed = lambda pair, model=model: self.remember_dpi(model, pair)
             session.polling_target = lambda profile_id, model=model: self.preferences.polling_target(model, profile_id)
+            session.sensitivity_target = lambda profile_id, model=model: self.preferences.sensitivity_target(model, profile_id)
+            session.external_shifted = lambda model=model: self.other_mouse_shifted(model)
             session.on_hold_changed = self.holds_changed
             self.sessions[model] = session
             task = asyncio.create_task(session.run())
