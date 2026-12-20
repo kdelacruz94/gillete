@@ -248,3 +248,38 @@ def test_daemon_supervisor_idle_when_suspended_and_power_apply_polling_validatio
     with pytest.raises(ValueError, match='Polling rate'):
         asyncio.run(daemon.settings_command('power-apply', V3, {'idle_sleep_seconds': 120, 'polling': 250}))
     assert applied == []
+
+
+def test_v2_power_card_hides_battery_curve_when_firmware_omits_it(tmp_path, monkeypatch):
+    """Live Naga V2 HyperSpeed (0x00B4) firmware returns status 5 for 07:94; hide unsupported control."""
+    import os
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'cfg'))
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    from PySide6.QtWidgets import QApplication
+    from gillete.gui_a import LayoutAWindow
+    from gillete.profiles import Configuration, ProfileStore
+
+    app = QApplication.instance() or QApplication([])
+    store = ProfileStore(tmp_path / 'profiles.json')
+    cfg = Configuration()
+    store.save(cfg, expected_revision=cfg.revision)
+    window = LayoutAWindow(store)
+    try:
+        window.service.timer.stop()
+        v2_power = window.mice[V2].power_card
+        v2_power.show_view({'product': 0xB4, 'idle_sleep_seconds': 60, 'low_power_percent': 30,
+                            'unsupported': {'battery_curve': 'status 5'}})
+        assert not v2_power.battery_curve.isVisibleTo(v2_power.controls_box)
+        assert not v2_power.battery_curve_label.isVisibleTo(v2_power.controls_box)
+        assert 'battery_curve' not in v2_power.baseline
+
+        v2_power.show_view({'product': 0xB4, 'idle_sleep_seconds': 60, 'low_power_percent': 30,
+                            'battery_curve': 'lithium'})
+        assert v2_power.battery_curve.isVisibleTo(v2_power.controls_box)
+        assert v2_power.battery_curve_label.isVisibleTo(v2_power.controls_box)
+        assert v2_power.baseline['battery_curve'] == 'lithium'
+    finally:
+        window.close()
+        app.processEvents()

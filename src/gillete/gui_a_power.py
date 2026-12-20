@@ -43,8 +43,8 @@ class PowerCard:
         layout.setSpacing(12)
         self.summary = text(wrap=True)
         layout.addWidget(self.summary)
-        self.tip = text('Read or tune hardware sleep timeout, low-power threshold'
-                        + (' and RGB lighting.' if self.is_v3 else ' and battery type.')
+        self.tip = text('Read or tune hardware sleep timeout'
+                        + (', low-power threshold and RGB lighting.' if self.is_v3 else ' and low-power threshold.')
                         + ' Changes are journaled and readback-verified; sleeping mice are never woken.',
                         muted=True, small=True, wrap=True)
         layout.addWidget(self.tip)
@@ -67,6 +67,7 @@ class PowerCard:
         self.low_power.setSingleStep(5)
         self.low_power.setAccessibleName('Hardware low-power mode battery percentage')
         controls.addWidget(self.low_power)
+        self.battery_curve_label = None
         self.battery_curve = None
         self.rgb_spin = None
         self.led_max_spin = None
@@ -75,7 +76,8 @@ class PowerCard:
         self.chroma_color = None
         self.color_pick_button = None
         if not self.is_v3:
-            controls.addWidget(text('Battery type'))
+            self.battery_curve_label = text('Battery type')
+            controls.addWidget(self.battery_curve_label)
             self.battery_curve = QComboBox()
             for label, value in BATTERY_CURVE_ITEMS:
                 self.battery_curve.addItem(label, value)
@@ -330,8 +332,8 @@ class PowerCard:
         if self.sleeping():
             self.summary.setText('This mouse is asleep. Move it to wake it before reading or changing power settings.')
         elif self.connected():
-            self.summary.setText('Click Read power settings to inspect sleep timeout, low-power mode'
-                                 + (' and RGB lighting.' if self.is_v3 else ' and battery type.'))
+            self.summary.setText('Click Read power settings to inspect sleep timeout'
+                                 + (', low-power mode and RGB lighting.' if self.is_v3 else ' and low-power mode.'))
         else:
             self.summary.setText('Enable software control on Status to inspect or tune hardware power settings.')
 
@@ -458,7 +460,11 @@ class PowerCard:
         if not self.is_v3 and self.battery_curve is not None:
             curve = view.get('battery_curve')
             idx = self.battery_curve.findData(curve)
-            if idx >= 0:
+            supported = idx >= 0
+            if self.battery_curve_label is not None:
+                self.battery_curve_label.setVisible(supported)
+            self.battery_curve.setVisible(supported)
+            if supported:
                 self.battery_curve.setCurrentIndex(idx)
                 self.baseline['battery_curve'] = curve
                 parts.append(f'battery {curve}')
