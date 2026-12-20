@@ -619,6 +619,7 @@ class DeviceSession:
                     previous = timestamp
                     self.last_input_at = timestamp
                 continue
+            was_sleeping = self.sleeping
             if self.sleeping:
                 logger.debug('%s: mouse awake', self.device.model)
                 self.sleeping = False
@@ -644,7 +645,7 @@ class DeviceSession:
                                                    and generation == self.engine.generation))
             if self.resync is None and not self.sleeping:
                 self.battery_activity.set()
-                if self.polling_target is not None:
+                if was_sleeping and self.polling_target is not None:
                     self.polling_changed.set()
 
     async def process_controls(self, controls):
@@ -750,30 +751,40 @@ class DeviceSession:
         if self.device.product_id == 0xE7:
             return
         self.polling_changed.set()
+        pending_target = None
+        pending_deadline = 0.0
         while not self.stop_requested.is_set():
-            await self.polling_changed.wait()
+            if pending_target is None:
+                await self.polling_changed.wait()
             if self.stop_requested.is_set():
                 return
             self.polling_changed.clear()
             if self.polling_target is None or self.engine is None or not self.ready:
+                pending_target = None
                 continue
             if self.sleeping or self.waking:
+                pending_target = None
                 continue
-            profile_id = self.engine.profile.id
-            target = self.polling_target(profile_id)
+            target = self.polling_target(self.engine.profile.id)
             if target is None or target == self.current_polling:
+                pending_target = None
                 continue
-            step_delay = (POLLING_STEP_DOWN_SECONDS
-                          if self.current_polling is not None and target < self.current_polling
-                          else POLLING_STEP_UP_SECONDS)
-            since_last = time.monotonic() - self.last_polling_write_at if self.last_polling_write_at else POLLING_MIN_WRITE_INTERVAL_SECONDS
-            min_gap = max(0.0, POLLING_MIN_WRITE_INTERVAL_SECONDS - since_last)
-            wait_seconds = max(step_delay, min_gap)
-            if wait_seconds > 0:
+            now = time.monotonic()
+            if target != pending_target:
+                step_delay = (POLLING_STEP_DOWN_SECONDS
+                              if self.current_polling is not None and target < self.current_polling
+                              else POLLING_STEP_UP_SECONDS)
+                since_last = (now - self.last_polling_write_at if self.last_polling_write_at
+                              else POLLING_MIN_WRITE_INTERVAL_SECONDS)
+                min_gap = max(0.0, POLLING_MIN_WRITE_INTERVAL_SECONDS - since_last)
+                pending_target = target
+                pending_deadline = now + max(step_delay, min_gap)
+            remaining = pending_deadline - time.monotonic()
+            if remaining > 0:
                 wake = asyncio.create_task(self.polling_changed.wait())
                 stop = asyncio.create_task(self.stop_requested.wait())
                 try:
-                    done, _ = await asyncio.wait((wake, stop), timeout=wait_seconds, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait((wake, stop), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     for waiter in (wake, stop):
                         if not waiter.done():
@@ -782,8 +793,9 @@ class DeviceSession:
                 if self.stop_requested.is_set():
                     return
                 if done:
-                    # Focus or configuration changed during debounce: re-evaluate with zero writes.
+                    # Re-check whether the target changed; same target keeps its deadline.
                     continue
+            pending_target = None
             if self.sleeping or self.waking or self.stop_requested.is_set() or self.engine is None:
                 continue
             if self.polling_target(self.engine.profile.id) != target or target == self.current_polling:

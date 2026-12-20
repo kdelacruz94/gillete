@@ -917,8 +917,11 @@ def test_per_profile_polling_debounce_protects_flash_on_quick_alt_tab_and_persis
             await asyncio.sleep(.10)
             assert polling_writes == [125, 1000]
 
-            # Stay on desktop past step-down debounce -> cleanly steps down to 125 Hz.
+            # Stay on desktop past step-down debounce EVEN while continuously moving the mouse -> steps down to 125 Hz!
             await session.engine.change_profile(daemon.coordinator.config.profiles['default'])
+            for _ in range(10):
+                writers['00'].send(MOTION)
+                await asyncio.sleep(.035)
             await until(lambda: polling_writes == [125, 1000, 125], timeout=1.0)
 
             # While sleeping, profile switch must NOT write over RF!
