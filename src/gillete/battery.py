@@ -6,8 +6,20 @@ from .model import MODELS
 from .protocol import Command, ProtocolError
 
 BATTERY_QUERY = Command(7, 0x80, bytes(2))
-REFRESH_SECONDS = 300
+# Active wireless refresh cadence: 30 minutes normally, 10 minutes at or below
+# LOW_PERCENT. A timer alone never sends a radio query to a wireless mouse.
+REFRESH_SECONDS = 1800
+LOW_REFRESH_SECONDS = 600
+WIRED_REFRESH_SECONDS = 300
 LOW_PERCENT = 20
+
+
+def refresh_interval(percent: int | None, *, wired: bool = False) -> float:
+    if wired:
+        return min(REFRESH_SECONDS, WIRED_REFRESH_SECONDS)
+    if percent is not None and percent <= LOW_PERCENT:
+        return min(REFRESH_SECONDS, LOW_REFRESH_SECONDS)
+    return REFRESH_SECONDS
 
 
 def percentage(payload: bytes) -> int:

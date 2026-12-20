@@ -20,6 +20,61 @@ class Frame:
     motion: tuple[tuple[str, int], ...] = ()
     pulses: tuple[tuple[str, int], ...] = ()
 
+    @property
+    def active(self) -> bool:
+        """True when this frame carries real user input (a held control, motion or scroll)."""
+        return bool(self.controls or self.motion or self.pulses)
+
+
+# Interface-01 receiver notifications (16-byte reports):
+# - ID 2 all-zero: receiver releasing any consumer key on RF link drop
+# - ID 5, event 0x09 (WIRELESS_CHANGE_EVENT) or 0x35 (WIRELESS_CHANGE_EVENT_V2):
+#   state 0x02 = DISCONNECT_EVENT (link down / sleep), state 0x03 = CONNECT_EVENT (link up / wake)
+# - Other ID 5/8/9 reports: device-state notices (such as side-plate changes)
+WIRELESS_EVENTS = (0x09, 0x35)
+LINK_DOWN_STATE = 0x02
+LINK_UP_STATE = 0x03
+
+
+def notification_kind(interface: str, raw: bytes) -> str | None:
+    """Classify a non-press interface-01 receiver notice: 'link_down', 'link_up', 'other' or None."""
+    if interface != '01' or len(raw) != 16:
+        return None
+    if raw[0] == 2 and not any(raw[1:]):
+        return 'link_down'
+    if raw[0] == 5 and raw[1] in WIRELESS_EVENTS:
+        if raw[2] == LINK_DOWN_STATE:
+            return 'link_down'
+        if raw[2] == LINK_UP_STATE:
+            return 'link_up'
+    if raw[0] in (5, 8, 9):
+        return 'other'
+    return None
+
+
+def is_wake_report(interface: str, raw: bytes, *, allow_release: bool = False) -> bool:
+    """Whether a raw hidraw input report indicates the mouse woke up or was used.
+
+    Sleep and link-drop transitions emit all-zero pointer/keyboard release
+    frames, a zero Consumer Control report (ID 2) and a wireless disconnect
+    notice (05 09 02 ..). Ignoring those keeps passive wake watches from
+    re-probing a mouse that just went to sleep.
+    """
+    if not raw:
+        return True
+    if interface in ('00', '02'):
+        return True if allow_release else any(raw)
+    if interface == '01':
+        notice = notification_kind('01', raw)
+        if notice == 'link_up':
+            return True
+        if notice in ('link_down', 'other'):
+            return False
+        if raw[0] in (1, 4) and not any(raw[1:]):
+            return allow_release
+        return True
+    return True
+
 
 SIDE_USAGES = dict(zip((*range(0x1E, 0x28), 0x2D, 0x2E), (f'side_{i}' for i in range(1, 13))))
 VENDOR = {0x20: 'dpi_up', 0x21: 'dpi_down', 0x22: 'wheel_tilt_left', 0x23: 'wheel_tilt_right',
@@ -78,12 +133,9 @@ def decode(model: str, interface: str, raw: bytes) -> Frame | None:
             return Frame('01:vendor', mapped(set(raw[1:]) - {0}, VENDOR, model))
         if raw[0] == 1:
             return Frame('01:keyboard', mapped(keyboard_usages(raw, numbered=True), TRANSLATED, model))
-        # Reports 5/8/9 carry device-state notifications, not physical presses.
-        if raw[0] in (5, 8, 9) and len(raw) == 16:
-            return None
-        # A zero Consumer Control report (ID 2) is the receiver releasing any
-        # consumer key as its radio link drops (captured 2026-11-28).
-        if raw[0] == 2 and len(raw) == 16 and not any(raw[1:]):
+        # Reports 5/8/9 carry device-state notifications, and a zero Consumer
+        # Control report (ID 2) releases consumer keys on RF link drop.
+        if notification_kind('01', raw) is not None:
             return None
         raise UnexpectedInput('Unexpected composite HID report in driver mode')
     raise ProtocolError('Unknown input interface')

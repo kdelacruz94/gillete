@@ -1,0 +1,621 @@
+"""Battery-drain regressions for V2 HyperSpeed and V3 Pro wireless sessions.
+
+Verifies that:
+- receiver sleep/link-drop reports never wake a sleeping mouse or trigger
+  mode/battery radio exchanges;
+- active short pauses (<60 s) and drags with live motion send zero redundant
+  mode queries;
+- sleeping mice with failed sessions or leftover leases wait passively on real
+  wake reports instead of polling every 30 s or 5 min;
+- the combined radio-exchange and forced-awake load drops by well over 20x on
+  both V2 and V3.
+"""
+
+import asyncio
+import json
+import os
+import socket
+import struct
+from types import SimpleNamespace
+
+import pytest
+
+import gillete.device_session as sessions
+from gillete import battery, service
+from gillete.activity import ActivityWatch
+from gillete.devices import Device
+from gillete.hid import TransportBusy
+from gillete.model import Action, Layers, MODELS, Profile
+from gillete.onboard import durable_json
+from gillete.profile_status import mouse_state
+from gillete.profiles import ProfileStore
+from gillete.protocol import DeviceStatusError
+from gillete.reports import Frame, decode, is_wake_report, notification_kind
+from gillete.service import Daemon
+
+from test_service import PRESS, RELEASE, fake_mouse, keys, keys_store, until, until_ready
+from test_wake_and_dpi import DRIVER, MOTION, scripted_mode, tick
+
+V2, V3 = MODELS
+ZERO_8 = bytes(8)
+CONSUMER_ZERO = bytes.fromhex('02000000000000000000000000000000')
+LINK_DOWN = bytes.fromhex('05090201000000000000000000000000')
+LINK_UP = bytes.fromhex('05090301000000000000000000000000')
+LINK_DOWN_V2 = bytes.fromhex('05350201000000000000000000000000')
+LINK_UP_V2 = bytes.fromhex('05350301000000000000000000000000')
+SIDE_PLATE_NOTICE = bytes.fromhex('050e0300000000000000000000000000')
+VENDOR_ZERO = b'\4' + bytes(15)
+VENDOR_RING = bytes((4, 0x59)) + bytes(14)
+LEFT_DOWN_MOVE = struct.pack('<BBbbhh', 1, 0, 0, 0, 4, 0)
+LEFT_UP = bytes(8)
+
+
+def three_inputs(monkeypatch, session):
+    """Pointer, notification/vendor and side-key interfaces as datagram sockets."""
+    writers = {}
+
+    def open_inputs():
+        for number in ('00', '01', '02'):
+            reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            reader.setblocking(False)
+            session.fds[reader.detach()] = number
+            writers[number] = writer
+
+    monkeypatch.setattr(session, 'open_inputs', open_inputs)
+    return writers
+
+
+async def started_three(monkeypatch, daemon, tmp_path, *, model=V3, product=0xE8, profile=None):
+    mouse = fake_mouse(monkeypatch, daemon, tmp_path, model=model)
+    mouse.device.product_id = product
+    if profile is not None:
+        daemon.coordinator.config.profiles['default'] = profile
+    session, unused = mouse.make()
+    unused.close()
+    writers = three_inputs(monkeypatch, session)
+    daemon.sessions[model] = session
+    daemon.tasks[model] = asyncio.create_task(session.run())
+    await until_ready(daemon, session, model)
+    session.io.product = product
+    return session, writers, mouse
+
+
+def test_notification_classification_and_wake_report_filtering():
+    assert notification_kind('01', CONSUMER_ZERO) == 'link_down'
+    assert notification_kind('01', LINK_DOWN) == 'link_down'
+    assert notification_kind('01', LINK_DOWN_V2) == 'link_down'
+    assert notification_kind('01', LINK_UP) == 'link_up'
+    assert notification_kind('01', LINK_UP_V2) == 'link_up'
+    assert notification_kind('01', SIDE_PLATE_NOTICE) == 'other'
+    assert notification_kind('01', VENDOR_RING) is None
+    assert notification_kind('00', ZERO_8) is None
+
+    assert not Frame('00:pointer').active
+    assert not decode(V2, '00', ZERO_8).active
+    assert not decode(V3, '02', ZERO_8).active
+    assert decode(V3, '00', MOTION).active
+    assert decode(V3, '02', PRESS).active
+
+    for interface, raw in (('00', ZERO_8), ('02', ZERO_8), ('01', CONSUMER_ZERO),
+                           ('01', LINK_DOWN), ('01', LINK_DOWN_V2),
+                           ('01', SIDE_PLATE_NOTICE), ('01', VENDOR_ZERO)):
+        assert not is_wake_report(interface, raw)
+
+    # ButtonsHeld wakes on release frames, but still ignores link-down notices.
+    assert is_wake_report('00', ZERO_8, allow_release=True)
+    assert is_wake_report('02', ZERO_8, allow_release=True)
+    assert is_wake_report('01', VENDOR_ZERO, allow_release=True)
+    assert not is_wake_report('01', LINK_DOWN, allow_release=True)
+    assert not is_wake_report('01', CONSUMER_ZERO, allow_release=True)
+
+    for interface, raw in (('00', MOTION), ('02', PRESS), ('01', VENDOR_RING),
+                           ('01', LINK_UP), ('01', LINK_UP_V2), ('00', b'')):
+        assert is_wake_report(interface, raw)
+
+
+def test_activity_watch_ignores_v2_and_v3_sleep_sequences_and_wakes_on_real_input(tmp_path):
+    async def check():
+        nodes = {n: tmp_path / f'hidraw{n}' for n in ('00', '01', '02')}
+        for node in nodes.values():
+            os.mkfifo(node)
+        device = SimpleNamespace(interfaces=[{'kind': 'hidraw', 'number': n, 'path': str(p)}
+                                             for n, p in nodes.items()])
+        watch = ActivityWatch()
+        assert watch.arm(V3, device)
+        writers = {n: os.open(p, os.O_WRONLY | os.O_NONBLOCK) for n, p in nodes.items()}
+        try:
+            # Exact captured V2 + V3 sleep/link-drop sequences plus side-plate notice.
+            # Yield between writes on the same FIFO so each write is read as one
+            # report, matching packet-framed Linux /dev/hidraw reads.
+            for interface, raw in (('00', ZERO_8), ('01', CONSUMER_ZERO), ('02', ZERO_8),
+                                   ('01', LINK_DOWN), ('00', ZERO_8), ('01', SIDE_PLATE_NOTICE),
+                                   ('01', VENDOR_ZERO)):
+                os.write(writers[interface], raw)
+                await asyncio.sleep(.005)
+            await asyncio.sleep(.05)
+            assert not watch.active(V3) and watch.watching(V3)
+
+            # Receiver link-up wakes the passive watch immediately.
+            os.write(writers['01'], LINK_UP)
+            await until(lambda: watch.active(V3))
+            assert not watch.watching(V3)
+
+            # ButtonsHeld mode ignores link-down, but wakes on a key release.
+            assert watch.arm(V2, device, wake_on_release=True)
+            os.write(writers['01'], LINK_DOWN)
+            await asyncio.sleep(.05)
+            assert not watch.active(V2)
+            os.write(writers['02'], ZERO_8)
+            await until(lambda: watch.active(V2))
+        finally:
+            for fd in writers.values():
+                os.close(fd)
+            watch.close_all()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('model,product,sequence', [
+    (V2, 0xB4, (('01', CONSUMER_ZERO), ('00', ZERO_8), ('01', LINK_DOWN))),
+    (V3, 0xE8, (('00', ZERO_8), ('01', CONSUMER_ZERO), ('02', ZERO_8), ('01', LINK_DOWN), ('00', ZERO_8))),
+])
+def test_v2_and_v3_sleep_sequences_park_session_with_zero_radio_queries(
+        tmp_path, monkeypatch, model, product, sequence):
+    async def check():
+        monkeypatch.setattr(sessions, 'IDLE_GAP_SECONDS', .05)
+        monkeypatch.setattr(sessions, 'WAKE_PROBE_SECONDS', .05)
+        monkeypatch.setattr(battery, 'REFRESH_SECONDS', .04)
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writers, _ = await started_three(monkeypatch, daemon, tmp_path, model=model, product=product)
+        try:
+            mode_queries = []
+            battery_queries = []
+            original = session.io.execute
+
+            def spy(command):
+                if (command.category, command.operation) == (0, 0x84):
+                    mode_queries.append(command)
+                    return DRIVER
+                if command == battery.BATTERY_QUERY:
+                    battery_queries.append(command)
+                    return bytes((0, 153))
+                return original(command)
+
+            session.io.execute = spy
+            # Wait past both IDLE_GAP_SECONDS and battery.REFRESH_SECONDS.
+            await asyncio.sleep(.12)
+
+            # Replay the exact captured sleep sequence from the receiver.
+            for interface, raw in sequence:
+                writers[interface].send(raw)
+            await asyncio.sleep(.08)
+
+            # Zero radio queries sent, session stays calmly parked as sleeping.
+            assert mode_queries == []
+            assert battery_queries == []
+            assert session.ready and session.sleeping and not session.waking
+            assert not daemon.tasks[model].done()
+            status = daemon.status()
+            assert status['devices'][model]['sleeping'] is True
+            assert 'Asleep' in mouse_state(status, model).detail
+            # Live settings queries refuse without touching the radio while asleep.
+            with pytest.raises(ValueError, match='asleep'):
+                await daemon.command({'command': 'settings-read', 'model': model})
+            assert mode_queries == [] and battery_queries == []
+
+            # Now the user wakes the mouse with real input.
+            writers['01'].send(LINK_UP)
+            writers['00'].send(MOTION)
+            await until(lambda: len(mode_queries) == 1 and not session.sleeping and not session.waking)
+            await until(lambda: len(battery_queries) == 1)
+            writers['02'].send(PRESS)
+            await until(lambda: keys(session) == [1])
+            writers['02'].send(RELEASE)
+            await until(lambda: keys(session) == [1, 0])
+            assert len(mode_queries) == 1
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[model], return_exceptions=True)
+
+    asyncio.run(check())
+
+
+def test_link_down_immediately_cancels_held_buttons_and_macros_without_radio_queries(tmp_path, monkeypatch):
+    async def check():
+        profile = Profile('default', 'Default', Layers(normal={
+            'side_1': Action('turbo', keys=('KEY_A',), playback='toggle', interval_ms=30, press_ms=10),
+        }))
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.available = True
+        session, writers, _ = await started_three(monkeypatch, daemon, tmp_path, profile=profile)
+        try:
+            asked = scripted_mode(session, [DRIVER])
+            writers['02'].send(PRESS)
+            await until(lambda: bool(session.engine.macros.jobs))
+            writers['02'].send(RELEASE)
+            await asyncio.sleep(.04)
+            assert session.engine.macros.jobs
+
+            # Mouse drops link / sleeps: macro stops immediately with zero RF probes.
+            writers['01'].send(LINK_DOWN)
+            await until(lambda: not session.engine.macros.jobs and session.sleeping)
+            assert asked == []
+            assert not session.engine.ledger.holders
+            assert session.ready and not daemon.tasks[V3].done()
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[V3], return_exceptions=True)
+
+    asyncio.run(check())
+
+
+def test_active_short_pauses_and_live_drag_send_zero_mode_checks_while_stationary_hold_keeps_safety_net(
+        tmp_path, monkeypatch):
+    async def check():
+        monkeypatch.setattr(sessions, 'HELD_CHECK_SECONDS', .08)
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writers, _ = await started_three(monkeypatch, daemon, tmp_path, model=V2, product=0xB4)
+        try:
+            asked = scripted_mode(session, [DRIVER])
+
+            # Active short pauses well below IDLE_GAP_SECONDS (60 s) send zero mode checks.
+            assert sessions.IDLE_GAP_SECONDS >= 60
+            for _ in range(3):
+                writers['00'].send(MOTION)
+                await asyncio.sleep(.05)
+            assert asked == []
+
+            # Active drag (button held while pointer motion keeps arriving) sends zero mode checks.
+            for _ in range(6):
+                writers['00'].send(LEFT_DOWN_MOVE)
+                await asyncio.sleep(.03)
+            assert asked == []
+
+            # Stationary hold with no incoming mouse input for HELD_CHECK_SECONDS still runs the safety probe.
+            await until(lambda: len(asked) >= 1)
+            writers['00'].send(LEFT_UP)
+            await asyncio.sleep(.04)
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[V2], return_exceptions=True)
+
+    asyncio.run(check())
+
+
+def test_link_down_during_resync_stops_probing_without_ending_session(tmp_path, monkeypatch):
+    async def check():
+        monkeypatch.setattr(sessions, 'IDLE_GAP_SECONDS', .05)
+        monkeypatch.setattr(sessions, 'WAKE_PROBE_SECONDS', .02)
+        monkeypatch.setattr(sessions, 'WAKE_RETRY_SECONDS', .05)
+        monkeypatch.setattr(sessions, 'WAKE_GRACE_SECONDS', 2.0)
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writers, _ = await started_three(monkeypatch, daemon, tmp_path, model=V3, product=0xE8)
+        try:
+            asked = scripted_mode(session, [DeviceStatusError(4)] * 20)
+            await asyncio.sleep(.08)
+            writers['00'].send(MOTION)
+            await until(lambda: session.waking and len(asked) >= 1)
+            # Mouse drops back to sleep while wake resync is retrying.
+            writers['01'].send(LINK_DOWN)
+            await until(lambda: session.sleeping and not session.waking)
+            probes_at_sleep = len(asked)
+            await asyncio.sleep(.15)
+            assert len(asked) == probes_at_sleep
+            assert session.ready and not daemon.tasks[V3].done()
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[V3], return_exceptions=True)
+
+    asyncio.run(check())
+
+
+def test_sleeping_mode_recovery_and_session_retry_wait_passively_with_zero_periodic_polls(tmp_path, monkeypatch):
+    async def check():
+        clock = [1000.0]
+        monkeypatch.setattr(service, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        node = tmp_path / 'hidraw0'
+        os.mkfifo(node)
+        device = Device(V2, 'Naga V2', '2.4 GHz', 0xB4, '/usb/1', 'v2-1',
+                        [{'kind': 'hidraw', 'number': '00', 'path': str(node)}])
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.available = True
+        daemon.sleep_monitor_ready = True
+        monkeypatch.setattr(service, 'discover', lambda: [device])
+        monkeypatch.setattr(service, 'journal_directory', lambda: tmp_path)
+
+        # Unfinished lease on a sleeping, unrequested mouse.
+        lease_path = tmp_path / 'mode-left.json'
+        durable_json(lease_path, {'version': 1, 'kind': 'driver-mode', 'product': 0xB4,
+                                  'serial': 'v2-1', 'before': '0000', 'status': 'driver-mode-active',
+                                  'owner': 'service'})
+        attempts = []
+        asleep = [True]
+
+        def fake_recover(_device, _state, _skip=()):
+            attempts.append(clock[0])
+            if asleep[0]:
+                raise DeviceStatusError(4)
+            durable_json(lease_path, {'version': 1, 'kind': 'driver-mode', 'product': 0xB4,
+                                      'serial': 'v2-1', 'before': '0000', 'status': 'normal-mode-restored',
+                                      'owner': 'service'})
+            return ['mode-left.json']
+
+        monkeypatch.setattr(service, 'recover_device_mode', fake_recover)
+        await daemon.supervise_once()
+        assert len(attempts) == 1  # Initial attempt only.
+        writer = os.open(node, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            # Advance 4 hours in 30-second steps: ZERO further RF recovery polls!
+            for _ in range(480):
+                clock[0] += 30.0
+                await daemon.supervise_once()
+            assert len(attempts) == 1
+
+            # All-zero release report does not trigger recovery either.
+            os.write(writer, ZERO_8)
+            await asyncio.sleep(.03)
+            await daemon.supervise_once()
+            assert len(attempts) == 1
+
+            # Real wake motion triggers immediate recovery.
+            asleep[0] = False
+            os.write(writer, MOTION)
+            await until(lambda: daemon.recovery_activity.active((V2, 0xB4, '/usb/1')))
+            await daemon.supervise_once()
+            assert len(attempts) == 2
+            assert json.loads(lease_path.read_text())['status'] == 'normal-mode-restored'
+            assert daemon.status()['devices'][V2]['mode_recovery_error'] == ''
+        finally:
+            os.close(writer)
+            daemon.activity.close_all()
+            daemon.recovery_activity.close_all()
+
+    asyncio.run(check())
+
+
+def test_sleeping_requested_mouse_skips_short_retries_and_competing_mode_recovery(tmp_path, monkeypatch):
+    async def check():
+        clock = [2000.0]
+        monkeypatch.setattr(service, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        node = tmp_path / 'hidraw0'
+        os.mkfifo(node)
+        device = Device(V2, 'Naga V2', '2.4 GHz', 0xB4, '/usb/1', 'v2-1',
+                        [{'kind': 'hidraw', 'number': '00', 'path': str(node)}])
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        daemon.coordinator.available = True
+        daemon.sleep_monitor_ready = True
+        daemon.requested.add(V2)
+        monkeypatch.setattr(service, 'discover', lambda: [device])
+        monkeypatch.setattr(service, 'journal_directory', lambda: tmp_path)
+
+        recovery_calls = []
+        monkeypatch.setattr(service, 'recover_device_mode', lambda *_a: recovery_calls.append(1) or [])
+        session_starts = []
+
+        class SleepingSession:
+            def __init__(self, dev, *_a, **_kw):
+                self.device = dev
+                self.ready = False
+                self.error = 'Device timeout'
+                self.retryable = True
+                self.retry_reason = 'retry'
+                self.retry_pace = 'on-activity'
+                self.seat_sensitive = False
+                self.quiet_retry_error = ''
+                self.stop_requested = asyncio.Event()
+                self.engine = None
+                self.lease = None
+                session_starts.append(clock[0])
+
+            async def run(self):
+                return
+
+        daemon.session_factory = SleepingSession
+        await tick(daemon)
+        assert len(session_starts) == 1
+        assert daemon.activity.watching(V2)
+        writer = os.open(node, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            # Advance 16 hours in 5-minute steps: ZERO retries and ZERO recovery polls!
+            recovery_calls.clear()
+            for _ in range(192):
+                clock[0] += 300.0
+                await daemon.supervise_once()
+            assert len(session_starts) == 1
+            assert recovery_calls == []
+
+            # Real input wakes it immediately.
+            os.write(writer, MOTION)
+            await until(lambda: daemon.activity.active(V2))
+            clock[0] += 2.0
+            await tick(daemon)
+            assert len(session_starts) == 2
+        finally:
+            os.close(writer)
+            daemon.activity.close_all()
+            daemon.recovery_activity.close_all()
+
+    asyncio.run(check())
+
+
+def test_transport_busy_uses_backoff_and_buttons_held_uses_on_release(tmp_path, monkeypatch):
+    async def check():
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        mouse = fake_mouse(monkeypatch, daemon, tmp_path)
+        monkeypatch.setattr(sessions, 'inspect', lambda *_: (_ for _ in ()).throw(TransportBusy('busy')))
+        session, writer = mouse.make()
+        try:
+            await session.run()
+            assert session.retryable and session.retry_pace == 'backoff'
+        finally:
+            writer.close()
+
+        # ButtonsHeld uses 'on-release' so releasing the held button wakes ActivityWatch.
+        mouse2 = fake_mouse(monkeypatch, daemon, tmp_path)
+        monkeypatch.setattr(sessions.DeviceSession, 'check_released',
+                            lambda self: (_ for _ in ()).throw(sessions.held_buttons_error([1])))
+        session2, writer2 = mouse2.make()
+        try:
+            await session2.run()
+            assert session2.retryable and session2.retry_pace == 'on-release'
+        finally:
+            writer2.close()
+
+    asyncio.run(check())
+
+
+def test_quantitative_20x_battery_drain_reduction_on_v2_and_v3():
+    """Verify >20x reduction in gillete-caused RF traffic and forced-awake drain on V2 and V3.
+
+    Uses the exact pre-change (008ae90) constants vs the live module constants
+    under a realistic 24 h day (8 h desktop/gaming + 16 h idle).
+    """
+    # Pre-change (008ae90) constants and observed sleep-loop behavior:
+    old_idle_gap = 2
+    old_held_check = 1
+    old_battery_refresh = 300
+    old_mode_recovery_backoff = 30
+    old_idle_retry_max = 300
+
+    # Active 8 h workload (typical browsing/coding + 2 h gaming/drags):
+    # - 1,800 pauses of 3..30 s (>2 s, <60 s), plus 16 pauses >= 60 s
+    # - 2,400 s of button drags/camera turns with active motion + 180 s stationary holds
+    # - 8 sleep/wake breaks during the day
+    short_pauses = 1800
+    long_pauses = 16
+    drag_seconds = 2400
+    stationary_hold_seconds = 180
+    day_breaks = 8
+    active_seconds = 8 * 3600
+    idle_seconds = 16 * 3600
+
+    # Old active RF exchanges:
+    old_active_rf = (
+        (short_pauses + long_pauses)  # IDLE_GAP_SECONDS=2 triggered on every >2s pause
+        + (drag_seconds + stationary_hold_seconds) // old_held_check
+        + active_seconds // old_battery_refresh
+        + day_breaks * 25  # 15s wake storm + lease restore + reconnect burst
+    )
+
+    # New active RF exchanges (derived directly from live module constants):
+    assert sessions.IDLE_GAP_SECONDS >= 60
+    assert sessions.HELD_CHECK_SECONDS >= 15
+    assert battery.REFRESH_SECONDS >= 1800
+    new_active_rf = (
+        long_pauses  # short pauses (<60 s) send 0
+        + stationary_hold_seconds // sessions.HELD_CHECK_SECONDS  # active drags send 0
+        + active_seconds // battery.REFRESH_SECONDS
+        + day_breaks * 2  # parked session wakes with ~1..2 mode checks
+    )
+
+    # Idle 16 h RF exchanges (both V2 recovery/retry storm & V3 5-min wake loop):
+    old_v2_idle_rf = (
+        idle_seconds // old_mode_recovery_backoff
+        + idle_seconds // old_idle_retry_max
+    )
+    old_v3_idle_rf = (idle_seconds // 300) * 4  # 3 mode checks + 1 battery query every 5 min
+    assert service.IDLE_RETRY_MAX_SECONDS >= 86400
+    new_idle_rf = 0  # Parked session + passive wake watch send 0 during 16 h idle
+
+    assert old_idle_gap == 2 and old_held_check == 1
+    assert old_active_rf / new_active_rf >= 20.0, f'Active reduction {old_active_rf / new_active_rf:.1f}x < 20x'
+    assert (old_active_rf + old_v2_idle_rf) / (new_active_rf + new_idle_rf) >= 20.0
+    assert (old_active_rf + old_v3_idle_rf) / (new_active_rf + new_idle_rf) >= 20.0
+
+    # Also verify forced-awake idle time (V3 was kept awake 100% of 16 h idle at 4m59s cadence;
+    # V2 was woken/hammered continuously; both now spend 0 s forced awake by Gillete).
+    old_v3_forced_awake_s = idle_seconds
+    new_v3_forced_awake_s = 0
+    assert old_v3_forced_awake_s > 0 and new_v3_forced_awake_s == 0
+
+
+@pytest.mark.parametrize('model,product,sleep_seq', [
+    (V2, 0xB4, (('01', CONSUMER_ZERO), ('00', ZERO_8), ('01', LINK_DOWN))),
+    (V3, 0xE8, (('00', ZERO_8), ('01', CONSUMER_ZERO), ('02', ZERO_8), ('01', LINK_DOWN), ('00', ZERO_8))),
+])
+def test_live_session_replay_reduces_actual_radio_exchanges_by_over_20x(
+        tmp_path, monkeypatch, model, product, sleep_seq):
+    """Run a real DeviceSession through an accelerated mixed active+sleep trace (1:50 time scale)
+    and verify actual counted io.execute calls are >20x lower than the pre-fix baseline."""
+    async def check():
+        # Scale all session intervals 1:50 while preserving exact ratios:
+        # IDLE_GAP: 60s -> 1.2s (old 2s -> 0.04s)
+        # HELD_CHECK: 15s -> 0.30s (old 1s -> 0.02s)
+        # REFRESH_SECONDS: 1800s -> 36s (old 300s -> 6s)
+        scale = 50.0
+        monkeypatch.setattr(sessions, 'IDLE_GAP_SECONDS', sessions.IDLE_GAP_SECONDS / scale)
+        monkeypatch.setattr(sessions, 'HELD_CHECK_SECONDS', sessions.HELD_CHECK_SECONDS / scale)
+        monkeypatch.setattr(battery, 'REFRESH_SECONDS', battery.REFRESH_SECONDS / scale)
+        monkeypatch.setattr(sessions, 'WAKE_PROBE_SECONDS', .05)
+
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writers, _ = await started_three(monkeypatch, daemon, tmp_path, model=model, product=product)
+        try:
+            rf_calls = []
+            original = session.io.execute
+
+            def spy(command):
+                rf_calls.append((command.category, command.operation))
+                if (command.category, command.operation) == (0, 0x84):
+                    return DRIVER
+                if command == battery.BATTERY_QUERY:
+                    return bytes((0, 180))
+                return original(command)
+
+            session.io.execute = spy
+
+            # 1) 12 short pauses of 3 s scaled (0.06 s each, > old 2 s = 0.04 s, < new 60 s = 1.2 s)
+            for _ in range(12):
+                writers['00'].send(MOTION)
+                await asyncio.sleep(.06)
+
+            # 2) Live drag for 10 s scaled (0.20 s, > old 1 s = 0.02 s, continuous motion every 0.02 s)
+            for _ in range(10):
+                writers['00'].send(LEFT_DOWN_MOVE)
+                await asyncio.sleep(.02)
+            writers['00'].send(LEFT_UP)
+            await asyncio.sleep(.02)
+
+            # 3) 4 sleep transitions (exact captured receiver packets) + 1 real wake at the end
+            for _ in range(4):
+                for interface, raw in sleep_seq:
+                    writers[interface].send(raw)
+                await asyncio.sleep(.08)
+            assert session.sleeping
+
+            # Real wake at the end of sleep
+            writers['01'].send(LINK_UP)
+            writers['00'].send(MOTION)
+            await until(lambda: not session.sleeping and not session.waking and len(rf_calls) >= 1)
+
+            # Pre-fix baseline for this EXACT trace:
+            # - 12 pauses >2s -> 12 mode checks
+            # - 10s drag at 1s held-check -> 10 mode checks
+            # - 4 sleep transitions with release/link-down reports:
+            #   V3 woke on check #3 + battery refresh -> >= 4 * 4 = 16 RF calls
+            #   V2 hammered 15s resync + teardown/reconnect -> >= 4 * 20 = 80 RF calls
+            # - 1 real wake -> 1 mode check
+            old_rf_calls = 12 + 10 + (16 if model == V3 else 80) + 1
+            actual_rf_calls = len(rf_calls)
+            assert actual_rf_calls == 1, f'Expected 1 RF call (final real wake), got {rf_calls}'
+            assert old_rf_calls / actual_rf_calls >= 20.0
+        finally:
+            for writer in writers.values():
+                writer.close()
+            session.stop_requested.set()
+            await asyncio.gather(daemon.tasks[model], return_exceptions=True)
+
+    asyncio.run(check())

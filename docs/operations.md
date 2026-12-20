@@ -171,17 +171,22 @@ minor upgrade while Gillete is installed. Upgrade in one sitting:
    and `session_active`.
 2. **Power and battery.** `Device timeout` means the receiver could not reach
    the mouse: it is off, asleep, out of range or out of battery. Switch it on,
-   move it to wake it, or charge it. While `retry_on_input` is true the service
-   reconnects as soon as the mouse sends anything; `retry_in_ms` is then only
-   the fallback. The log line `session ready again after N s` gives how long a
-   reconnect took, and `mouse answered again after waking` marks a wake the
-   session rode out without reconnecting.
+   move it to wake it, or charge it. When a wireless mouse sleeps, its session
+   stays parked (`sleeping: true`) and sends no radio traffic until real input
+   wakes it. If a session ended while the mouse was asleep, `retry_on_input` is
+   true and the service waits passively for real wake input or a link-up notice
+   instead of polling on a short timer. The log line `session ready again after N s`
+   gives how long a reconnect took, and `mouse answered again after waking`
+   marks a wake the session rode out without reconnecting.
 3. **Receiver placement.** Use a front port or the extension cable, away from
    USB 3 ports and hubs, which interfere with 2.4 GHz receivers.
 4. **Another program owns the mouse.** Stop other remappers and Razer tools
-   (input-remapper, OpenRazer's daemon) for that mouse. `Connect exactly one
-   transport for this mouse` means it is connected two ways at once, for
-   example by receiver and cable.
+   (input-remapper, OpenRazer's daemon) for that mouse. OpenRazer's battery
+   notifier also polls sleeping `razermouse`-bound wireless mice every 10
+   seconds when its hourly check receives 0%, so disabling `battery_notifier`
+   or stopping `openrazer-daemon` avoids external battery drain on the V2.
+   `Connect exactly one transport for this mouse` means it is connected two
+   ways at once, for example by receiver and cable.
 5. **Keymap lost.** A Hyprland reload removes the virtual keyboard's keymap.
    The service rebuilds the mouse's session by itself. If that keeps failing,
    the error ends with `(repeated N times in M minutes)` and the mouse is

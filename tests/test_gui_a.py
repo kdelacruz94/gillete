@@ -1507,6 +1507,11 @@ def test_dpi_card_reads_on_open_sets_a_stage_and_keeps_it(app, isolated, monkeyp
         assert calls[-1] == ('dpi-keep', {'keep': False})
         assert not card.keep.isChecked() and card.keep_note.text().startswith('Off')
         window.service.last = status()
+        window.service.last['devices'][V2]['sleeping'] = True
+        window.service_status(window.service.last)
+        assert card.view is None and 'asleep' in card.summary.text()
+        assert len(calls) == 3  # Sleeping mouse never triggers a radio settings-read.
+        window.service.last = status()
         window.service.last['devices'][V2]['active'] = False
         window.service_status(window.service.last)
         assert card.view is None and 'isn’t controlling' in card.summary.text()

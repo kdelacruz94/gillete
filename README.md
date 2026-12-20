@@ -55,12 +55,13 @@ Hover a tab or open **Status** for the age of the reading. A red icon means
 label identifies the connection only. Gillete does not estimate hours left.
 
 With software control active, the service reads each mouse on connection.
-After five minutes the next input from that wireless mouse triggers a refresh.
-The wired V3 can refresh every five minutes without movement if its firmware
-answers the query. A `~` marks a reading at least ten minutes old, a failed
-refresh or a mouse waking up. A dash means there is no reading for the
-current session. Without software control you can still use **Read mouse**
-for a one-time receiver reading.
+After 30 minutes (10 minutes at 20% or less), the next active input from that
+wireless mouse triggers a refresh; sleep and release reports never wake a
+sleeping mouse or send radio queries. The wired V3 can refresh every five
+minutes without movement if its firmware answers the query. A `~` marks a
+reading at least an hour old, a failed refresh or a mouse waking up. A dash
+means there is no reading for the current session. Without software control you
+can still use **Read mouse** for a one-time receiver reading.
 
 `gillete battery` prints both levels. `gillete battery --json` returns just
 the battery information, keyed by model. Both read the service cache. Opening

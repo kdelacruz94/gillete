@@ -330,6 +330,7 @@ class ServicePanel(QWidget):
             state = data['devices'][model]
             retry = state.get('retry_in_ms', 0)
             phase = ('waking up' if state['active'] and state.get('waking') else
+                     'asleep' if state['active'] and state.get('sleeping') else
                      'active' if state['active'] else
                      'reconnects when the mouse is used' if state['requested'] and state.get('retry_on_input') else
                      f'retrying in {(retry + 999) // 1000}s' if state['requested'] and retry else

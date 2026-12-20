@@ -95,12 +95,26 @@ class DpiCard:
             self.disconnected_during_request = self.job is not None
             self.message.clear()
             self.show_view(None)
+        elif not connected and self.view is None and self.job is None:
+            self.update_idle_summary()
         self.was_connected = connected
+
+    def sleeping(self):
+        status = self.tab.window.service.last
+        state = status['devices'][self.model] if status else None
+        return bool(state and state.get('active') and state.get('sleeping'))
 
     def connected(self):
         status = self.tab.window.service.last
         state = status['devices'][self.model] if status else None
-        return bool(state and state.get('active'))
+        return bool(state and state.get('active') and not state.get('sleeping'))
+
+    def update_idle_summary(self):
+        if self.sleeping():
+            self.summary.setText('This mouse is asleep. Move it to wake it and load its current DPI and polling.')
+        else:
+            self.summary.setText('Gillete isn’t controlling this mouse. Use the direct settings below or '
+                                 'enable software control on Status.')
 
     def send(self, command, settings=None, message='Reading the mouse…'):
         if self.job is not None:
@@ -194,8 +208,7 @@ class DpiCard:
             button.deleteLater()
         self.stage_buttons = []
         if view is None:
-            self.summary.setText('Gillete isn’t controlling this mouse. Use the direct settings below or '
-                                 'enable software control on Status.')
+            self.update_idle_summary()
             self.message.clear()
             self.stages_row.setVisible(False)
             self.keep_note.setText('')

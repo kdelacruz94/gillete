@@ -65,6 +65,8 @@ def mouse_state(status, model, discovered=()) -> MouseState:
         if state.get('waking'):
             return MouseState('active', 'Remapped by Gillete', 'Waking up: buttons are mapped again as soon '
                                                                'as the mouse answers; the pointer already moves.')
+        if state.get('sleeping'):
+            return MouseState('active', 'Remapped by Gillete', 'Asleep: wakes as soon as you use it.')
         return MouseState('active', 'Remapped by Gillete', 'Last action failed: ' + failed if failed else '')
     if problem:
         return MouseState('error', 'Stopped: ' + problem, 'Gillete can’t use the profile file until it is fixed.')

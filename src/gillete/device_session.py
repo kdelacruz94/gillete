@@ -1,6 +1,7 @@
 """One explicitly enabled mouse: input ownership, mode lease and cleanup."""
 
 import asyncio
+from dataclasses import dataclass
 import errno
 import fcntl
 import logging
@@ -21,14 +22,14 @@ from .device_action_support import issues as device_action_issues
 from .driver_mode import ModeLease, recover_leases
 from .engine import Engine
 from .hardware import inspect, profile_slots, transport
-from .hid import device_io
+from .hid import TransportBusy, device_io
 from .hypershift import availability
 from .keyboard_map import KeyboardLost
 from .macros import KeyLedger
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
 from .profiles import PreparedConfig
-from .reports import decode
+from .reports import decode, notification_kind
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
 
@@ -36,25 +37,33 @@ from .stored_actions import from_snapshot, unresolved
 # Never log window titles, classes or launch argv.
 logger = logging.getLogger(__name__)
 
-# Input after a pause this long is checked against the mouse's mode first: a
-# wireless mouse may have slept, or been switched off and on (normal mode).
-IDLE_GAP_SECONDS = 2
+# Input after a pause this long is checked against the mouse's mode even if no
+# link-down/link-up notice arrived. Razer's shortest hardware sleep timer is
+# 1 minute; receiver link notices handle shorter off/on cycles.
+IDLE_GAP_SECONDS = 60
 # An awake mouse answers that check in tens of milliseconds. Input waits this
 # long for the answer, so the first press after a pause is still translated.
 WAKE_PROBE_SECONDS = .3
 # A mouse waking from sleep sends input at once, but its receiver can answer
 # "timeout" for several seconds after that. Until the mode is confirmed, the
-# pointer keeps moving and new presses are held back; the check is repeated
-# this often for this long before the session gives up and reconnects.
+# pointer keeps moving and new presses are held back; the check backs off up to
+# WAKE_RETRY_MAX_SECONDS for WAKE_GRACE_SECONDS before giving up.
 WAKE_RETRY_SECONDS = .25
+WAKE_RETRY_MAX_SECONDS = 2.0
 WAKE_GRACE_SECONDS = 15
-# While a button is held or a macro runs, the mouse is asked whether it is
-# still there this often, so a mouse that vanishes cannot leave keys held.
-# Each check is a radio exchange, so it runs only while something is held.
-HELD_CHECK_SECONDS = 1
+# Receiver link-down notices cancel held controls and macros at once with no
+# radio traffic. Only probe when a hold or macro stays active with no fresh
+# mouse input for this long.
+HELD_CHECK_SECONDS = 15
 # Receivers whose stored-binding read can be reused when the same mouse
 # reconnects (the wired V3 always reads afresh).
 CACHED_PRODUCTS = (0xB4, 0xE8)
+
+
+@dataclass(frozen=True)
+class LinkEvent:
+    """In-order link transition queued from interface-01 receiver notifications."""
+    kind: str
 
 
 class SessionInterrupted(ProtocolError):
@@ -194,6 +203,8 @@ class DeviceSession:
         self.failure = None
         self.launch_waiters = set()
         self.needs_mode_check = False
+        self.sleeping = False
+        self.last_input_at = 0.0
         # The PreparedConfig the full preflight (device checks and native
         # macro verification) ran against, and the last one the device check
         # accepted. Attachment and publication compare them by identity.
@@ -318,11 +329,22 @@ class DeviceSession:
                 if not raw:
                     raise DeviceUnavailable('Mouse input disconnected')
                 decoder = self.hardware.decode if self.hardware else decode
-                frame = decoder(self.device.model, self.fds[fd], raw)
+                interface = self.fds[fd]
+                frame = decoder(self.device.model, interface, raw)
                 if frame is not None:
                     self.frames.put_nowait((time.monotonic(), self.engine.generation, frame))
                 else:
-                    self.needs_mode_check = True
+                    notice = notification_kind(interface, raw)
+                    if notice == 'link_down':
+                        self.sleeping = True
+                        self.needs_mode_check = True
+                        self.cancel_resync()
+                        self.frames.put_nowait((time.monotonic(), self.engine.generation, LinkEvent('down')))
+                    elif notice == 'link_up':
+                        self.sleeping = False
+                        self.needs_mode_check = True
+                    elif notice is None:
+                        self.needs_mode_check = True
         except BlockingIOError:
             return True
         except asyncio.QueueFull:
@@ -490,26 +512,31 @@ class DeviceSession:
             raise ProtocolError('Unexpected mouse mode; recovery requires attention')
 
     async def resync_mode(self):
-        """Confirm driver mode after an input gap, waiting out a mouse that is waking.
+        """Confirm driver mode after a sleep or long gap, waiting out a waking mouse.
 
-        Unreachable, busy and timeout replies are retried for up to
-        WAKE_GRACE_SECONDS. Normal mode (the mouse was switched off and on)
-        and any other error end the session as before.
+        Unreachable, busy and timeout replies are retried with progressive
+        backoff for up to WAKE_GRACE_SECONDS. Normal mode (the mouse was
+        switched off and on) and any other error end the session as before.
         """
         deadline = time.monotonic() + WAKE_GRACE_SECONDS
         attempts = 0
         while True:
+            if self.sleeping:
+                return
             attempts += 1
             try:
                 await self.verify_mode()
             except Exception as error:
+                if self.sleeping:
+                    return
                 if not unreachable_error(error) or time.monotonic() >= deadline:
                     raise
             else:
                 if attempts > 1:
                     logger.info('%s: mouse answered again after waking (%d checks)', self.device.model, attempts)
                 return
-            await asyncio.sleep(WAKE_RETRY_SECONDS)
+            retry_delay = min(WAKE_RETRY_MAX_SECONDS, WAKE_RETRY_SECONDS * 2 ** min(attempts - 1, 3))
+            await asyncio.sleep(retry_delay)
 
     def start_resync(self):
         self.resync = task = asyncio.create_task(self.resync_mode())
@@ -519,6 +546,10 @@ class DeviceSession:
                 self.fail(task.exception())
         task.add_done_callback(finished)
 
+    def cancel_resync(self):
+        if self.resync is not None and not self.resync.done():
+            self.resync.cancel()
+
     @property
     def waking(self):
         return self.resync is not None and not self.resync.done()
@@ -526,23 +557,57 @@ class DeviceSession:
     def finish_resync(self):
         if self.resync is not None and self.resync.done():
             resync, self.resync = self.resync, None
-            resync.result()
+            if not resync.cancelled():
+                resync.result()
 
     async def process_frames(self, router):
         previous = time.monotonic()
+        self.last_input_at = previous
         while not self.stop_requested.is_set():
-            timestamp, generation, frame = await self.frames.get()
+            timestamp, generation, item = await self.frames.get()
             if self.stop_requested.is_set():
                 return
+            if isinstance(item, LinkEvent):
+                if item.kind == 'down':
+                    self.sleeping = True
+                    self.needs_mode_check = True
+                    self.cancel_resync()
+                    async with self.coordinator.lock:
+                        if self.stop_requested.is_set():
+                            return
+                        if router.held or self.engine.pressed or self.engine.macros.jobs or self.engine.shift_latched:
+                            router.groups.clear()
+                            if router.trace is not None:
+                                router.trace.held = frozenset()
+                            await self.engine.cancel(preserve_pointer=False)
+                continue
+            frame = item
             # A slow probe can finish while no reports arrive. Its result
             # belongs to the previous wake, even if this is the very next frame.
             self.finish_resync()
+            if not frame.active:
+                # All-zero release frames (including the receiver's link-drop
+                # release) release held controls but never wake a sleeping
+                # mouse or trigger mode/battery radio exchanges.
+                had_held = bool(router.held)
+                async with self.coordinator.lock:
+                    if self.stop_requested.is_set():
+                        return
+                    if not self.coordinator.available:
+                        raise SessionInterrupted('Hyprland focus monitoring is unavailable; reconnecting')
+                    await router.feed(frame, activate=False)
+                if had_held:
+                    previous = timestamp
+                    self.last_input_at = timestamp
+                continue
+            self.sleeping = False
             if self.resync is None and (timestamp - previous > IDLE_GAP_SECONDS or self.needs_mode_check):
                 self.needs_mode_check = False
                 self.start_resync()
                 await asyncio.wait((self.resync,), timeout=WAKE_PROBE_SECONDS)
                 self.finish_resync()
             previous = timestamp
+            self.last_input_at = timestamp
             async with self.coordinator.lock:
                 if self.stop_requested.is_set():
                     return
@@ -552,10 +617,11 @@ class DeviceSession:
                 # focus details, for the emergency stop to be confirmed bound
                 # and for a waking mouse to confirm its mode.
                 await router.feed(frame, activate=(self.resync is None
+                                                   and not self.sleeping
                                                    and not self.coordinator.focus_pending
                                                    and self.coordinator.emergency_ready
                                                    and generation == self.engine.generation))
-            if self.resync is None:
+            if self.resync is None and not self.sleeping:
                 self.battery_activity.set()
 
     async def process_controls(self, controls):
@@ -585,12 +651,14 @@ class DeviceSession:
             raise
 
     async def watch_held_input(self):
-        # Receiver USB nodes can remain present while a wireless mouse is off.
-        # Check reachability while actions/holds are active, not continuously
-        # while idle. A wake after an input gap is checked before translation.
+        # Link-down notices cancel held controls and macros at once with no
+        # radio traffic. Only probe when a hold or macro stays active with no
+        # fresh mouse input for HELD_CHECK_SECONDS.
         while True:
             await asyncio.sleep(HELD_CHECK_SECONDS)
-            if (self.engine.pressed or self.engine.macros.jobs) and not self.waking:
+            if (not self.sleeping and not self.waking
+                    and (self.engine.pressed or self.engine.macros.jobs)
+                    and time.monotonic() - self.last_input_at >= HELD_CHECK_SECONDS):
                 await self.verify_mode()
 
     async def watch_battery(self):
@@ -599,7 +667,7 @@ class DeviceSession:
         # Thereafter a timer alone never sends a packet over the radio.
         # A fresh receiver inspection already tried, even if it failed.
         wired = self.device.product_id == 0xE7
-        delay = 0 if wired or self.cached_inspection else battery.REFRESH_SECONDS
+        delay = 0 if wired or self.cached_inspection else battery.refresh_interval(self.battery.percent, wired=wired)
         while True:
             if delay:
                 await asyncio.sleep(delay)
@@ -608,12 +676,12 @@ class DeviceSession:
                     await self.battery_activity.wait()
             if self.stop_requested.is_set():
                 return
-            if self.io_lock.locked() or self.waking or not self.control_queue.empty():
+            if self.io_lock.locked() or self.waking or self.sleeping or not self.control_queue.empty():
                 delay = 1
                 continue
             percent = await self.hardware_call(battery.read_percent, self.io)
             self.battery.record(percent, time.monotonic())
-            delay = battery.REFRESH_SECONDS
+            delay = battery.refresh_interval(self.battery.percent, wired=wired)
 
     async def restore_dpi(self, controls):
         """Put back the DPI Gillete last set (see the daemon's device preferences).
@@ -735,10 +803,11 @@ class DeviceSession:
             self.retryable = bool(self.retry_reason)
             self.seat_sensitive = seat_sensitive_error(error)
             # How soon the daemon may retry: at once for a mouse that was just
-            # switched on, on its next report for one that is asleep or had a
-            # button held, otherwise after the usual backoff.
+            # switched on, on release if a button was held, passively on wake
+            # input for a sleeping/off mouse, otherwise after the usual backoff.
             self.retry_pace = ('now' if isinstance(error, ModeReset) else
-                               'on-activity' if unreachable_error(error) or isinstance(error, ButtonsHeld) else
+                               'on-release' if isinstance(error, ButtonsHeld) else
+                               'on-activity' if unreachable_error(error) and not isinstance(error, TransportBusy) else
                                'backoff')
             model = getattr(self.device, 'model', 'mouse')
             if self.retryable:

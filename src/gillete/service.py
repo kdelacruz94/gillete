@@ -21,7 +21,7 @@ import time
 from . import build_identity
 from .activity import ActivityWatch
 from .device_prefs import DevicePreferences, preference_path
-from .device_session import DeviceSession, SessionInterrupted, recover_device_mode
+from .device_session import DeviceSession, SessionInterrupted, recover_device_mode, unreachable_error
 from .onboard import durable_json
 from .settings import SettingsDraft
 from .devices import discover
@@ -37,18 +37,19 @@ from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 
 SEAT_GRACE_SECONDS = 15
 MODE_RECOVERY_BACKOFF = 30
+MODE_RECOVERY_MAX_BACKOFF = 300
 RETRY_BASE_SECONDS = 5
 RETRY_MAX_SECONDS = 30
-# A failed session's mouse is watched for input (see activity.py). Watched, a
-# mouse that is asleep, off or had a button held is retried on its first
-# report, this soon after the failure (growing to WAKE_RETRY_MAX_SECONDS while
-# attempts keep failing), and other failures after the usual backoff once it
-# has been used. With no report, a watched mouse is retried only on this long
-# fallback: every attempt is a burst of radio exchanges, and exchanges with an
-# idle mouse can keep it from going to sleep.
+# A failed session's mouse is watched for real wake input (see activity.py).
+# Watched, a mouse that is asleep, off or had a button held is retried on its
+# first wake report, this soon after the failure (growing to
+# WAKE_RETRY_MAX_SECONDS while wake attempts keep failing), and other failures
+# after the usual backoff once it has been used. A sleeping/unreachable mouse
+# skips short timed retries altogether and uses this 24-hour fallback so
+# Gillete never sends periodic radio probes to an idle mouse.
 WAKE_RETRY_SECONDS = 1
 WAKE_RETRY_MAX_SECONDS = 5
-IDLE_RETRY_MAX_SECONDS = 300
+IDLE_RETRY_MAX_SECONDS = 86400
 # How long a disable request waits for the session's cleanup before replying.
 # The cleanup itself keeps running under the supervisor.
 DISABLE_REPLY_SECONDS = 10
@@ -139,6 +140,7 @@ class Daemon:
         # outage began (to log how long reconnecting took).
         self.wake_at = {}
         self.activity = ActivityWatch()
+        self.recovery_activity = ActivityWatch()
         self.down_since = {}
         # Consecutive failures of sessions that input from the mouse started;
         # only these lengthen the wait for the next one (a long sleep does not).
@@ -400,6 +402,7 @@ class Daemon:
                                     'retry_on_input': (model in self.requested and model not in self.sessions
                                                        and model in self.wake_at),
                                     'waking': bool(getattr(self.sessions.get(model), 'waking', False)),
+                                    'sleeping': bool(getattr(self.sessions.get(model), 'sleeping', False)),
                                     'action_error': getattr(self.sessions.get(model), 'action_error', ''),
                                     'active_macros': sum(not job.done() for job in self.sessions[model].engine.macros.jobs.values()) if self.sessions.get(model) and self.sessions[model].engine else 0,
                                     'mode': (None if config is None else
@@ -613,6 +616,8 @@ class Daemon:
                 or (model in self.tasks and self.tasks[model].done())):
             raise ValueError('Gillete is not connected to this mouse right now. Move it to wake it, '
                              'or take it over on the Status tab.')
+        if getattr(session, 'sleeping', False):
+            raise ValueError('This mouse is asleep right now. Move it to wake it, then try again.')
         return session
 
     async def settings_command(self, command, model, request):
@@ -622,7 +627,8 @@ class Daemon:
             if type(keep) is not bool:
                 raise ValueError('Choose whether to keep the DPI')
             pair = None
-            if keep and model in self.sessions and self.sessions[model].ready:
+            if (keep and model in self.sessions and self.sessions[model].ready
+                    and not getattr(self.sessions[model], 'sleeping', False)):
                 session = self.live_session(model)
                 pair = settings_view(await session.read_settings(), model, session.device.product_id)['dpi']
             self.preferences.set_keep(model, keep, pair)
@@ -748,6 +754,11 @@ class Daemon:
             self.last_retry_log.pop(item, None)
             self.retry_at[item] = 0
             self.wake_at.pop(item, None)
+        for key, record in self.mode_recovery.items():
+            if model is None or key[0] == model:
+                self.recovery_activity.disarm(key)
+                record.pop('wait_for_input', None)
+                record['retry_at'] = 0
 
     async def collect_session(self, model, task):
         if self.tasks.get(model) is not task:
@@ -798,11 +809,14 @@ class Daemon:
                 if pace == 'now' and count == 1:
                     delay = 0
                     self.wake_at.pop(model, None)
-                elif device is not None and self.activity.arm(model, device):
-                    # Watched: a report from the mouse starts the retry.
+                elif device is not None and self.activity.arm(model, device, wake_on_release=(pace == 'on-release')):
+                    # Watched: a genuine wake report from the mouse starts the retry.
                     self.wake_at[model] = now + (min(WAKE_RETRY_MAX_SECONDS, WAKE_RETRY_SECONDS * 2 ** max(0, woken - 3))
                                                  if pace != 'backoff' else delay)
-                    delay = min(IDLE_RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (count - 1))
+                    # A sleeping/unreachable mouse waits passively rather than
+                    # burning battery on 5s..300s periodic RF wake probes.
+                    delay = (IDLE_RETRY_MAX_SECONDS if pace == 'on-activity'
+                             else min(IDLE_RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (count - 1)))
                 else:
                     self.wake_at.pop(model, None)
                 self.retry_at[model] = now + delay
@@ -838,6 +852,12 @@ class Daemon:
                 self.last_retry_log.pop(model, None)
                 self.wake_at.pop(model, None)
                 self.woken_failures.pop(model, None)
+                for key, record in self.mode_recovery.items():
+                    if key[0] == model:
+                        self.recovery_activity.disarm(key)
+                        record.pop('wait_for_input', None)
+                        record.pop('failures', None)
+                        self.clear_mode_error(record, model)
                 if model in self.down_since:
                     logger.info('%s: session ready again after %.1f s', model, time.monotonic() - self.down_since.pop(model))
             if task.done():
@@ -952,21 +972,44 @@ class Daemon:
             key = (device.model, getattr(device, 'product_id', None), getattr(device, 'usb_path', None))
             keys.add(key)
             record = self.mode_recovery.setdefault(key, {'examined': set()})
-            if (key[1] is None or device.model in self.sessions or record.get('scanned') == changed
-                    or time.monotonic() < record.get('retry_at', 0)):
+            # A requested mouse waiting passively on input recovers any leftover
+            # lease inside DeviceSession.run() as soon as it wakes.
+            if (key[1] is None or device.model in self.sessions
+                    or (device.model in self.requested and device.model in self.wake_at)
+                    or record.get('scanned') == changed):
+                continue
+            if record.get('wait_for_input'):
+                if not self.recovery_activity.active(key):
+                    continue
+                self.recovery_activity.disarm(key)
+                record['wait_for_input'] = False
+                record['retry_at'] = 0
+            elif time.monotonic() < record.get('retry_at', 0):
                 continue
             try:
                 examined = await asyncio.to_thread(recover_device_mode, device, state, owned | record['examined'])
             except Exception as error:
                 record['error'] = 'Driver-mode recovery failed: ' + (str(error) or type(error).__name__)
-                record['retry_at'] = time.monotonic() + MODE_RECOVERY_BACKOFF
+                if unreachable_error(error) and self.recovery_activity.arm(key, device):
+                    record['wait_for_input'] = True
+                    record.pop('retry_at', None)
+                else:
+                    failures = record.get('failures', 0) + 1
+                    record['failures'] = failures
+                    backoff = (min(MODE_RECOVERY_MAX_BACKOFF, MODE_RECOVERY_BACKOFF * 2 ** (failures - 1))
+                               if unreachable_error(error) else MODE_RECOVERY_BACKOFF)
+                    record['retry_at'] = time.monotonic() + backoff
                 self.errors.setdefault(device.model, record['error'])
                 continue
             record['examined'].update(examined)  # Never reopen the mouse for another serial's lease.
             record['scanned'] = changed
+            record.pop('failures', None)
+            record.pop('wait_for_input', None)
+            self.recovery_activity.disarm(key)
             self.clear_mode_error(record, device.model)
         for key in set(self.mode_recovery) - keys:
             # A replugged mouse is checked again from scratch.
+            self.recovery_activity.disarm(key)
             self.clear_mode_error(self.mode_recovery.pop(key), key[0])
             self.snapshots.pop(key[0], None)
             self.activity.disarm(key[0])
@@ -1189,6 +1232,7 @@ class Daemon:
             for session in self.sessions.values():
                 session.stop_requested.set()
             self.activity.close_all()
+            self.recovery_activity.close_all()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
             # Admitted profile switches settle (bounded by the file-lock wait).
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)
