@@ -90,8 +90,9 @@ noctalia msg plugins enable gillete/mouse-battery
 
 Add **Gillete mouse batteries** to the bar in Noctalia settings. Include
 each monitor that overrides the default widget list. The widget checks
-the service every 30 seconds. Hover for both readings and click to open
-Gillete. Remove the widget from the bar and disable the plugin to undo it.
+the service every 60 seconds. The bar shows one reading, the mouse that
+most needs a charge (a fresh reading wins over a stale one). Hover for
+both readings and click to open Gillete. Remove the widget from the bar and disable the plugin to undo it.
 
 ##### Noctalia plugin contract
 

@@ -40,21 +40,36 @@ ui = {
 dofile("widget.luau")
 update()
 assert(command == "gillete battery --json")
+-- One reading on the bar, never a V2/V3 pair: the fresh mouse that most needs a charge.
+local function shown() assert(#children == 2 and children[1] == "mouse") return children[2] end
+levels = {
+    naga_v2_hyperspeed = { label = "49%", percent = 49, detail = "Battery 49%" },
+    naga_v3_pro = { label = "57%", percent = 57, detail = "Battery 57%" },
+}
+callback({exitCode = 0})
+assert(shown().text == "49%" and shown().color == "on_surface")
+assert(tooltip:find("Naga V2 HyperSpeed · Battery 49%", 1, true) and tooltip:find("Naga V3 Pro · Battery 57%", 1, true))
 levels = {
     naga_v2_hyperspeed = { label = "0%", low = true, detail = "replace the AA" },
     naga_v3_pro = { label = "~19%", low = true, stale = true, detail = "last reported" },
 }
+update()
 callback({exitCode = 0})
-assert(children[2][2].text == "0%" and children[2][2].color == "error")
-assert(children[3][2].text == "~19%" and children[3][2].color == "on_surface_variant")
+assert(shown().text == "0%" and shown().color == "error")
 assert(tooltip:find("replace the AA") and tooltip:find("last reported"))
+-- A stale low reading never hides a fresh one.
+levels.naga_v2_hyperspeed = { label = "80%", percent = 80, detail = "Battery 80%" }
+update()
+callback({exitCode = 0})
+assert(shown().text == "80%" and shown().color == "on_surface")
+-- Only stale readings: the lowest, dimmed.
 levels.naga_v2_hyperspeed = nil
 update()
 callback({exitCode = 0})
-assert(children[2][2].text == "–" and children[3][2].text == "~19%")
+assert(shown().text == "~19%" and shown().color == "on_surface_variant")
 update()
 callback({exitCode = 1})
-assert(children[3][2].text == "–" and tooltip:find("service unavailable"))
+assert(shown().text == "–" and tooltip:find("service unavailable"))
 onClick()
 assert(command == "gtk-launch org.gillete.Gillete")
 ''')
