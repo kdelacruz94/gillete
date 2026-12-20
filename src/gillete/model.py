@@ -31,20 +31,23 @@ CONTROLS = frozenset(c for controls in MODEL_CONTROLS.values() for c in controls
 ACTION_KINDS = frozenset({"passthrough", "disabled", "keys", "macro", "turbo",
                           "hypershift", "profile", "launch", "scroll", "dpi", "device"})
 STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', 'scroll', 'dpi', 'device'})
+DPI_TARGETS = frozenset({"up", "down", "cycle_up", "cycle_down", "clutch"})
+PROFILE_TARGETS = frozenset({":next", ":prev", ":automatic"})
+CLUTCH_DEFAULT = 50
 # Fields that only some kinds use. Parsing resets them to their defaults for
 # every other kind, before any recursive parsing, so stray values in older or
 # imported files are dropped instead of persisted or walked.
 ACTION_FIELD_KINDS = {
     "keys": frozenset({"keys", "turbo"}),
-    "playback": frozenset({"macro", "turbo", "hypershift"}),
+    "playback": frozenset({"macro", "turbo", "hypershift", "scroll"}),
     "count": frozenset({"macro", "turbo"}),
-    "interval_ms": frozenset({"macro", "turbo"}),
+    "interval_ms": frozenset({"macro", "turbo", "scroll"}),
     "press_ms": frozenset({"turbo"}),
     "target": frozenset({"profile", "dpi", "device"}),
     "argv": frozenset({"launch"}),
     "desktop_id": frozenset({"launch"}),
     "axis": frozenset({"scroll"}),
-    "value": frozenset({"scroll"}),
+    "value": frozenset({"scroll", "dpi"}),
     "steps": frozenset({"macro"}),
 }
 STEP_FIELD_KINDS = {
@@ -173,8 +176,11 @@ class Action:
                 raise ConfigurationError("A macro must release all of its keys")
         if self.kind == "profile" and (not isinstance(self.target, str) or not self.target):
             raise ConfigurationError("Choose a destination profile")
-        if self.kind == "dpi" and self.target not in {"up", "down"}:
-            raise ConfigurationError("Choose DPI up or down")
+        if self.kind == "dpi":
+            if self.target not in DPI_TARGETS:
+                raise ConfigurationError("Choose a valid DPI action")
+            if self.target == "clutch":
+                integer(self.value, "Sensitivity clutch (%)", 5, 200)
         if self.kind == "device" and self.target not in {"wheel_mode_cycle", "onboard_profile_cycle"}:
             raise ConfigurationError("Unknown native device action")
         if self.kind == "scroll":
@@ -183,6 +189,8 @@ class Action:
             integer(self.value, "Scroll amount", -120, 120)
             if not self.value:
                 raise ConfigurationError("Scroll amount must be nonzero")
+            if self.playback not in {"once", "held", "toggle"}:
+                raise ConfigurationError("Scroll playback must be once, held or toggle")
         if self.kind == "launch":
             if self.desktop_id:
                 if (self.argv or not self.desktop_id.endswith('.desktop') or len(self.desktop_id) > 1024
@@ -199,6 +207,8 @@ class Action:
         kind = fields.get("kind", "passthrough")
         if isinstance(kind, str) and kind in ACTION_KINDS:
             fields = drop_unused({"kind": kind, **fields}, ACTION_FIELD_KINDS)
+            if kind == "dpi" and fields.get("target") != "clutch":
+                fields.pop("value", None)
         for name in ("keys", "steps", "argv"):
             values = fields.get(name, [])
             if not isinstance(values, list):
@@ -261,7 +271,10 @@ class Profile:
                     raise ConfigurationError(f"Control absent on {model}")
         for layers in self.standalone.values():
             for action in (*layers.normal.values(), *layers.shifted.values()):
-                if action.kind not in STANDALONE_KINDS or action.kind == 'hypershift' and action.playback != 'held':
+                if (action.kind not in STANDALONE_KINDS
+                        or action.kind == 'hypershift' and action.playback != 'held'
+                        or action.kind == 'scroll' and action.playback != 'once'
+                        or action.kind == 'dpi' and action.target not in {'up', 'down'}):
                     raise ConfigurationError('This standalone alternative requires the Linux service')
 
     def resolve(self, model: str, control: str, shifted: bool = False) -> Action:
@@ -312,3 +325,47 @@ def sequence(*chords: tuple[str, ...], press_ms: int = 40, gap_ms: int = 100) ->
         steps.append(Step("wait", milliseconds=press_ms))
         steps.extend(Step("up", key=k) for k in reversed(chord))
     return Action("macro", steps=tuple(steps))
+
+
+DOUBLE_CLICK_STEPS = (
+    Step("down", key="BTN_LEFT"),
+    Step("wait", milliseconds=25),
+    Step("up", key="BTN_LEFT"),
+    Step("wait", milliseconds=40),
+    Step("down", key="BTN_LEFT"),
+    Step("wait", milliseconds=25),
+    Step("up", key="BTN_LEFT"),
+)
+
+
+def double_click() -> Action:
+    """Canonical software double-click action, stored as a standard once-only macro."""
+    return Action("macro", steps=DOUBLE_CLICK_STEPS, playback="once")
+
+
+def is_double_click(action: Action) -> bool:
+    return action.kind == "macro" and action.playback == "once" and action.steps == DOUBLE_CLICK_STEPS
+
+
+def validate_url(url: str) -> str:
+    text = url.strip() if isinstance(url, str) else ""
+    if (not text or len(text) > 4096 or any(c.isspace() or ord(c) < 32 for c in text)
+            or not text.startswith(("http://", "https://"))):
+        raise ConfigurationError("Enter a valid http:// or https:// URL")
+    rest = text.split("://", 1)[1]
+    if not rest or rest.startswith("/"):
+        raise ConfigurationError("Enter a valid http:// or https:// URL")
+    return text
+
+
+def open_url(url: str) -> Action:
+    """Launch an http/https URL through xdg-open without invoking a shell."""
+    return Action("launch", argv=("/usr/bin/xdg-open", validate_url(url)))
+
+
+def url_target(action: Action) -> str:
+    if (action.kind == "launch" and not action.desktop_id and len(action.argv) == 2
+            and action.argv[0] in ("xdg-open", "/usr/bin/xdg-open")
+            and action.argv[1].startswith(("http://", "https://"))):
+        return action.argv[1]
+    return ""

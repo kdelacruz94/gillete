@@ -58,12 +58,18 @@ class Controls:
             raise
 
     def dpi(self, direction):
-        """Step the DPI stage; returns the (x, y) DPI the mouse is now set to."""
-        if direction not in ('up', 'down'):
+        """Step or cycle the DPI stage; returns the (x, y) DPI the mouse is now set to."""
+        if direction not in ('up', 'down', 'cycle_up', 'cycle_down'):
             raise ProtocolError('Unknown DPI direction')
         before = {name: self.io.execute(query(name)) for name in ('stages', 'dpi')}
         stages = Stages.decode(before['stages'], self.io.product)
-        target = min(len(stages.values), max(1, stages.active + (1 if direction == 'up' else -1)))
+        count = len(stages.values)
+        if direction == 'cycle_up':
+            target = (stages.active % count) + 1
+        elif direction == 'cycle_down':
+            target = ((stages.active - 2) % count) + 1
+        else:
+            target = min(count, max(1, stages.active + (1 if direction == 'up' else -1)))
         after = {'stages': b'\1' + bytes((target,)) + before['stages'][2:],
                  'dpi': encode_dpi(before['dpi'], stages.values[target - 1], self.io.product)}
         self.transaction(SettingsPlan(before, after))

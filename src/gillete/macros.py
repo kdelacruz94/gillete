@@ -100,8 +100,8 @@ class MacroRunner:
         return owner in self.jobs and not self.jobs[owner].done()
 
     async def start(self, owner: str, action: Action):
-        if action.kind not in {"macro", "turbo"}:
-            raise ValueError("Not a macro/turbo action")
+        if action.kind not in {"macro", "turbo", "scroll"} or (action.kind == "scroll" and action.playback == "once"):
+            raise ValueError("Not a repeatable macro/turbo/scroll action")
         await self.cancel(owner)
         task = asyncio.create_task(self._run(owner, action), name=f"gillete:{owner}")
         self.jobs[owner] = task
@@ -179,6 +179,8 @@ class MacroRunner:
                         self.ledger.down(owner, key_code(key))
                     await asyncio.sleep(action.press_ms / 1000)
                     self.ledger.release(owner)
+                elif action.kind == "scroll":
+                    self.ledger.output.relative(ecodes.ecodes[action.axis], action.value)
                 else:
                     for step in action.steps:
                         await self._step(owner, step)

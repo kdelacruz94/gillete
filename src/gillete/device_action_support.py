@@ -32,6 +32,8 @@ class Support:
 def support(action, model, snapshot=None):
     if action is None or action.kind not in ('dpi', 'device'):
         return None
+    if action.kind == 'dpi' and action.target == 'clutch':
+        return None
     if action.kind == 'device' and model != MODELS[1]:
         return Support(False, 'Native wheel-mode and onboard-slot actions require the Naga V3 Pro. '
                               'Choose another V2 mapping or add a V2 override to a shared assignment.')

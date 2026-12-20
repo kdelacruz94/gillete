@@ -13,7 +13,7 @@ from copy import deepcopy
 
 from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import gui_diagnostics
@@ -468,6 +468,17 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         note.setWordWrap(True)
         dialog.layout().insertWidget(0, note)
         other = OTHER[model]
+        also_other = None
+        if control in MODEL_CONTROLS[other]:
+            also_other = QCheckBox(f'Also apply to {MODEL_NAMES[other]}', dialog)
+            also_other.setAccessibleName(f'Also apply to {MODEL_NAMES[other]}')
+            also_other.setToolTip(f'Save this {layer} assignment on both {MODEL_NAMES[model]} and {MODEL_NAMES[other]}')
+            other_normal = resolve_action(profile, other, control, stored=self.stored(other))
+            if shifted and other_normal is not None and other_normal.kind == 'hypershift':
+                also_other.setEnabled(False)
+                also_other.setToolTip(f'{NAMES[control]} is the HyperShift trigger on {MODEL_NAMES[other]}.')
+            dialog.also_other = also_other
+            dialog.layout().insertWidget(dialog.layout().count() - 1, also_other)
         copy = dialog.findChild(QDialogButtonBox).addButton(f'Copy to {MODEL_NAMES[other]}',
                                                            QDialogButtonBox.ButtonRole.ActionRole)
         copy.setToolTip('Copies what this button does now, on both layers, to the other mouse')
@@ -484,6 +495,15 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if action.kind == 'passthrough' and not shifted and control not in profile.common.normal:
             action = None  # Leaving it to the mouse needs no override.
         text_now = action_text(action, self.config.profiles) if action else 'left to the mouse'
+        if also_other is not None and also_other.isChecked():
+            def apply_both(target_profile):
+                set_override(target_profile, model, control, shifted, action)
+                other_action = action
+                if other_action is not None and other_action.kind == 'passthrough' and not shifted and control not in target_profile.common.normal:
+                    other_action = None
+                set_override(target_profile, other, control, shifted, other_action)
+            return self.change_profile(identifier, apply_both,
+                                       f'{NAMES[control]} → {text_now} (both mice)', models=(model, other))
         value = deepcopy(explicit(profile, model, control, shifted))  # What this mouse's layer had before.
         baseline = model, 'shifted' if shifted else 'normal', control, value
         return self.change_profile(identifier, lambda p: set_override(p, model, control, shifted, action),

@@ -56,6 +56,7 @@ class Router:
         self.engine = engine
         self.trace = trace
         self.groups: dict[str, frozenset[str]] = {}
+        self._motion_rem = {'REL_X': 0.0, 'REL_Y': 0.0}
 
     @property
     def held(self):
@@ -85,8 +86,23 @@ class Router:
             for control in pressed:
                 self.observe(frame, control, 'down', activate)
                 self.engine.block_until_release(control)
-        for axis, value in frame.motion:
-            self.engine.ledger.output.relative(ecodes.ecodes[axis], value)
+        scale = self.engine.sensitivity_scale
+        if scale == 100:
+            self._motion_rem['REL_X'] = 0.0
+            self._motion_rem['REL_Y'] = 0.0
+            for axis, value in frame.motion:
+                self.engine.ledger.output.relative(ecodes.ecodes[axis], value)
+        else:
+            factor = scale / 100.0
+            for axis, value in frame.motion:
+                if axis in self._motion_rem:
+                    scaled = value * factor + self._motion_rem[axis]
+                    emitted = int(scaled)
+                    self._motion_rem[axis] = scaled - emitted
+                    if emitted:
+                        self.engine.ledger.output.relative(ecodes.ecodes[axis], emitted)
+                else:
+                    self.engine.ledger.output.relative(ecodes.ecodes[axis], value)
         if not activate:
             return
         for control, count in frame.pulses:
@@ -108,3 +124,5 @@ class Router:
     async def close(self):
         await self.engine.disconnect()
         self.groups.clear()
+        self._motion_rem['REL_X'] = 0.0
+        self._motion_rem['REL_Y'] = 0.0

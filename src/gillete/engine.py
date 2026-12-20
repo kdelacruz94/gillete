@@ -36,6 +36,7 @@ class Engine:
         self.pressed: dict[str, Press] = {}
         self.disarmed: set[str] = set()
         self.shift_holders: set[str] = set()
+        self.clutch_holders: dict[str, int] = {}
         self.on_hold_changed: Callable[[], None] | None = None
         self.on_profile_changed: Callable[[str], None] | None = None
         self.shift_latched = False
@@ -45,6 +46,12 @@ class Engine:
     @property
     def shifted(self) -> bool:
         return self.shift_latched or bool(self.shift_holders)
+
+    @property
+    def sensitivity_scale(self) -> int:
+        if not self.clutch_holders:
+            return 100
+        return next(reversed(self.clutch_holders.values()))
 
     def owner(self, control: str, *, shifted: bool | None = None, kind: str = 'press') -> str:
         layer = 's' if (self.shifted if shifted is None else shifted) else 'n'
@@ -65,7 +72,9 @@ class Engine:
             return self.pressed[control].action.kind != "passthrough"
         shifted = self.shifted
         action = self.resolve(control, shifted)
-        owner_kind = 'macro' if action.kind in {'macro', 'turbo'} else 'press'
+        owner_kind = ('macro' if (action.kind in {'macro', 'turbo'}
+                                  or action.kind == 'scroll' and action.playback != 'once')
+                      else 'press')
         owner = self.owner(control, shifted=shifted, kind=owner_kind)
         native_pointer = {'left_click': 'BTN_LEFT', 'right_click': 'BTN_RIGHT', 'wheel_click': 'BTN_MIDDLE'}
         preserve_pointer = (self.profile.resolve(self.model, control, shifted).kind == 'passthrough'
@@ -75,11 +84,20 @@ class Engine:
             for key in action.keys:
                 self.ledger.down(owner, key_code(key))
         elif action.kind == "scroll":
-            self.ledger.output.relative(ecodes.ecodes[action.axis], action.value)
+            if action.playback == "once":
+                self.ledger.output.relative(ecodes.ecodes[action.axis], action.value)
+            elif action.playback == "toggle" and self.macros.running(owner):
+                await self.macros.cancel(owner)
+            else:
+                await self.macros.start(owner, action)
         elif action.kind == "dpi":
-            if self.dpi is None:
-                raise RuntimeError("No DPI control adapter attached")
-            await self.dpi(action.target)
+            if action.target == "clutch":
+                self.clutch_holders.pop(control, None)
+                self.clutch_holders[control] = action.value
+            else:
+                if self.dpi is None:
+                    raise RuntimeError("No DPI control adapter attached")
+                await self.dpi(action.target)
         elif action.kind == 'device':
             if self.device_action is None:
                 raise RuntimeError('No native device action adapter attached')
@@ -117,9 +135,10 @@ class Engine:
             self.shift_holders.remove(control)
             if not self.shift_holders and self.on_hold_changed:
                 self.on_hold_changed()
+        self.clutch_holders.pop(control, None)
         if press.action.kind == "keys":
             self.ledger.release(press.owner)
-        elif press.action.kind in {"macro", "turbo"} and press.action.playback == "held":
+        elif (press.action.kind in {"macro", "turbo", "scroll"}) and press.action.playback == "held":
             await self.macros.cancel(press.owner)
         return press.action.kind != "passthrough"
 
@@ -159,6 +178,7 @@ class Engine:
             self.shift_holders.clear()
             if self.on_hold_changed:
                 self.on_hold_changed()
+        self.clutch_holders.clear()
         self.shift_latched = False
         # Capture already-buffered physical reports using the old generation.
         # There is no await between this boundary and publishing the new one.

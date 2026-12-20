@@ -114,7 +114,10 @@ class StandaloneDialog(QDialog):
             return
         from .gui import ActionDialog
         action = self.profile.for_onboard(self.model).resolve(self.model, control, shifted)
-        if action.kind not in STANDALONE_KINDS or action.kind == 'hypershift' and action.playback != 'held':
+        if (action.kind not in STANDALONE_KINDS
+                or action.kind == 'hypershift' and action.playback != 'held'
+                or action.kind == 'scroll' and action.playback != 'once'
+                or action.kind == 'dpi' and action.target not in {'up', 'down'}):
             action = Action()
         dialog = ActionDialog(action, {}, self, standalone_model=self.model, control=control)
         dialog.setWindowTitle('Standalone alternative — ' + control.replace('_', ' ').title())

@@ -289,11 +289,19 @@ class Daemon:
             if session is not None:
                 session.action_error = 'Could not switch profile: ' + (str(error) or type(error).__name__)
 
-    def prepare_pin(self, model, identifier):
+    def prepare_pin(self, model, identifier, *, current=None):
         """Worker thread: read the profile file, apply the pin and prepare it."""
         config = self.store.read()
-        if identifier is None:
+        if identifier is None or identifier == ':automatic':
             config.pinned.pop(model, None)
+        elif identifier in (':next', ':prev'):
+            order = list(config.profiles)
+            if not order:
+                raise ValueError('No profiles configured')
+            active = current if current in config.profiles else config.pinned.get(model, config.defaults[model])
+            index = order.index(active) if active in order else 0
+            step = 1 if identifier == ':next' else -1
+            config.pinned[model] = order[(index + step) % len(order)]
         else:
             if identifier not in config.profiles:
                 raise ValueError('Unknown profile')
@@ -305,7 +313,10 @@ class Daemon:
         # The publication lock is held until the save and the publication
         # have settled, whether they succeeded or failed.
         async with self.publication_lock:
-            prepared = await asyncio.to_thread(self.prepare_pin, model, identifier)
+            session = self.sessions.get(model)
+            current = (session.engine.profile.id
+                       if session is not None and getattr(session, 'engine', None) is not None else None)
+            prepared = await asyncio.to_thread(self.prepare_pin, model, identifier, current=current)
             # Only the device-dependent check runs on the loop.
             self.validate_config(prepared)
             config = prepared.config

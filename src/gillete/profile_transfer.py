@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .hypershift import pulse_playback_issue
 from .mapping_view import MODEL_NAMES
-from .model import Action, ConfigurationError, MODELS, Profile, object_fields
+from .model import Action, ConfigurationError, MODELS, PROFILE_TARGETS, Profile, object_fields
 from .onboard import durable_json
 from .profiles import Configuration, ProfileStore, Rule, read_capped_bytes
 from .shortcuts import describe
@@ -23,7 +23,8 @@ SYSTEM_KEYS = frozenset({'KEY_POWER', 'KEY_SLEEP', 'KEY_SUSPEND', 'KEY_SYSRQ', '
 
 def references(profile):
     return {action.target for layer in (profile.common, *profile.overrides.values())
-            for action in (*layer.normal.values(), *layer.shifted.values()) if action.kind == 'profile'}
+            for action in (*layer.normal.values(), *layer.shifted.values())
+            if action.kind == 'profile' and action.target not in PROFILE_TARGETS}
 
 
 def fresh_id(occupied):
@@ -166,7 +167,8 @@ def action_label(action):
     text = describe(action)
     if action.kind == 'launch' and not action.desktop_id:
         text = 'Launch ' + shlex.join(action.argv)
-    return text + (' (changes mouse settings)' if action.kind in SETTINGS_KINDS else '')
+    settings = action.kind == 'device' or (action.kind == 'dpi' and action.target != 'clutch')
+    return text + (' (changes mouse settings)' if settings else '')
 
 
 def layer_sections(profile):

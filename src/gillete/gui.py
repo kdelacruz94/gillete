@@ -37,11 +37,15 @@ from .gui_rule_preview import RulePreviewDialog
 from .gui_startup import StartupPanel
 from .gui_tray import TrayMenu
 from .gui_launch import InstalledApplicationPicker
+from .gui_presets import (CLUTCH_PRESETS, MEDIA_PRESETS, MOUSE_PRESETS, SHORTCUT_PRESETS,
+                          KeyCaptureButton, initial_mouse_preset, initial_ui_kind,
+                          mouse_preset_action, mouse_preset_is_repeat)
 from .gui_standalone import StandaloneDialog
 from .applications import desktop_application
 from .focus import query_windows
 from .hypershift import PULSE_CONTROLS, availability, resolve_action
-from .model import Action, ConfigurationError, Layers, MODEL_CONTROLS, MODELS, Profile, STANDALONE_KINDS, Step, sequence
+from .model import (CLUTCH_DEFAULT, Action, ConfigurationError, Layers, MODEL_CONTROLS, MODELS,
+                    Profile, STANDALONE_KINDS, Step, open_url, sequence, url_target)
 from .mapping_view import (MODEL_NAMES, editing_action, explicit_action, rows as mapping_rows,
                            scoped_profile, view as mapping_view)
 from .profiles import ConflictError, ProfileStore, Rule
@@ -87,34 +91,101 @@ class ActionDialog(QDialog):
         layout.addLayout(form)
         self.kind = QComboBox()
         for label, kind in [("Keep stored mouse assignment", "passthrough"), ("Disabled", "disabled"),
-                            ("Key / chord / mouse button", "keys"), ("Macro sequence", "macro"),
-                            ("Turbo", "turbo"), ("HyperShift", "hypershift"),
-                            ("Switch profile", "profile"), ("Launch program", "launch"),
-                            ("Scroll", "scroll"), ("DPI stage", "dpi"), ("Native V3 control", "device")]:
-            if standalone_model and (kind not in STANDALONE_KINDS or kind == 'device' and standalone_model != MODELS[1]):
-                continue
+                            ("Keyboard key / chord", "keys"), ("Multimedia", "ui:media"),
+                            ("Mouse function", "ui:mouse"), ("Desktop shortcut", "ui:shortcut"),
+                            ("Scroll", "scroll"), ("Sensitivity / DPI", "dpi"),
+                            ("Macro sequence", "macro"), ("Turbo", "turbo"),
+                            ("HyperShift", "hypershift"), ("Switch profile", "profile"),
+                            ("Launch program / URL", "launch"), ("Native V3 control", "device")]:
+            if standalone_model:
+                if kind not in STANDALONE_KINDS and kind not in ('ui:media', 'ui:mouse', 'ui:shortcut'):
+                    continue
+                if kind == 'device' and standalone_model != MODELS[1]:
+                    continue
             self.kind.addItem(label, kind)
-        self.kind.setCurrentIndex(max(0, self.kind.findData(action.kind)))
+        initial_kind = initial_ui_kind(action, standalone_model=standalone_model)
+        self.kind.setCurrentIndex(max(0, self.kind.findData(initial_kind)))
         form.addRow("Action", self.kind)
         self.hint = QLabel()
         self.hint.setProperty('muted', True)
         self.hint.setWordWrap(True)
         form.addRow(self.hint)
         self.keys = QLineEdit("+".join(friendly_key(k) for k in action.keys))
-        self.keys.setPlaceholderText("One chord, e.g. Ctrl+K or LeftClick")
-        form.addRow("Key or chord", self.keys)
+        self.keys.setPlaceholderText("One chord, e.g. Ctrl+K, VolumeUp or LeftClick")
+        self.keys_row = QWidget()
+        keys_layout = QHBoxLayout(self.keys_row)
+        keys_layout.setContentsMargins(0, 0, 0, 0)
+        keys_layout.addWidget(self.keys, 1)
+        self.capture_button = KeyCaptureButton(self.keys_row)
+        self.capture_button.captured.connect(self.keys.setText)
+        keys_layout.addWidget(self.capture_button)
+        form.addRow("Key or chord", self.keys_row)
+        self.media_action = QComboBox()
+        self.media_action.setAccessibleName('Multimedia control')
+        for label, key_name, onboard_ok in MEDIA_PRESETS:
+            if standalone_model and not onboard_ok:
+                continue
+            self.media_action.addItem(label, key_name)
+        if action.kind == 'keys' and len(action.keys) == 1:
+            idx = self.media_action.findData(action.keys[0])
+            if idx >= 0:
+                self.media_action.setCurrentIndex(idx)
+        form.addRow("Multimedia control", self.media_action)
+        self.mouse_action = QComboBox()
+        self.mouse_action.setAccessibleName('Mouse function')
+        for label, preset_id, onboard_ok, needs_hold in MOUSE_PRESETS:
+            if standalone_model and not onboard_ok:
+                continue
+            if needs_hold and control in PULSE_CONTROLS:
+                continue
+            self.mouse_action.addItem(label, preset_id)
+        mouse_idx = self.mouse_action.findData(initial_mouse_preset(action))
+        if mouse_idx >= 0:
+            self.mouse_action.setCurrentIndex(mouse_idx)
+        form.addRow("Mouse function", self.mouse_action)
+        self.shortcut_action = QComboBox()
+        self.shortcut_action.setAccessibleName('Desktop shortcut')
+        for label, chord in SHORTCUT_PRESETS:
+            self.shortcut_action.addItem(label, chord)
+        if action.kind == 'keys':
+            for i in range(self.shortcut_action.count()):
+                if self.shortcut_action.itemData(i) == action.keys:
+                    self.shortcut_action.setCurrentIndex(i)
+                    break
+        form.addRow("Desktop shortcut", self.shortcut_action)
         self.scroll_axis = QComboBox()
         self.scroll_axis.addItem("Vertical (+ up / − down)", "REL_WHEEL")
         self.scroll_axis.addItem("Horizontal (+ right / − left)", "REL_HWHEEL")
         self.scroll_axis.setCurrentIndex(self.scroll_axis.findData(action.axis))
-        self.scroll_amount = spin(action.value, -120, 120)
+        self.scroll_amount = spin(action.value if action.kind == 'scroll' else 1, -120, 120)
         form.addRow("Scroll direction", self.scroll_axis)
         form.addRow("Scroll amount", self.scroll_amount)
         self.dpi_direction = QComboBox()
         self.dpi_direction.addItem("Next stage", "up")
         self.dpi_direction.addItem("Previous stage", "down")
-        self.dpi_direction.setCurrentIndex(1 if action.target == "down" else 0)
-        form.addRow("DPI action", self.dpi_direction)
+        if not standalone_model:
+            self.dpi_direction.addItem("Cycle stage up (wrap around)", "cycle_up")
+            self.dpi_direction.addItem("Cycle stage down (wrap around)", "cycle_down")
+            if control not in PULSE_CONTROLS:
+                self.dpi_direction.addItem("Sensitivity clutch (while held)", "clutch")
+        dpi_idx = self.dpi_direction.findData(action.target) if action.kind == 'dpi' else 0
+        self.dpi_direction.setCurrentIndex(max(0, dpi_idx))
+        form.addRow("Sensitivity action", self.dpi_direction)
+        self.clutch_percent = spin(action.value if action.kind == 'dpi' and action.target == 'clutch' else CLUTCH_DEFAULT,
+                                   5, 200)
+        self.clutch_percent.setSingleStep(5)
+        self.clutch_percent.setSuffix('%')
+        self.clutch_percent.setAccessibleName('Clutch sensitivity percentage')
+        self.clutch_row = QWidget()
+        clutch_layout = QHBoxLayout(self.clutch_row)
+        clutch_layout.setContentsMargins(0, 0, 0, 0)
+        clutch_layout.addWidget(self.clutch_percent)
+        for pct in CLUTCH_PRESETS:
+            preset_btn = button(f'{pct}%', lambda _checked=False, p=pct: self.clutch_percent.setValue(p), clutch_layout)
+            preset_btn.setProperty('small', True)
+            preset_btn.setAutoDefault(False)
+        clutch_layout.addStretch(1)
+        form.addRow("Clutch sensitivity", self.clutch_row)
         self.device_action = QComboBox()
         self.device_action.addItem('Cycle wheel mode', 'wheel_mode_cycle')
         self.device_action.addItem('Cycle onboard profile', 'onboard_profile_cycle')
@@ -136,24 +207,30 @@ class ActionDialog(QDialog):
         self.interval = spin(action.interval_ms, 0 if action.kind == 'macro' else 1)
         self.press = spin(action.press_ms, 1, 60000)
         form.addRow("Repeat count", self.count)
-        self.interval.setToolTip('Turbo uses the full press interval. Macros add this gap between iterations, '
-                                 'after their existing wait steps. Zero adds no extra macro delay.')
+        self.interval.setToolTip('Turbo and repeat scroll use the full interval between events. '
+                                 'Macros add this gap between iterations, after their existing wait steps.')
         form.addRow("Turbo interval / extra macro gap (ms)", self.interval)
         form.addRow("Turbo press duration (ms)", self.press)
         self.target = QComboBox()
         self.target.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for profile in profiles.values():
             self.target.addItem(profile.name, profile.id)
+        for label, special in (("Cycle next profile", ":next"),
+                               ("Cycle previous profile", ":prev"),
+                               ("Return to Automatic (unpin)", ":automatic")):
+            self.target.addItem(label, special)
         index = self.target.findData(action.target)
         if index >= 0:
             self.target.setCurrentIndex(index)
         form.addRow("Destination profile", self.target)
+        existing_url = url_target(action)
         self.launch_type = QComboBox()
         self.launch_type.addItem('Executable or script', 'command')
         self.launch_type.addItem('Installed application', 'desktop')
-        self.launch_type.setCurrentIndex(1 if action.desktop_id else 0)
+        self.launch_type.addItem('Website / URL', 'url')
+        self.launch_type.setCurrentIndex(1 if action.desktop_id else 2 if existing_url else 0)
         form.addRow('Launch using', self.launch_type)
-        self.argv = QLineEdit(shlex.join(action.argv))
+        self.argv = QLineEdit('' if existing_url else shlex.join(action.argv))
         self.argv.setPlaceholderText('/usr/bin/editor "my file"')
         self.command_row = QWidget()
         command_layout = QHBoxLayout(self.command_row)
@@ -161,6 +238,10 @@ class ActionDialog(QDialog):
         command_layout.addWidget(self.argv, 1)
         button('Browse…', self.choose_program, command_layout)
         form.addRow("Program and arguments", self.command_row)
+        self.url = QLineEdit(existing_url)
+        self.url.setPlaceholderText('https://example.com')
+        self.url.setAccessibleName('Website URL')
+        form.addRow('Website URL', self.url)
         self.desktop_id = action.desktop_id
         self.desktop_name = QLineEdit()
         self.desktop_name.setReadOnly(True)
@@ -233,46 +314,77 @@ class ActionDialog(QDialog):
         self.playback.currentIndexChanged.connect(self.refresh)
         self.device_action.currentIndexChanged.connect(self.refresh)
         self.dpi_direction.currentIndexChanged.connect(self.refresh)
+        self.mouse_action.currentIndexChanged.connect(self.refresh)
         self.refresh()
 
     def refresh(self):
         kind = self.kind.currentData()
+        if kind not in {'keys', 'turbo'}:
+            self.capture_button.cancel_capture()
+        is_clutch = kind == 'dpi' and self.dpi_direction.currentData() == 'clutch'
+        mouse_repeat = kind == 'ui:mouse' and mouse_preset_is_repeat(self.mouse_action.currentData() or '')
+        scroll_playback = kind == 'scroll' and not self.standalone_model
         self.hint.setText({
             'passthrough': 'Leave this layer to the mouse. Its stored assignment is preserved.',
             'disabled': 'Pressing this button on this layer will do nothing.',
-            'keys': 'Press and release the whole chord together. For a sequence, choose Macro sequence.',
+            'keys': 'Type a chord or click Capture and press the keys. For a sequence, choose Macro sequence.',
+            'ui:media': 'Send volume, microphone, playback or brightness controls. Works on scroll wheels in HyperShift.',
+            'ui:mouse': 'Send standard mouse buttons, double click, or single/continuous scroll.',
+            'ui:shortcut': 'Common desktop and browser keyboard shortcuts. Saved as a standard key chord.',
             'turbo': 'Repeat the chord at the chosen interval. Press duration must be shorter than the interval.',
             'hypershift': ('Hold this button to activate the second layer.' if self.standalone_model else
                            'Activate the second layer while held, or toggle it with each press.'),
-            'profile': 'Switch to another saved profile for this mouse.',
-            'launch': 'Choose an installed application or enter a program and its arguments. No shell is used.',
-            'scroll': 'Use a positive or negative amount to choose direction. Zero is invalid.',
-            'dpi': 'Move between the DPI stages configured on the mouse.',
+            'profile': 'Switch to a saved profile, cycle through profiles, or return to automatic window rules.',
+            'launch': 'Launch an installed application, an executable with arguments, or open a web URL. No shell is used.',
+            'scroll': ('Emit one scroll step in mouse memory.' if self.standalone_model else
+                       'Use a positive or negative amount to choose direction. Choose While held or Toggle for continuous scrolling.'),
+            'dpi': ('Temporarily scale pointer speed while held (pure software, zero flash wear or latency).' if is_clutch else
+                    'Move or cycle between the DPI stages configured on the mouse.'),
             'device': 'Use the built-in function on supported Naga V3 connections.',
         }.get(kind, ''))
         self.hint.setVisible(bool(self.hint.text()))
-        self.form.labelForField(self.interval).setText('Repeat interval (ms)' if kind == 'turbo' else 'Gap between repeats (ms)')
-        for mode in ('once', 'count'):
-            self.playback.model().item(self.playback.findData(mode)).setEnabled(kind == 'macro')
+        self.form.labelForField(self.interval).setText(
+            'Repeat interval (ms)' if kind in ('turbo', 'scroll', 'ui:mouse') else 'Gap between repeats (ms)')
+        once_item = self.playback.model().item(self.playback.findData('once'))
+        count_item = self.playback.model().item(self.playback.findData('count'))
+        if once_item is not None:
+            once_item.setEnabled(kind in ('macro', 'scroll'))
+        if count_item is not None:
+            count_item.setEnabled(kind == 'macro')
         if self.standalone_model:
-            self.playback.model().item(self.playback.findData('toggle')).setEnabled(kind != 'hypershift')
+            toggle_item = self.playback.model().item(self.playback.findData('toggle'))
+            if toggle_item is not None:
+                toggle_item.setEnabled(kind not in ('hypershift', 'scroll'))
             if kind == 'hypershift' and self.playback.currentData() != 'held':
                 self.playback.setCurrentIndex(self.playback.findData('held'))
+            elif kind == 'scroll' and self.playback.currentData() != 'once':
+                self.playback.setCurrentIndex(self.playback.findData('once'))
+        elif kind == 'scroll' and self.playback.currentData() == 'count':
+            self.playback.setCurrentIndex(self.playback.findData('once'))
         state = None
         if self.action_model and not self.standalone_model and kind in ('dpi', 'device'):
-            action = Action(kind, target=self.dpi_direction.currentData() if kind == 'dpi' else self.device_action.currentData())
-            state = device_action_support(action, self.action_model, self.snapshot)
+            target = self.dpi_direction.currentData() if kind == 'dpi' else self.device_action.currentData()
+            preview_action = Action(kind, target=target,
+                                    value=self.clutch_percent.value() if kind == 'dpi' and target == 'clutch' else 1)
+            state = device_action_support(preview_action, self.action_model, self.snapshot)
         self.support_note.setText(state.text if state else '')
         self.form.setRowVisible(self.support_note, state is not None)
         self.keys.setEnabled(kind in {"keys", "turbo"})
+        self.capture_button.setEnabled(kind in {"keys", "turbo"})
+        self.media_action.setEnabled(kind == 'ui:media')
+        self.mouse_action.setEnabled(kind == 'ui:mouse')
+        self.shortcut_action.setEnabled(kind == 'ui:shortcut')
         self.target.setEnabled(kind == "profile")
         self.argv.setEnabled(kind == "launch")
+        self.url.setEnabled(kind == "launch")
         self.form.setRowVisible(self.launch_type, kind == 'launch')
         self.form.setRowVisible(self.command_row, kind == 'launch' and self.launch_type.currentData() == 'command')
         self.form.setRowVisible(self.desktop_row, kind == 'launch' and self.launch_type.currentData() == 'desktop')
+        self.form.setRowVisible(self.url, kind == 'launch' and self.launch_type.currentData() == 'url')
         self.scroll_axis.setEnabled(kind == "scroll")
         self.scroll_amount.setEnabled(kind == "scroll")
         self.dpi_direction.setEnabled(kind == "dpi")
+        self.clutch_percent.setEnabled(is_clutch)
         self.device_action.setEnabled(kind == 'device')
         self.steps.setEnabled(kind == "macro")
         self.steps.setVisible(kind == 'macro')
@@ -280,21 +392,30 @@ class ActionDialog(QDialog):
         for row in (self.macro_build, self.sequence_timing, self.macro_tools):
             for index in range(row.count()):
                 row.itemAt(index).widget().setVisible(kind == 'macro')
-        self.playback.setEnabled(kind in {"macro", "turbo", "hypershift"})
+        self.playback.setEnabled(kind in {"macro", "turbo", "hypershift"} or scroll_playback)
         self.count.setEnabled(kind == "macro")
-        self.interval.setEnabled(kind in {"macro", "turbo"})
+        show_interval = (kind == 'turbo'
+                         or kind == 'macro' and self.playback.currentData() != 'once'
+                         or scroll_playback and self.playback.currentData() != 'once'
+                         or mouse_repeat)
+        self.interval.setEnabled(show_interval)
         self.interval.setMinimum(0 if kind == 'macro' else 1)
         self.press.setEnabled(kind == "turbo")
         if kind in {"turbo", "hypershift"} and self.playback.currentData() not in {"held", "toggle"}:
             default = 'toggle' if self.control in PULSE_CONTROLS and not self.standalone_model else 'held'
             self.playback.setCurrentIndex(self.playback.findData(default))
         for widget, visible in (
-                (self.keys, kind in {'keys', 'turbo'}), (self.target, kind == 'profile'),
+                (self.keys_row, kind in {'keys', 'turbo'}),
+                (self.media_action, kind == 'ui:media'),
+                (self.mouse_action, kind == 'ui:mouse'),
+                (self.shortcut_action, kind == 'ui:shortcut'),
+                (self.target, kind == 'profile'),
                 (self.scroll_axis, kind == 'scroll'), (self.scroll_amount, kind == 'scroll'),
-                (self.dpi_direction, kind == 'dpi'), (self.device_action, kind == 'device'),
-                (self.playback, kind in {'macro', 'turbo', 'hypershift'}),
+                (self.dpi_direction, kind == 'dpi'), (self.clutch_row, is_clutch),
+                (self.device_action, kind == 'device'),
+                (self.playback, kind in {'macro', 'turbo', 'hypershift'} or scroll_playback),
                 (self.count, kind == 'macro' and self.playback.currentData() == 'count'),
-                (self.interval, kind == 'turbo' or kind == 'macro' and self.playback.currentData() != 'once'),
+                (self.interval, show_interval),
                 (self.press, kind == 'turbo')):
             self.form.setRowVisible(widget, visible)
         if self.displayed_kind != kind:
@@ -410,27 +531,42 @@ class ActionDialog(QDialog):
     def save(self):
         kind = self.kind.currentData()
         try:
-            if kind == 'macro' and self.sequence_text.text().strip():
-                if self.steps.rowCount():
-                    self.sequence_text.setFocus()
-                    raise ConfigurationError('Choose Build steps to replace the table, or clear the typed chords to keep these steps.')
-                if not self.build():
-                    return
-            desktop = kind == 'launch' and self.launch_type.currentData() == 'desktop'
-            if desktop and not self.desktop_id:
-                raise ConfigurationError('Choose an installed application')
-            self.action = Action(kind, keys=parse_chord(self.keys.text()) if kind in {"keys", "turbo"} else (),
-                                 steps=self.read_steps() if kind == "macro" else (),
-                                 playback=self.playback.currentData() if kind in {"macro", "turbo", "hypershift"} else "once",
-                                 count=self.count.value(), interval_ms=self.interval.value(), press_ms=self.press.value(),
-                                 target=self.target.currentData() if kind == "profile" else self.dpi_direction.currentData() if kind == "dpi" else self.device_action.currentData() if kind == 'device' else "",
-                                 argv=tuple(shlex.split(self.argv.text())) if kind == "launch" and not desktop else (),
-                                 desktop_id=self.desktop_id if desktop else '',
-                                 axis=self.scroll_axis.currentData(), value=self.scroll_amount.value())
-            if self.standalone_model and kind != 'passthrough':
+            if kind == 'ui:media':
+                self.action = Action('keys', keys=(self.media_action.currentData(),))
+            elif kind == 'ui:mouse':
+                self.action = mouse_preset_action(self.mouse_action.currentData(), interval_ms=self.interval.value())
+            elif kind == 'ui:shortcut':
+                self.action = Action('keys', keys=tuple(self.shortcut_action.currentData()))
+            elif kind == 'launch' and self.launch_type.currentData() == 'url':
+                self.action = open_url(self.url.text())
+            else:
+                if kind == 'macro' and self.sequence_text.text().strip():
+                    if self.steps.rowCount():
+                        self.sequence_text.setFocus()
+                        raise ConfigurationError('Choose Build steps to replace the table, or clear the typed chords to keep these steps.')
+                    if not self.build():
+                        return
+                desktop = kind == 'launch' and self.launch_type.currentData() == 'desktop'
+                if desktop and not self.desktop_id:
+                    raise ConfigurationError('Choose an installed application')
+                dpi_target = self.dpi_direction.currentData() if kind == "dpi" else ""
+                playback = (self.playback.currentData()
+                            if (kind in {"macro", "turbo", "hypershift"} or kind == "scroll" and not self.standalone_model)
+                            else "once")
+                value = (self.clutch_percent.value() if kind == "dpi" and dpi_target == "clutch"
+                         else self.scroll_amount.value() if kind == "scroll" else 1)
+                self.action = Action(kind, keys=parse_chord(self.keys.text()) if kind in {"keys", "turbo"} else (),
+                                     steps=self.read_steps() if kind == "macro" else (),
+                                     playback=playback,
+                                     count=self.count.value(), interval_ms=self.interval.value(), press_ms=self.press.value(),
+                                     target=self.target.currentData() if kind == "profile" else dpi_target if kind == "dpi" else self.device_action.currentData() if kind == 'device' else "",
+                                     argv=tuple(shlex.split(self.argv.text())) if kind == "launch" and not desktop else (),
+                                     desktop_id=self.desktop_id if desktop else '',
+                                     axis=self.scroll_axis.currentData(), value=value)
+            if self.standalone_model and self.action.kind != 'passthrough':
                 from .compile_onboard import encode_action
                 encode_action(self.action, self.standalone_model)
-                if kind == 'hypershift' and self.control in PULSE_CONTROLS:
+                if self.action.kind == 'hypershift' and self.control in PULSE_CONTROLS:
                     raise ConfigurationError('Held HyperShift needs a button that can stay pressed')
             self.accept()
         except ValueError as error:

@@ -30,7 +30,8 @@ USAGES = {**{f"KEY_{chr(65 + i)}": 4 + i for i in range(26)},
           **{f"KEY_KP{i}": 0x58 + i for i in range(1, 10)}, "KEY_KP0": 0x62,
           "KEY_KPDOT": 0x63, "KEY_102ND": 0x64, "KEY_COMPOSE": 0x65}
 MEDIA = {"KEY_VOLUMEUP": 0xE9, "KEY_VOLUMEDOWN": 0xEA, "KEY_MUTE": 0xE2,
-         "KEY_PLAYPAUSE": 0xCD, "KEY_NEXTSONG": 0xB5, "KEY_PREVIOUSSONG": 0xB6}
+         "KEY_PLAYPAUSE": 0xCD, "KEY_NEXTSONG": 0xB5, "KEY_PREVIOUSSONG": 0xB6,
+         "KEY_STOPCD": 0xB7}
 MOUSE = {"BTN_LEFT": 1, "BTN_RIGHT": 2, "BTN_MIDDLE": 3, "BTN_SIDE": 4, "BTN_EXTRA": 5}
 
 
@@ -88,6 +89,10 @@ def describe_function(function: bytes) -> str:
         return "DPI up"
     if function == bytes.fromhex("06010200000000"):
         return "DPI down"
+    if function == bytes.fromhex("06010600000000"):
+        return "DPI cycle up"
+    if function == bytes.fromhex("06010700000000"):
+        return "DPI cycle down"
     if function == bytes.fromhex("07010400000000"):
         return "Cycle onboard profile"
     if function == bytes.fromhex("12010100000000"):
@@ -105,8 +110,12 @@ def encode_action(action: Action, model: str) -> bytes:
     if action.kind == "hypershift" and action.playback == "held":
         return bytes((0x0C, 1, 1 if model == MODELS[0] else 0x39, 0, 0, 0, 0))
     if action.kind == "dpi":
+        if action.target not in {"up", "down"}:
+            raise SoftwareOnly("DPI cycling and sensitivity clutch require the Linux service")
         return bytes((6, 1, 1 if action.target == "up" else 2, 0, 0, 0, 0))
     if action.kind == "scroll":
+        if action.playback != "once":
+            raise SoftwareOnly("Repeat scrolling requires the Linux service")
         if abs(action.value) != 1:
             raise SoftwareOnly("Multi-step scroll amounts require the service")
         if action.axis == "REL_WHEEL":

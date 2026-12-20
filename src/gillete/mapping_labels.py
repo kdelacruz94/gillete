@@ -12,11 +12,14 @@ from .hypershift import availability
 from .mapping_view import MODEL_NAMES, view as mapping_view
 from .model import Action, Layers, MODEL_CONTROLS, MODELS, key_code
 from .photo_layout import NAMES, SHORT_MODEL
-from .shortcuts import describe
+from .shortcuts import PROFILE_TARGET_LABELS, describe
 
 LAYER_NAMES = {False: 'Standard', True: 'HyperShift'}
 _POLISH = {'LeftClick': 'Left click', 'RightClick': 'Right click', 'MiddleClick': 'Middle click',
-           'Pageup': 'Page up', 'Pagedown': 'Page down'}
+           'Pageup': 'Page up', 'Pagedown': 'Page down',
+           'VolumeUp': 'Volume up', 'VolumeDown': 'Volume down', 'MicMute': 'Mic mute',
+           'PlayPause': 'Play / pause', 'NextTrack': 'Next track', 'PrevTrack': 'Prev track',
+           'MediaStop': 'Media stop', 'BrightnessUp': 'Brightness up', 'BrightnessDown': 'Brightness down'}
 
 
 def action_text(action: Action | None, profiles=None) -> str:
@@ -24,6 +27,8 @@ def action_text(action: Action | None, profiles=None) -> str:
     if action is None:
         return 'Not decoded'
     if action.kind == 'profile':
+        if action.target in PROFILE_TARGET_LABELS:
+            return PROFILE_TARGET_LABELS[action.target]
         target = profiles.get(action.target) if profiles else None
         return 'Profile: ' + (target.name if target else action.target)
     if action.kind == 'hypershift':

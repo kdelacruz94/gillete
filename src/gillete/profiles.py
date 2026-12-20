@@ -17,7 +17,7 @@ import time
 from types import MappingProxyType
 from typing import Any
 
-from .model import ConfigurationError, MODELS, Profile, SCHEMA_VERSION, integer, object_fields
+from .model import ConfigurationError, MODELS, PROFILE_TARGETS, Profile, SCHEMA_VERSION, integer, object_fields
 from .stop_shortcut import DEFAULT as DEFAULT_STOP, StopShortcut
 
 
@@ -105,7 +105,7 @@ class Configuration:
                 raise ConfigurationError("Profile identity mismatch")
             for layer in [profile.common, *profile.overrides.values()]:
                 references.extend(a.target for a in [*layer.normal.values(), *layer.shifted.values()]
-                                  if a.kind == "profile")
+                                  if a.kind == "profile" and a.target not in PROFILE_TARGETS)
         if any(not isinstance(ref, str) or ref not in self.profiles for ref in references):
             raise ConfigurationError("A rule, pin, default, or action refers to a missing profile")
 

@@ -1,6 +1,6 @@
 """User-facing shortcut notation; commas separate chords, + joins held keys."""
 
-from .model import ConfigurationError, distinct_keys, key_code
+from .model import ConfigurationError, distinct_keys, is_double_click, key_code, url_target
 
 ALIASES = {"ctrl": "KEY_LEFTCTRL", "control": "KEY_LEFTCTRL", "alt": "KEY_LEFTALT",
            "shift": "KEY_LEFTSHIFT", "super": "KEY_LEFTMETA", "meta": "KEY_LEFTMETA",
@@ -13,9 +13,23 @@ ALIASES = {"ctrl": "KEY_LEFTCTRL", "control": "KEY_LEFTCTRL", "alt": "KEY_LEFTAL
            "slash": "KEY_SLASH", "semicolon": "KEY_SEMICOLON", "apostrophe": "KEY_APOSTROPHE",
            "backslash": "KEY_BACKSLASH", "grave": "KEY_GRAVE",
            "leftbrace": "KEY_LEFTBRACE", "rightbrace": "KEY_RIGHTBRACE",
-           "leftclick": "BTN_LEFT", "rightclick": "BTN_RIGHT", "middleclick": "BTN_MIDDLE",
-           "back": "BTN_SIDE", "forward": "BTN_EXTRA", "volumeup": "KEY_VOLUMEUP",
-           "volumedown": "KEY_VOLUMEDOWN", "mute": "KEY_MUTE", "playpause": "KEY_PLAYPAUSE"}
+           "leftclick": "BTN_LEFT", "left click": "BTN_LEFT",
+           "rightclick": "BTN_RIGHT", "right click": "BTN_RIGHT",
+           "middleclick": "BTN_MIDDLE", "middle click": "BTN_MIDDLE",
+           "back": "BTN_SIDE", "mouse4": "BTN_SIDE", "mouse 4": "BTN_SIDE",
+           "forward": "BTN_EXTRA", "mouse5": "BTN_EXTRA", "mouse 5": "BTN_EXTRA",
+           "volumeup": "KEY_VOLUMEUP", "volume up": "KEY_VOLUMEUP", "vol+": "KEY_VOLUMEUP",
+           "volumedown": "KEY_VOLUMEDOWN", "volume down": "KEY_VOLUMEDOWN", "vol-": "KEY_VOLUMEDOWN",
+           "mute": "KEY_MUTE", "mutevolume": "KEY_MUTE", "mute volume": "KEY_MUTE",
+           "micmute": "KEY_MICMUTE", "mic mute": "KEY_MICMUTE", "mutemic": "KEY_MICMUTE",
+           "playpause": "KEY_PLAYPAUSE", "play/pause": "KEY_PLAYPAUSE", "play pause": "KEY_PLAYPAUSE",
+           "nexttrack": "KEY_NEXTSONG", "next track": "KEY_NEXTSONG", "nextsong": "KEY_NEXTSONG",
+           "prevtrack": "KEY_PREVIOUSSONG", "prev track": "KEY_PREVIOUSSONG",
+           "previoustrack": "KEY_PREVIOUSSONG", "previous track": "KEY_PREVIOUSSONG",
+           "previoussong": "KEY_PREVIOUSSONG",
+           "mediastop": "KEY_STOPCD", "media stop": "KEY_STOPCD", "stopcd": "KEY_STOPCD",
+           "brightnessup": "KEY_BRIGHTNESSUP", "brightness up": "KEY_BRIGHTNESSUP",
+           "brightnessdown": "KEY_BRIGHTNESSDOWN", "brightness down": "KEY_BRIGHTNESSDOWN"}
 
 
 def parse_key(text: str) -> str:
@@ -40,7 +54,11 @@ def parse_sequence(text: str) -> tuple[tuple[str, ...], ...]:
 def friendly_key(key: str) -> str:
     common = {"KEY_LEFTCTRL": "Ctrl", "KEY_LEFTALT": "Alt", "KEY_LEFTSHIFT": "Shift",
               "KEY_LEFTMETA": "Super", "BTN_LEFT": "LeftClick", "BTN_RIGHT": "RightClick",
-              "BTN_MIDDLE": "MiddleClick"}
+              "BTN_MIDDLE": "MiddleClick", "BTN_SIDE": "Back", "BTN_EXTRA": "Forward",
+              "KEY_VOLUMEUP": "VolumeUp", "KEY_VOLUMEDOWN": "VolumeDown", "KEY_MUTE": "Mute",
+              "KEY_MICMUTE": "MicMute", "KEY_PLAYPAUSE": "PlayPause", "KEY_NEXTSONG": "NextTrack",
+              "KEY_PREVIOUSSONG": "PrevTrack", "KEY_STOPCD": "MediaStop",
+              "KEY_BRIGHTNESSUP": "BrightnessUp", "KEY_BRIGHTNESSDOWN": "BrightnessDown"}
     candidate = common.get(key, key.removeprefix("KEY_").removeprefix("BTN_").title())
     # Display aliases must preserve the exact Linux event code when edited.
     try:
@@ -51,25 +69,38 @@ def friendly_key(key: str) -> str:
     return key
 
 
+PROFILE_TARGET_LABELS = {":next": "Next profile", ":prev": "Previous profile", ":automatic": "Automatic profiles"}
+DPI_TARGET_LABELS = {"up": "DPI up", "down": "DPI down", "cycle_up": "DPI cycle up", "cycle_down": "DPI cycle down"}
+
+
 def describe(action) -> str:
     if action.kind == 'device':
         return {'wheel_mode_cycle': 'Cycle wheel mode', 'onboard_profile_cycle': 'Cycle onboard profile'}[action.target]
     if action.kind == "scroll":
         direction = ("up" if action.value > 0 else "down") if action.axis == "REL_WHEEL" else ("right" if action.value > 0 else "left")
-        return f"Scroll {direction} · {abs(action.value)}"
+        if action.playback == "once":
+            return f"Scroll {direction} · {abs(action.value)}"
+        step = f" · {abs(action.value)}" if abs(action.value) != 1 else ""
+        return f"Repeat scroll {direction}{step} · {action.playback} · {action.interval_ms} ms"
     if action.kind == "dpi":
-        return "DPI " + action.target
+        if action.target == "clutch":
+            return f"DPI clutch · {action.value}%"
+        return DPI_TARGET_LABELS.get(action.target, "DPI " + action.target)
     if action.kind in {"keys", "turbo"}:
         chord = "+".join(friendly_key(k) for k in action.keys)
         return chord if action.kind == "keys" else f"Turbo {chord} · {action.playback} · {action.interval_ms} ms"
     if action.kind == "macro":
+        if is_double_click(action):
+            return "Double click"
         playback = (f'{action.count} time' + ('' if action.count == 1 else 's')
                     if action.playback == 'count' else action.playback)
         return f"Macro · {len(action.steps)} steps · {playback}"
     if action.kind == "hypershift":
         return f"HyperShift · {action.playback}"
     if action.kind == "launch":
+        if url := url_target(action):
+            return "Open " + url
         return "Launch " + (action.desktop_id.removesuffix('.desktop') or action.argv[0])
     if action.kind == "profile":
-        return "Profile: " + action.target
+        return PROFILE_TARGET_LABELS.get(action.target, "Profile: " + action.target)
     return {"passthrough": "Stored mouse assignment", "disabled": "Disabled"}.get(action.kind, action.kind)
