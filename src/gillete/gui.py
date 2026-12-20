@@ -14,8 +14,8 @@ from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTabWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .gui_a_parts import mouse_mark
@@ -104,6 +104,8 @@ class ActionDialog(QDialog):
                     continue
                 if kind == 'device' and standalone_model != MODELS[1]:
                     continue
+            elif kind == 'device' and model == MODELS[0] and action.kind != 'device':
+                continue
             self.kind.addItem(label, kind)
         initial_kind = initial_ui_kind(action, standalone_model=standalone_model)
         self.kind.setCurrentIndex(max(0, self.kind.findData(initial_kind)))
@@ -155,9 +157,11 @@ class ActionDialog(QDialog):
                     self.shortcut_action.setCurrentIndex(i)
                     break
         form.addRow("Desktop shortcut", self.shortcut_action)
-        self.snippet_text = QLineEdit()
-        self.snippet_text.setPlaceholderText('Text to type, e.g. hello@example.com')
+        self.snippet_text = QPlainTextEdit()
+        self.snippet_text.setPlaceholderText('Text to type (US layout; tabs and newlines supported), e.g. hello@example.com')
         self.snippet_text.setAccessibleName('Text snippet to type')
+        self.snippet_text.setTabChangesFocus(False)
+        self.snippet_text.setFixedHeight(72)
         self.snippet_delay = spin(12, 0, 500)
         self.snippet_delay.setSuffix(' ms')
         self.snippet_delay.setAccessibleName('Typing delay per keystroke')
@@ -361,7 +365,7 @@ class ActionDialog(QDialog):
             'ui:media': 'Send volume, microphone, playback or brightness controls. Works on scroll wheels in HyperShift.',
             'ui:mouse': 'Send standard mouse buttons, double click, or single/continuous scroll.',
             'ui:shortcut': 'Common desktop and browser keyboard shortcuts. Saved as a standard key chord.',
-            'ui:text': 'Type a short ASCII text snippet via virtual keystrokes without touching your clipboard.',
+            'ui:text': 'Type a short ASCII text snippet via virtual keystrokes (US keyboard layout, supports Tab and Enter, never touches clipboard).',
             'turbo': 'Repeat the chord at the chosen interval. Press duration must be shorter than the interval.',
             'hypershift': ('Hold this button to activate the second layer.' if self.standalone_model else
                            'Activate the second layer while held, or toggle it with each press.'),
@@ -480,17 +484,18 @@ class ActionDialog(QDialog):
         except (OSError, ValueError, RuntimeError) as error:
             self.error.setText(str(error))
 
-    def add_step(self, step):
-        row = self.steps.rowCount()
-        self.steps.insertRow(row)
+    def add_step(self, step, *, row: int | None = None):
+        target = self.steps.rowCount() if row is None else max(0, min(row, self.steps.rowCount()))
+        self.steps.insertRow(target)
         kind = QComboBox()
-        kind.setAccessibleName(f'Step {row + 1} operation')
+        kind.setAccessibleName(f'Step {target + 1} operation')
         kind.addItems(["down", "up", "wait", "relative"])
         kind.setCurrentText(step.kind)
-        self.steps.setCellWidget(row, 0, kind)
+        self.steps.setCellWidget(target, 0, kind)
         text = friendly_key(step.key) if step.key else step.axis
-        self.steps.setItem(row, 1, QTableWidgetItem(text))
-        self.steps.setItem(row, 2, QTableWidgetItem(str(step.milliseconds if step.kind == "wait" else step.value)))
+        self.steps.setItem(target, 1, QTableWidgetItem(text))
+        self.steps.setItem(target, 2, QTableWidgetItem(str(step.milliseconds if step.kind == "wait" else step.value)))
+        return target
 
     def load_steps(self, steps):
         self.steps.setRowCount(0)
@@ -552,8 +557,12 @@ class ActionDialog(QDialog):
             self.steps.removeRow(self.steps.currentRow())
 
     def insert_macro_steps(self, steps):
-        for step in steps:
-            self.add_step(step)
+        current = self.steps.currentRow()
+        pos = (current + 1) if current >= 0 else self.steps.rowCount()
+        for offset, step in enumerate(steps):
+            self.add_step(step, row=pos + offset)
+        if steps:
+            self.steps.selectRow(pos + len(steps) - 1)
         self.error.clear()
 
     def populate_library_menu(self):
@@ -626,7 +635,7 @@ class ActionDialog(QDialog):
                 self.action = Action('keys', keys=tuple(self.shortcut_action.currentData()))
             elif kind == 'ui:text':
                 delay = self.snippet_delay.value()
-                self.action = text_to_macro(self.snippet_text.text(), key_ms=delay, gap_ms=delay)
+                self.action = text_to_macro(self.snippet_text.toPlainText(), key_ms=delay, gap_ms=delay)
             elif kind == 'launch' and self.launch_type.currentData() == 'url':
                 self.action = open_url(self.url.text())
             else:

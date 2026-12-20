@@ -175,7 +175,7 @@ def test_action_dialog_text_snippet_otf_insert_and_library(app, tmp_path):
     dialog = ActionDialog(Action(), {}, control='side_1', macro_library=lib)
     try:
         dialog.kind.setCurrentIndex(dialog.kind.findData('ui:text'))
-        dialog.snippet_text.setText('OK')
+        dialog.snippet_text.setPlainText('OK\n')
         dialog.snippet_delay.setValue(10)
         dialog.save()
         assert dialog.result() == dialog.DialogCode.Accepted

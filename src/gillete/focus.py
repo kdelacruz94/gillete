@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from .engine import Engine
+from .hyprland_ipc import hyprctl as hyprland_query
 from .profiles import Configuration, PreparedConfig, Window, prepare
 
 
@@ -171,16 +172,12 @@ class ProfileCoordinator:
 
 
 async def query_window(signature: str) -> Window:
-    process = await asyncio.create_subprocess_exec("hyprctl", "-i", signature, "-j", "activewindow",
-                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=2)
-    except BaseException:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
-    if process.returncode or len(output) > 1024 * 1024:
+        output = await hyprland_query(signature, "-j", "activewindow", timeout=2.0,
+                                      error_prefix="Hyprland focus query failed")
+    except RuntimeError:
+        raise RuntimeError("Hyprland focus query failed") from None
+    if len(output) > 1024 * 1024:
         raise RuntimeError("Hyprland focus query failed")
     data = json.loads(output)
     if not isinstance(data, dict) or any(not isinstance(data.get(name, ''), str) for name in ('address', 'class', 'title')):
@@ -199,16 +196,12 @@ async def query_window(signature: str) -> Window:
 async def query_windows() -> list[Window]:
     watcher = HyprlandWatcher(None)
     watcher.socket_path()  # Require an unambiguous current desktop session.
-    process = await asyncio.create_subprocess_exec('hyprctl', '-i', watcher.signature, '-j', 'clients',
-                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=3)
-    except BaseException:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
-    if process.returncode or len(output) > 1024 * 1024:
+        output = await hyprland_query(watcher.signature, '-j', 'clients', timeout=3.0,
+                                      error_prefix='Could not list running applications in Hyprland')
+    except RuntimeError:
+        raise RuntimeError('Could not list running applications in Hyprland') from None
+    if len(output) > 1024 * 1024:
         raise RuntimeError('Could not list running applications in Hyprland')
     clients = json.loads(output)
     if not isinstance(clients, list) or len(clients) > 4096:
@@ -230,11 +223,12 @@ async def query_windows() -> list[Window]:
 
 class HyprlandWatcher:
     def __init__(self, coordinator: ProfileCoordinator, runtime: Path | None = None, signature: str | None = None,
-                 *, on_config_reloaded=None):
+                 *, on_config_reloaded=None, on_keymap_event=None):
         self.coordinator = coordinator
         self.runtime = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
         self.signature = signature if signature is not None else os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
         self.on_config_reloaded = on_config_reloaded
+        self.on_keymap_event = on_keymap_event
         self.last_error = ""
 
     def socket_path(self):
@@ -302,8 +296,15 @@ class HyprlandWatcher:
                 line = await reader.readline()
                 if not line:
                     raise ConnectionError('Hyprland event stream disconnected')
-                if line.startswith(b'configreloaded>>') and self.on_config_reloaded is not None:
-                    self.on_config_reloaded()
+                if line.startswith(b'configreloaded>>'):
+                    if self.on_config_reloaded is not None:
+                        self.on_config_reloaded()
+                    if self.on_keymap_event is not None:
+                        self.on_keymap_event()
+                    continue
+                if line.startswith(b'activelayout>>'):
+                    if self.on_keymap_event is not None:
+                        self.on_keymap_event()
                     continue
                 kind = next((k for k in focused if line.startswith(k)), None)
                 moved = False

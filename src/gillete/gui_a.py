@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBo
 
 from . import gui_diagnostics
 from .battery import view as battery_view
+from .device_action_support import issues as device_action_issues
 from .device_images import DeviceImages, downloads_enabled
 from .gui import RELOADED, ActionDialog, settle_rules
 from .gui_a_mouse import MouseTab, OTHER
@@ -388,6 +389,8 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             return False
         before = deepcopy(self.config.profiles[identifier])
         known = {model: set(availability(before, model).issues) for model in models}
+        snaps = {m: (self.hardware.snapshot if getattr(self.hardware.snapshot, 'model', None) == m else None) for m in models}
+        known_dev = {m: set(device_action_issues(before, m, self.stored(m), snaps[m])) for m in models}
         try:
             change(self.config.profiles[identifier])
         except ValueError as error:
@@ -399,6 +402,9 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         for model in models:
             added = [issue for issue in availability(self.config.profiles[identifier], model).issues
                      if issue not in known[model]]
+            added.extend(issue for issue in device_action_issues(
+                self.config.profiles[identifier], model, self.stored(model), snaps[model])
+                         if issue not in known_dev[model])
             if added:
                 self.config.profiles[identifier] = before
                 self.toast.show_message(' '.join(added))
@@ -476,9 +482,21 @@ class LayoutAWindow(TrayMenu, QMainWindow):
             also_other.setAccessibleName(f'Also apply to {MODEL_NAMES[other]}')
             also_other.setToolTip(f'Save this {layer} assignment on both {MODEL_NAMES[model]} and {MODEL_NAMES[other]}')
             other_normal = resolve_action(profile, other, control, stored=self.stored(other))
-            if shifted and other_normal is not None and other_normal.kind == 'hypershift':
-                also_other.setEnabled(False)
-                also_other.setToolTip(f'{NAMES[control]} is the HyperShift trigger on {MODEL_NAMES[other]}.')
+            blocked_by_hs = bool(shifted and other_normal is not None and other_normal.kind == 'hypershift')
+            def sync_also_other(_idx=0):
+                if blocked_by_hs:
+                    also_other.setChecked(False)
+                    also_other.setEnabled(False)
+                    also_other.setToolTip(f'{NAMES[control]} is the HyperShift trigger on {MODEL_NAMES[other]}.')
+                elif other == MODELS[0] and dialog.kind.currentData() == 'device':
+                    also_other.setChecked(False)
+                    also_other.setEnabled(False)
+                    also_other.setToolTip('Native V3 controls are supported only on the Naga V3 Pro.')
+                else:
+                    also_other.setEnabled(True)
+                    also_other.setToolTip(f'Save this {layer} assignment on both {MODEL_NAMES[model]} and {MODEL_NAMES[other]}')
+            dialog.kind.currentIndexChanged.connect(sync_also_other)
+            sync_also_other()
             dialog.also_other = also_other
             dialog.layout().insertWidget(dialog.layout().count() - 1, also_other)
         copy = dialog.findChild(QDialogButtonBox).addButton(f'Copy to {MODEL_NAMES[other]}',
@@ -717,8 +735,18 @@ class LayoutAWindow(TrayMenu, QMainWindow):
         if self.toast.isVisible():
             self.toast.place()
 
+    def has_active_jobs(self) -> bool:
+        if self.hardware.busy or getattr(self.settings_page, 'job', None) is not None:
+            return True
+        for tab in self.mice.values():
+            if any(getattr(card, attr, None) is not None
+                   for card, attr in ((tab.power_card, 'job'), (tab.power_card, 'tuning_job'),
+                                      (tab.extras_card, 'job'))):
+                return True
+        return False
+
     def closeEvent(self, event):
-        if self.hardware.busy:
+        if self.has_active_jobs():
             event.ignore()
             QMessageBox.information(self, 'Mouse operation in progress',
                                     'Wait for the current mouse operation to finish before closing.')

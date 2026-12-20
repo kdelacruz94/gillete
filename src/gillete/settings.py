@@ -163,6 +163,8 @@ class SettingsTransaction:
         self.active_profile, self.mode, self.owner = active_profile, mode, owner
 
     def guard(self):
+        if self.io.product == 0xE7:
+            raise ProtocolError('Wired DPI and polling writes still need hardware validation')
         if self.io.product not in DPI_MAX or not self.serial or self.io.device_serial() != self.serial:
             raise ProtocolError('Settings identity differs from the preview')
         if self.mode not in (0, 3) or self.io.execute(Command(0, 0x84, bytes(2))) != bytes((self.mode, 0)):

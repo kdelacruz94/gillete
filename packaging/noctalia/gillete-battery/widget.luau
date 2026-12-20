@@ -30,7 +30,7 @@ local function render(levels)
 end
 
 function update()
-    noctalia.setUpdateInterval(30000)
+    noctalia.setUpdateInterval(60000)
     if busy then return end
     busy = true
     local started = noctalia.runAsync("gillete battery --json", function(result)

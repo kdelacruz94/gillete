@@ -18,7 +18,7 @@ ALIASES = {"ctrl": "KEY_LEFTCTRL", "control": "KEY_LEFTCTRL", "alt": "KEY_LEFTAL
            "middleclick": "BTN_MIDDLE", "middle click": "BTN_MIDDLE",
            "back": "BTN_SIDE", "mouse4": "BTN_SIDE", "mouse 4": "BTN_SIDE",
            "forward": "BTN_EXTRA", "mouse5": "BTN_EXTRA", "mouse 5": "BTN_EXTRA",
-           "volumeup": "KEY_VOLUMEUP", "volume up": "KEY_VOLUMEUP", "vol+": "KEY_VOLUMEUP",
+           "volumeup": "KEY_VOLUMEUP", "volume up": "KEY_VOLUMEUP",
            "volumedown": "KEY_VOLUMEDOWN", "volume down": "KEY_VOLUMEDOWN", "vol-": "KEY_VOLUMEDOWN",
            "mute": "KEY_MUTE", "mutevolume": "KEY_MUTE", "mute volume": "KEY_MUTE",
            "micmute": "KEY_MICMUTE", "mic mute": "KEY_MICMUTE", "mutemic": "KEY_MICMUTE",

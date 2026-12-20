@@ -15,9 +15,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboB
 from .device_prefs import DevicePreferences, preference_path
 from .gui_a_parts import Choice, ElidedLabel, LayerChoice, card, push, restyle, text
 from .gui_applications import ApplicationPicker
+from .gui_hardware import HardwareJob
 from .gui_profile_transfer import ImportPreview
 from .gui_photo import PhotoStage
 from .gui_rule_preview import RulePreviewDialog
+from .hypershift import resolve_action
 from .mapping_labels import hypershift_line, macro_summary, macro_uses, set_override
 from .mapping_view import MODEL_NAMES
 from .model import Action, ConfigurationError, MODELS, Profile
@@ -839,7 +841,8 @@ class MacrosPage(QWidget):
         for btn in (self.lib_edit, self.lib_rename, self.lib_duplicate, self.lib_delete):
             btn.setEnabled(has_sel)
         self.lib_assign.setEnabled(has_sel and has_button)
-        self.save_assigned_button.setEnabled(0 <= self.table.currentRow() < len(self.uses))
+        row = self.table.currentRow()
+        self.save_assigned_button.setEnabled(0 <= row < len(self.uses) and not self.table.isRowHidden(row))
 
     def refresh_library(self):
         selected = self.selected_library_id()
@@ -958,12 +961,19 @@ class MacrosPage(QWidget):
         shifted = bool(self.layer.currentData())
         if entry is None or control is None or profile_id not in self.window.config.profiles:
             return
+        profile = self.window.config.profiles[profile_id]
+        normal = resolve_action(profile, model, control, stored=self.window.stored(model))
+        if shifted and normal is not None and normal.kind == 'hypershift':
+            QMessageBox.information(self, 'HyperShift button',
+                                    'This button turns on HyperShift, so it does the same on both layers. '
+                                    'Choose the Standard layer or another button.')
+            return
         self.window.change_profile(profile_id, lambda p: set_override(p, model, control, shifted, entry.action),
                                    f'{NAMES[control]} → {entry.name}', models=(model,))
 
     def save_selected_to_library(self):
         row = self.table.currentRow()
-        if not 0 <= row < len(self.uses):
+        if not 0 <= row < len(self.uses) or self.table.isRowHidden(row):
             return
         use = self.uses[row]
         default_name = f'{NAMES[use.control]} macro'
@@ -1018,12 +1028,14 @@ class MacrosPage(QWidget):
                            'No macros assigned yet. Saved macros from all profiles will appear here.')
         self.empty.setVisible(not visible)
         self.table.setVisible(bool(visible))
+        self.update_library_buttons()
 
 
 class SettingsPage(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
+        self.job = None
         inner = QWidget()
         layout = page_layout(inner, 'Settings')
         self.columns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
@@ -1033,14 +1045,19 @@ class SettingsPage(QWidget):
             body.addWidget(panel)
             self.columns.addWidget(section, 1, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(self.columns)
-        cross, cross_body = card('Cross-mouse behavior',
-                                 'Share HyperShift state between both connected Naga mice while the service is running.')
+        cross, cross_body = card('Cross-mouse behavior & notifications',
+                                 'Share HyperShift across both Naga mice and show brief OSD notifications on profile, DPI, HyperShift and low-battery events.')
         self.inter_device_hs = QCheckBox('Inter-Device HyperShift (holding HyperShift on one mouse shifts both mice)')
         self.inter_device_hs.setAccessibleName('Inter-Device HyperShift')
         prefs = DevicePreferences(preference_path(window.store.path))
         self.inter_device_hs.setChecked(prefs.inter_device_hypershift())
         self.inter_device_hs.clicked.connect(self.toggle_inter_device_hs)
         cross_body.addWidget(self.inter_device_hs)
+        self.osd_notifications = QCheckBox('Desktop OSD notifications (profile switch, DPI change, HyperShift toggle and low battery)')
+        self.osd_notifications.setAccessibleName('Desktop OSD notifications')
+        self.osd_notifications.setChecked(prefs.notifications())
+        self.osd_notifications.clicked.connect(self.toggle_notifications)
+        cross_body.addWidget(self.osd_notifications)
         self.cross_note = text(muted=True, small=True, wrap=True)
         cross_body.addWidget(self.cross_note)
         layout.addWidget(cross)
@@ -1050,28 +1067,69 @@ class SettingsPage(QWidget):
         outer.addWidget(scrolled(inner))
 
     def sync_state(self, state):
-        if isinstance(state, dict) and 'inter_device_hypershift' in state:
+        if not isinstance(state, dict) or self.job is not None:
+            return
+        if 'inter_device_hypershift' in state:
             self.inter_device_hs.blockSignals(True)
             self.inter_device_hs.setChecked(bool(state['inter_device_hypershift']))
             self.inter_device_hs.blockSignals(False)
+        if 'notifications' in state:
+            self.osd_notifications.blockSignals(True)
+            self.osd_notifications.setChecked(bool(state['notifications']))
+            self.osd_notifications.blockSignals(False)
 
-    def toggle_inter_device_hs(self, checked: bool):
-        enabled = bool(checked)
+    def _run_pref_toggle(self, command: str, checkbox: QCheckBox, enabled: bool, local_setter):
+        if self.job is not None:
+            checkbox.blockSignals(True)
+            checkbox.setChecked(not enabled)
+            checkbox.blockSignals(False)
+            return
         if self.window.service.last is not None:
-            try:
-                asyncio.run(service_request('inter-device-hypershift', settings={'enabled': enabled},
-                                            config_path=self.window.store.path))
-                self.cross_note.setText('Saved and active in the running service.')
-                return
-            except (OSError, ValueError, RuntimeError) as error:
-                self.cross_note.setText(f'Service error ({error}); saving locally instead.')
+            store_path = self.window.store.path
+            self.job = HardwareJob(
+                lambda: asyncio.run(service_request(command, settings={'enabled': enabled}, config_path=store_path)),
+                self,
+            )
+            def on_ok(result):
+                warning = result.get('warning') if isinstance(result, dict) else ''
+                self.cross_note.setText(warning or 'Saved and active in the running service.')
+            def on_fail(error):
+                checkbox.blockSignals(True)
+                checkbox.setChecked(not enabled)
+                checkbox.blockSignals(False)
+                self.cross_note.setText(f'Could not update running service: {error}')
+            def on_done():
+                if self.job is not None:
+                    self.job.deleteLater()
+                    self.job = None
+                self.inter_device_hs.setEnabled(True)
+                self.osd_notifications.setEnabled(True)
+            self.job.succeeded.connect(on_ok)
+            self.job.failed.connect(on_fail)
+            self.job.finished.connect(on_done)
+            self.inter_device_hs.setEnabled(False)
+            self.osd_notifications.setEnabled(False)
+            self.cross_note.setText('Saving setting…')
+            self.job.start()
+            return
         try:
             prefs = DevicePreferences(preference_path(self.window.store.path))
-            prefs.set_inter_device_hypershift(enabled)
+            local_setter(prefs, enabled)
             prefs.save()
             self.cross_note.setText('Saved locally. Takes effect when the service starts.')
         except (OSError, ValueError) as error:
+            checkbox.blockSignals(True)
+            checkbox.setChecked(not enabled)
+            checkbox.blockSignals(False)
             self.cross_note.setText(f'Could not save preference: {error}')
+
+    def toggle_inter_device_hs(self, checked: bool):
+        self._run_pref_toggle('inter-device-hypershift', self.inter_device_hs, bool(checked),
+                              lambda prefs, val: prefs.set_inter_device_hypershift(val))
+
+    def toggle_notifications(self, checked: bool):
+        self._run_pref_toggle('notifications', self.osd_notifications, bool(checked),
+                              lambda prefs, val: prefs.set_notifications(val))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

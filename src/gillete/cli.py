@@ -46,6 +46,12 @@ def main(argv=None):
     power_poll.add_argument('--hz', required=True, choices=('125', '500', '1000', 'off'),
                             help='Polling rate for this profile, or off to clear')
     power_poll.add_argument('--json', action='store_true', help='Print result as JSON')
+    power_sens = power_sub.add_parser('sensitivity', help='Configure instant per-profile pointer sensitivity percentage')
+    power_sens.add_argument('--model', required=True, choices=('v2', 'v3'))
+    power_sens.add_argument('--profile', required=True, help='Profile ID')
+    power_sens.add_argument('--percent', required=True,
+                            help='Sensitivity percentage (25..300), or off to reset to 100%%')
+    power_sens.add_argument('--json', action='store_true', help='Print result as JSON')
     extras = sub.add_parser('extras', help='Inspect or tune V3 HyperScroll Pro and V2/V3 optical sensor settings')
     extras.add_argument('--model', choices=('v2', 'v3'), help='Target only one mouse model')
     extras.add_argument('--json', action='store_true', help='Print the scroll and sensor report as JSON')
@@ -88,9 +94,11 @@ def main(argv=None):
     daemon = sub.add_parser('daemon', help='Run the user service; startup mouse choices are off by default')
     daemon.add_argument('--trace-controls', action='store_true', help='Expose bounded mouse-control edges in status for an isolated acceptance test')
     control = sub.add_parser('control', help='Control the user service')
-    control.add_argument('action', choices=('status', 'enable', 'disable', 'pin', 'stop-actions', 'shutdown'))
+    control.add_argument('action', choices=('status', 'enable', 'disable', 'pin', 'stop-actions', 'shutdown',
+                                            'inter-device-hypershift', 'notifications'))
     control.add_argument('--model', choices=('v2', 'v3'))
     control.add_argument('--profile', help='Profile ID, or automatic')
+    control.add_argument('--state', choices=('on', 'off'), help='Toggle value for inter-device-hypershift or notifications')
     args = parser.parse_args(argv)
     if args.command == "recover":
         if args.list and (args.product is not None or args.journal is not None):
@@ -131,6 +139,8 @@ def main(argv=None):
                                    ('chroma_color', args.color)):
                     if value is not None:
                         payload[key] = value
+                if args.color is not None and args.effect is None:
+                    raise ValueError('--color requires --effect (e.g. --effect static --color #00ff00)')
                 if not payload:
                     raise ValueError('Choose --preset max-battery or at least one setting to change')
                 info = asyncio.run(request('power-apply', model=model, settings=payload, config_path=cfg))
@@ -151,6 +161,19 @@ def main(argv=None):
                     print(f"{MODEL_NAMES[model]} profile polling: {summary}")
                     if result.get('warning'):
                         print(f"  Warning: {result['warning']}")
+            elif args.power_action == 'sensitivity':
+                model = MODELS[0 if args.model == 'v2' else 1]
+                pct = None if args.percent == 'off' else int(args.percent)
+                result = asyncio.run(request('sensitivity-profile', model=model,
+                                             settings={'profile': args.profile, 'sensitivity': pct}, config_path=cfg))
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    rules = result.get('profile_sensitivity') or {}
+                    summary = ', '.join(f'{k}={v}%' for k, v in sorted(rules.items())) or 'none'
+                    print(f"{MODEL_NAMES[model]} profile sensitivity: {summary}")
+                    if result.get('warning'):
+                        print(f"  Warning: {result['warning']}")
             else:
                 targets = [MODELS[0 if args.model == 'v2' else 1]] if args.model else list(MODELS)
                 results = {}
@@ -163,6 +186,8 @@ def main(argv=None):
                     print(json.dumps(results, indent=2))
                 else:
                     print_power_report(results, MODEL_NAMES)
+                if results and all('error' in info for info in results.values()):
+                    return 1
         elif args.command == 'extras':
             from .mapping_view import MODEL_NAMES
             from .service import request
@@ -200,6 +225,8 @@ def main(argv=None):
                     print(json.dumps(results, indent=2))
                 else:
                     print_extras_report(results, MODEL_NAMES)
+                if results and all('error' in info for info in results.values()):
+                    return 1
         elif args.command == 'daemon':
             import logging
             from .service import Daemon
@@ -209,10 +236,16 @@ def main(argv=None):
             asyncio.run(Daemon(store, trace_controls=args.trace_controls).run())
         elif args.command == 'control':
             from .service import request
-            model = MODELS[0 if args.model == 'v2' else 1] if args.model else None
-            result = asyncio.run(request(args.action, model=model, profile=args.profile,
-                                         config_path=store.path if args.config else None))
-            print(json.dumps(result if args.action == 'status' else result['devices'], indent=2))
+            cfg = store.path if args.config else None
+            if args.action in ('inter-device-hypershift', 'notifications'):
+                if args.state is None:
+                    raise ValueError(f'control {args.action} requires --state on or --state off')
+                result = asyncio.run(request(args.action, settings={'enabled': args.state == 'on'}, config_path=cfg))
+                print(json.dumps(result, indent=2))
+            else:
+                model = MODELS[0 if args.model == 'v2' else 1] if args.model else None
+                result = asyncio.run(request(args.action, model=model, profile=args.profile, config_path=cfg))
+                print(json.dumps(result if args.action == 'status' else result['devices'], indent=2))
         elif args.command == "recover" and args.list:
             list_interrupted()
         elif args.command in {"snapshot", "recover"}:
@@ -287,6 +320,11 @@ def print_power_report(results, model_names):
         if info.get('profile_polling'):
             parts = [f"{k}={v} Hz" for k, v in sorted(info['profile_polling'].items())]
             print(f"  Profile polling:    {', '.join(parts)}")
+        if info.get('profile_sensitivity'):
+            parts = [f"{k}={v}%" for k, v in sorted(info['profile_sensitivity'].items())]
+            print(f"  Profile speed:      {', '.join(parts)}")
+        if info.get('outcome'):
+            print(f"  Outcome:            {info['outcome']}")
         for tip in info.get('recommendations') or ():
             print(f"  Tip: {tip}")
 
@@ -320,6 +358,8 @@ def print_extras_report(results, model_names):
             print(f"  Smart Tracking:     {'on' if info['smart_tracking'] else 'off'}")
         if 'lift_off_distance' in info:
             print(f"  Lift-off distance:  {info['lift_off_distance']['distance']}")
+        if info.get('outcome'):
+            print(f"  Outcome:            {info['outcome']}")
         if info.get('unsupported'):
             print(f"  Unavailable:        {', '.join(sorted(info['unsupported']))}")
 

@@ -22,8 +22,8 @@ from .protocol import Command, ProtocolError
 
 
 WIRELESS_PRODUCTS = (0xB4, 0xE8)
-V3_RGB_REGIONS = (('rgb_scroll_wheel', 1), ('rgb_logo', 4))
-V3_EFFECT_REGIONS = (('chroma_effect_scroll_wheel', 1), ('chroma_effect_logo', 4))
+V3_RGB_REGIONS = (('rgb_scroll_wheel', 1), ('rgb_logo', 4), ('rgb_backlight', 5))
+V3_EFFECT_REGIONS = (('chroma_effect_scroll_wheel', 1), ('chroma_effect_logo', 4), ('chroma_effect_backlight', 5))
 SMART_DIM_BY_NAME = {name: code for code, name in SMART_DIM_MODES.items()}
 SMART_DIM_CHOICES = ('off', 'quarter', 'half', 'disabled')
 CURVE_BY_NAME = {name: code for code, name in DISCHARGE_CURVES.items()}
@@ -40,8 +40,10 @@ POWER_SPECS = {
     'smart_illumination': (7, 0x13, 0x93, bytes((1, 0, 0)), (0xE8,)),
     'rgb_scroll_wheel': (15, 0x04, 0x84, bytes((1, 1, 0)), (0xE8,)),
     'rgb_logo': (15, 0x04, 0x84, bytes((1, 4, 0)), (0xE8,)),
+    'rgb_backlight': (15, 0x04, 0x84, bytes((1, 5, 0)), (0xE8,)),
     'chroma_effect_scroll_wheel': (15, 0x02, 0x82, bytes((1, 1)) + bytes(78), (0xE8,)),
     'chroma_effect_logo': (15, 0x02, 0x82, bytes((1, 4)) + bytes(78), (0xE8,)),
+    'chroma_effect_backlight': (15, 0x02, 0x82, bytes((1, 5)) + bytes(78), (0xE8,)),
 }
 
 
@@ -60,7 +62,8 @@ def encode_low_power_percent(percent: int) -> bytes:
 def encode_brightness_byte(percent: int, label: str = 'Brightness') -> int:
     if type(percent) is not int or not 0 <= percent <= 100:
         raise ProtocolError(f'{label} must be an integer between 0 and 100 percent')
-    return round(percent * 255 / 100)
+    # Exact inverse of decode_chroma_brightness ceil(raw * 100 / 255) for all 0..100.
+    return percent * 255 // 100
 
 
 def encode_smart_illumination(value: str, before: bytes | None = None) -> bytes:
@@ -104,11 +107,28 @@ def encode_chroma_effect(effect: str, color: str | None, *, region: int, profile
     return bytes((profile, region, effect_id, 0, rate, 1, r, g, b))
 
 
-def _trim_effect_bytes(raw: bytes) -> bytes:
+def _effect_signature(raw: bytes) -> tuple:
+    """Compare Chroma effects semantically without false mismatches on firmware-preserved rate/flags."""
     if len(raw) < 6:
-        return raw
-    needed = 6 + raw[5] * 3
-    return raw[:needed] if needed <= len(raw) else raw
+        return (raw,)
+    region, effect_id, num_colors = raw[1], raw[2], raw[5]
+    if effect_id in (0, 3):  # off / spectrum carry no color payload
+        return (region, effect_id)
+    colors = raw[6:6 + num_colors * 3]
+    return (region, effect_id, num_colors, colors)
+
+
+def _fields_match(actual: dict[str, bytes], expected: dict[str, bytes]) -> bool:
+    if set(actual) != set(expected):
+        return False
+    for name, exp in expected.items():
+        got = actual[name]
+        if name.startswith('chroma_effect_'):
+            if _effect_signature(got) != _effect_signature(exp):
+                return False
+        elif got != exp:
+            return False
+    return True
 
 
 def validate_field_bytes(name: str, raw: bytes, product: int):
@@ -242,8 +262,9 @@ class PowerTransaction:
             if name in names:
                 category, _setter, getter, payload, _products = POWER_SPECS[name]
                 raw = self.io._exchange(Command(category, getter, payload))
-                if name.startswith('chroma_effect_'):
-                    raw = _trim_effect_bytes(raw)
+                if name.startswith('chroma_effect_') and len(raw) >= 6:
+                    needed = 6 + raw[5] * 3
+                    raw = raw[:needed] if needed <= len(raw) else raw
                 result[name] = raw
         return result
 
@@ -251,7 +272,7 @@ class PowerTransaction:
         for name, (category, setter, _getter, _payload, _products) in POWER_SPECS.items():
             if name in values and (selected is None or name in selected):
                 self.io._exchange(Command(category, setter, values[name]))
-        if self.read(values) != values:
+        if not _fields_match(self.read(values), values):
             raise ProtocolError('Device power settings readback mismatch')
 
     @contextmanager
@@ -282,7 +303,8 @@ class PowerTransaction:
             self.guard()
             before = self.read(fields)
             after = _target_bytes(draft, self.io.product, before)
-            changed = {name for name in fields if after[name] != before[name]}
+            changed = {name for name in fields
+                       if not _fields_match({name: before[name]}, {name: after[name]})}
             if not changed:
                 return {'status': 'unchanged'}
             for name in changed:

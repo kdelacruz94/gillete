@@ -5,7 +5,6 @@ The configured chord is also bound with every set of absent modifiers added
 the stop. A variant another program already uses is skipped and reported.
 """
 
-import asyncio
 import hashlib
 import json
 import os
@@ -13,6 +12,7 @@ from pathlib import Path
 import shlex
 import sys
 
+from .hyprland_ipc import hyprctl as hyprland_query
 from .onboard import durable_json
 from .stop_shortcut import DEFAULT, StopShortcut
 
@@ -37,18 +37,7 @@ class EmergencyShortcut:
         self.description = 'Gillete emergency stop ' + hashlib.sha256(self.command.encode()).hexdigest()[:16]
 
     async def hyprctl(self, *args):
-        process = await asyncio.create_subprocess_exec('hyprctl', '-i', self.focus.signature, *args,
-                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            out, error = await asyncio.wait_for(process.communicate(), 3)
-        except BaseException:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
-            raise
-        if process.returncode:
-            raise RuntimeError('Emergency shortcut: ' + error.decode(errors='replace').strip())
-        return out.decode()
+        return await hyprland_query(self.focus.signature, *args, timeout=3.0, error_prefix='Emergency shortcut')
 
     async def binds(self):
         bindings = json.loads(await self.hyprctl('-j', 'binds'))

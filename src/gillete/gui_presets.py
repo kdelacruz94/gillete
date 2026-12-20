@@ -221,6 +221,19 @@ _QT_KEY_MAP = {
     Qt.Key.Key_MonBrightnessUp: 'KEY_BRIGHTNESSUP', Qt.Key.Key_MonBrightnessDown: 'KEY_BRIGHTNESSDOWN',
 }
 
+_QT_KEYPAD_MAP = {
+    **{getattr(Qt.Key, f'Key_{d}'): f'KEY_KP{d}' for d in '0123456789'},
+    Qt.Key.Key_Plus: 'KEY_KPPLUS',
+    Qt.Key.Key_Minus: 'KEY_KPMINUS',
+    Qt.Key.Key_Asterisk: 'KEY_KPASTERISK',
+    Qt.Key.Key_Slash: 'KEY_KPSLASH',
+    Qt.Key.Key_Period: 'KEY_KPDOT',
+    Qt.Key.Key_Comma: 'KEY_KPCOMMA',
+    Qt.Key.Key_Equal: 'KEY_KPEQUAL',
+    Qt.Key.Key_Enter: 'KEY_KPENTER',
+    Qt.Key.Key_Return: 'KEY_KPENTER',
+}
+
 _MODIFIER_FLAGS = (
     (Qt.KeyboardModifier.ControlModifier, 'KEY_LEFTCTRL'),
     (Qt.KeyboardModifier.AltModifier, 'KEY_LEFTALT'),
@@ -234,10 +247,13 @@ def qt_event_to_chord(event) -> tuple[str, ...] | None:
     key = event.key()
     if key in _QT_MODIFIER_KEYS:
         return None
-    mapped = _QT_KEY_MAP.get(key)
+    mods = event.modifiers()
+    if mods & Qt.KeyboardModifier.KeypadModifier and key in _QT_KEYPAD_MAP:
+        mapped = _QT_KEYPAD_MAP[key]
+    else:
+        mapped = _QT_KEY_MAP.get(key)
     if mapped is None:
         return None
-    mods = event.modifiers()
     chord = [name for flag, name in _MODIFIER_FLAGS if mods & flag]
     if mapped not in chord:
         chord.append(mapped)
@@ -268,10 +284,19 @@ class KeyCaptureButton(QPushButton):
         if self.isChecked():
             self.setChecked(False)
 
+    def focusNextPrevChild(self, next_child):
+        if self.isChecked():
+            return False
+        return super().focusNextPrevChild(next_child)
+
     def event(self, event):
-        if self.isChecked() and event.type() == QEvent.Type.ShortcutOverride:
-            event.accept()
-            return True
+        if self.isChecked():
+            if event.type() == QEvent.Type.ShortcutOverride:
+                event.accept()
+                return True
+            if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                self.keyPressEvent(event)
+                return True
         return super().event(event)
 
     def keyPressEvent(self, event):

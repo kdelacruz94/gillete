@@ -23,7 +23,7 @@ def test_bar_handles_low_stale_missing_and_unavailable_levels():
     subprocess.run(['lua', '-'], cwd=PLUGIN, check=True, text=True, input=r'''
 local callback, levels, command, children, tooltip
 noctalia = {
-    setUpdateInterval = function(ms) assert(ms == 30000) end,
+    setUpdateInterval = function(ms) assert(ms == 60000) end,
     runAsync = function(cmd, cb) command = cmd callback = cb return true end,
     json = { decode = function() return levels end },
 }

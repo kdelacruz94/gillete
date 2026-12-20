@@ -60,11 +60,13 @@ class FakeHardwareIO:
             (7, 0x93): bytes((1, 1, 2)),                 # smart dim off
             (7, 0x94): bytes((0,)),                      # alkaline curve
             (7, 0x95): bytes((0,)),                      # low power inactive
-            (15, 0x80): bytes((1, 0, 0, 0, 0, 4, 0, 0, 0, 0)) + bytes(70),
+            (15, 0x80): bytes((1, 0, 0, 0, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0)) + bytes(65),
             (15, 0x84, 1): bytes((1, 1, 0)),
             (15, 0x84, 4): bytes((1, 4, 0)),
+            (15, 0x84, 5): bytes((1, 5, 85)),            # 34% side keypad backlight
             (15, 0x82, 1): bytes((1, 1, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
             (15, 0x82, 4): bytes((1, 4, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (15, 0x82, 5): bytes((1, 5, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
             (2, 0xB0): bytes((1, 0)),                    # tactile
             (2, 0x96): bytes((1, 0)),                    # scroll accel off
             (2, 0x97): bytes((1, 0)),                    # Smart-Reel auto off (variable-length reply)
@@ -521,8 +523,8 @@ def test_tier3_gui_widgets_and_side_plate_status(app, tmp_path, monkeypatch):
         assert v2_power.battery_curve.currentData() == 'nimh'
         v2_power.battery_curve.setCurrentIndex(v2_power.battery_curve.findData('lithium'))
         v2_power.apply_current()
-        assert sent[-1] == ('power-apply', {'idle_sleep_seconds': 60, 'low_power_percent': 30,
-                                            'battery_curve': 'lithium'})
+        # Only modified fields are sent.
+        assert sent[-1] == ('power-apply', {'battery_curve': 'lithium'})
 
         v3_power = window.mice[V3].power_card
         v3_sent = []
@@ -530,20 +532,20 @@ def test_tier3_gui_widgets_and_side_plate_status(app, tmp_path, monkeypatch):
         v3_power.show_view({
             'product': 0xE8, 'idle_sleep_seconds': 60, 'low_power_percent': 30,
             'chroma_brightness': {'logo': {'percent': 0}},
+            'led_max_battery_brightness': {'percent': 0},
             'chroma_effects': {'logo': {'effect': 'static', 'colors': ['#336699']}},
             'smart_illumination': {'enabled': True, 'mode': 'off'},
         })
-        # Default 'Keep current' omits chroma_effect so power saves never overwrite RGB effects unintentionally.
+        # Default 'Keep current' omits chroma_effect and unchanged fields send nothing.
         assert v3_power.chroma_effect.currentData() is None
         assert v3_power.chroma_color.text() == '#336699'
         v3_power.apply_current()
-        assert 'chroma_effect' not in v3_sent[-1][1]
-        # Selecting an effect sends both effect and hex color.
+        assert v3_sent == []
+        # Selecting an effect sends only the effect and hex color without touching sleep/RGB brightness.
         v3_power.chroma_effect.setCurrentIndex(v3_power.chroma_effect.findData('breathing'))
         v3_power.chroma_color.setText('#ff8800')
         v3_power.apply_current()
-        assert v3_sent[-1][1]['chroma_effect'] == 'breathing'
-        assert v3_sent[-1][1]['chroma_color'] == '#ff8800'
+        assert v3_sent[-1] == ('power-apply', {'chroma_effect': 'breathing', 'chroma_color': '#ff8800'})
 
         # 4. HardwareExtrasCard V3 wireless, V3 wired read-only, and sleeping guard.
         v3_extras = window.mice[V3].extras_card
@@ -556,7 +558,7 @@ def test_tier3_gui_widgets_and_side_plate_status(app, tmp_path, monkeypatch):
             'scroll_acceleration': False,
             'scroll_browsing_mode': True,
             'smart_tracking': True,
-            'lift_off_distance': {'type': 1, 'stage': 2, 'distance': 'medium'},
+            'lift_off_distance': {'mode': 1, 'height': 1, 'asymmetric': False, 'distance': 'medium'},
         })
         assert v3_extras.apply_button.isEnabled()
         assert v3_extras.scroll_stage.currentData() == 'distinct'
@@ -565,10 +567,6 @@ def test_tier3_gui_widgets_and_side_plate_status(app, tmp_path, monkeypatch):
         v3_extras.apply_current()
         assert ex_sent[-1] == ('extras-apply', {
             'wheel_mode': 'smart_reel',
-            'scroll_stage': 'distinct',
-            'scroll_acceleration': False,
-            'scroll_browsing_mode': True,
-            'smart_tracking': True,
             'lift_off_distance': 'low',
         })
 

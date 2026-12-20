@@ -351,7 +351,8 @@ def is_double_click(action: Action) -> bool:
 
 def validate_url(url: str) -> str:
     text = url.strip() if isinstance(url, str) else ""
-    if (not text or len(text) > 4096 or any(c.isspace() or ord(c) < 32 for c in text)
+    if (not text or len(text) > 4096
+            or any(c.isspace() or ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in text)
             or not text.startswith(("http://", "https://"))):
         raise ConfigurationError("Enter a valid http:// or https:// URL")
     rest = text.split("://", 1)[1]

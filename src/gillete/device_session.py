@@ -30,7 +30,7 @@ from .model import MODELS
 from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
 from .profile_activation import reachable_profiles
 from .profiles import PreparedConfig
-from .reports import decode, decode_wired, notification_kind, side_plate_notice
+from .reports import SIDE_PLATES, decode, decode_wired, notification_kind, side_plate_notice
 from .runtime import Router, UInputOutput
 from .stored_actions import from_snapshot, unresolved
 
@@ -208,6 +208,8 @@ class DeviceSession:
         self.io_lock = asyncio.Lock()
         self.battery = battery.Battery()
         self.battery_activity = asyncio.Event()
+        self.held_activity = asyncio.Event()
+        self.keymap_wake = None
         self.cached_inspection = False
         self.fds, self.evdev = {}, []
         self.output = self.io = self.lease = None
@@ -236,6 +238,9 @@ class DeviceSession:
         self.sensitivity_target = None
         self.external_shifted = None
         self.on_hold_changed = None
+        self.on_shift_toggled = None
+        self.on_profile_notified = None
+        self.on_battery_recorded = None
         self.current_polling = None
         self.last_polling_write_at = 0.0
         self.polling_changed = asyncio.Event()
@@ -279,7 +284,10 @@ class DeviceSession:
         raw = getattr(snapshot, 'metadata', {}).get('battery')
         if raw:
             try:
-                self.battery.record(battery.percentage(bytes.fromhex(raw)), time.monotonic())
+                pct = battery.percentage(bytes.fromhex(raw))
+                self.battery.record(pct, time.monotonic())
+                if self.on_battery_recorded is not None:
+                    self.on_battery_recorded(pct)
             except ValueError:
                 pass
         if cache is not None and self.hardware is None:
@@ -566,6 +574,10 @@ class DeviceSession:
             else:
                 if attempts > 1:
                     logger.info('%s: mouse answered again after waking (%d checks)', self.device.model, attempts)
+                if self.polling_target is not None:
+                    self.polling_changed.set()
+                if self.keymap_wake is not None:
+                    self.keymap_wake.set()
                 return
             retry_delay = min(WAKE_RETRY_MAX_SECONDS, WAKE_RETRY_SECONDS * 2 ** min(attempts - 1, 3))
             await asyncio.sleep(retry_delay)
@@ -675,23 +687,44 @@ class DeviceSession:
                     self.pins.add(admitted)
                     admitted.add_done_callback(self.pins.discard)
             else:
-                result = await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target,
-                                                  generation=generation)
+                try:
+                    result = await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target,
+                                                      generation=generation)
+                except Exception as error:
+                    if (retryable_session_error(error)
+                            or str(error).startswith(('Setting recovery required', 'Settings recovery required',
+                                                      'Power settings recovery required', 'Scroll/sensor recovery required'))):
+                        raise
+                    self.action_error = 'Mouse command failed: ' + (str(error) or type(error).__name__)
+                    logger.warning('%s: %s(%s) failed: %s', self.device.model, kind, target, error)
+                    continue
                 if kind == 'dpi' and result is not None and self.dpi_changed is not None:
                     self.dpi_changed(tuple(result))
 
     async def watch_keymap(self):
         try:
-            await self.output.keymap.watch()
+            watch = self.output.keymap.watch
+            if self.keymap_wake is not None:
+                try:
+                    await watch(wake=self.keymap_wake, sleeping=lambda: self.sleeping)
+                    return
+                except TypeError:
+                    pass  # Custom test stub with zero-arg watch().
+            await watch()
         except Exception as error:
             self.keymap_error = error
             raise
 
     async def watch_held_input(self):
         # Link-down notices cancel held controls and macros at once with no
-        # radio traffic. Only probe when a hold or macro stays active with no
-        # fresh mouse input for HELD_CHECK_SECONDS.
-        while True:
+        # radio traffic. Only run the 15 s check while a hold or macro is active;
+        # idle sessions sleep on held_activity with zero periodic wakeups.
+        while not self.stop_requested.is_set():
+            if not (self.engine.pressed or self.engine.macros.jobs):
+                self.held_activity.clear()
+                await self.held_activity.wait()
+                if self.stop_requested.is_set():
+                    return
             await asyncio.sleep(HELD_CHECK_SECONDS)
             if (not self.sleeping and not self.waking
                     and (self.engine.pressed or self.engine.macros.jobs)
@@ -705,6 +738,7 @@ class DeviceSession:
         # A fresh receiver inspection already tried, even if it failed.
         wired = self.device.product_id == 0xE7
         delay = 0 if wired or self.cached_inspection else battery.refresh_interval(self.battery.percent, wired=wired)
+        miss_streak = 0
         while True:
             if delay:
                 await asyncio.sleep(delay)
@@ -718,7 +752,15 @@ class DeviceSession:
                 continue
             percent = await self.hardware_call(battery.read_percent, self.io)
             self.battery.record(percent, time.monotonic())
-            delay = battery.refresh_interval(self.battery.percent, wired=wired)
+            if percent is not None:
+                miss_streak = 0
+                if self.on_battery_recorded is not None:
+                    self.on_battery_recorded(percent)
+                delay = battery.refresh_interval(self.battery.percent, wired=wired)
+            else:
+                miss_streak += 1
+                base = battery.refresh_interval(self.battery.percent, wired=wired)
+                delay = min(base, 60 if miss_streak == 1 else 300 if miss_streak == 2 else base)
 
     async def restore_dpi(self, controls):
         """Put back the DPI Gillete last set (see the daemon's device preferences).
@@ -746,8 +788,10 @@ class DeviceSession:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
         return await self.hardware_call(self.controls.read_settings)
 
-    def notify_polling_change(self, _profile_id=None):
+    def notify_polling_change(self, profile_id=None):
         self.polling_changed.set()
+        if self.ready and profile_id is not None and self.on_profile_notified is not None:
+            self.on_profile_notified(profile_id)
 
     def seed_current_polling(self):
         raw = getattr(self.snapshot, 'settings', {}).get('polling')
@@ -843,6 +887,10 @@ class DeviceSession:
         result = await self.hardware_call(read_power, self.io)
         if isinstance(result.get('polling_hz'), int):
             self.current_polling = result['polling_hz']
+        if isinstance(result.get('battery_percent'), int):
+            self.battery.record(result['battery_percent'], time.monotonic())
+            if self.on_battery_recorded is not None:
+                self.on_battery_recorded(result['battery_percent'])
         return result
 
     async def apply_power(self, draft, *, polling=None):
@@ -855,6 +903,8 @@ class DeviceSession:
             self.current_polling = polling
             if wrote:
                 self.last_polling_write_at = time.monotonic()
+                if isinstance(outcome, dict) and outcome.get('status') == 'unchanged':
+                    outcome = {'status': 'applied-readback-verified'}
         return outcome
 
     async def read_extras(self):
@@ -896,6 +946,8 @@ class DeviceSession:
             self.engine.macros.on_error = self.macro_failed
             self.engine.on_hold_changed = self.on_hold_changed
             self.engine.on_profile_changed = self.notify_polling_change
+            self.engine.on_shift_toggled = self.on_shift_toggled
+            self.engine.on_held_activity = self.held_activity.set
             self.seed_current_polling()
             self.preflight = self.coordinator.prepared
             self.validate_profiles(self.preflight)
@@ -942,6 +994,15 @@ class DeviceSession:
                 return
             for fd in self.fds:
                 loop.add_reader(fd, self.read_ready, fd)
+            if self.device.product_id == 0xE8 and hasattr(self.io, '_exchange'):
+                try:
+                    plate_raw = await self.hardware_call(self.io._exchange, Command(0, 0xB9, bytes(1)))
+                    if isinstance(plate_raw, bytes) and len(plate_raw) == 1 and plate_raw[0] in SIDE_PLATES:
+                        self.side_plate = SIDE_PLATES[plate_raw[0]]
+                except DeviceUnavailable:
+                    raise
+                except (OSError, ProtocolError):
+                    pass
             self.ready = True
             tasks = [asyncio.create_task(self.process_frames(router)),
                      asyncio.create_task(self.process_controls(controls)),

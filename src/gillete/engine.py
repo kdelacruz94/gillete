@@ -44,6 +44,8 @@ class Engine:
         self.otf_holders: set[str] = set()
         self.on_hold_changed: Callable[[], None] | None = None
         self.on_profile_changed: Callable[[str], None] | None = None
+        self.on_shift_toggled: Callable[[bool], None] | None = None
+        self.on_held_activity: Callable[[], None] | None = None
         self.shift_latched = False
         self.generation = 0
         self.instance = f"device:{id(self)}"
@@ -101,6 +103,8 @@ class Engine:
         preserve_pointer = (self.profile.resolve(self.model, control, shifted).kind == 'passthrough'
                             and action.kind == 'keys' and action.keys == (native_pointer.get(control),))
         self.pressed[control] = Press(action, owner, preserve_pointer)
+        if self.on_held_activity is not None:
+            self.on_held_activity()
         if action.kind == "keys":
             for key in action.keys:
                 self.ledger.down(owner, key_code(key))
@@ -133,6 +137,8 @@ class Engine:
         elif action.kind == "hypershift":
             if action.playback == "toggle":
                 self.shift_latched = not self.shift_latched
+                if self.on_shift_toggled is not None:
+                    self.on_shift_toggled(self.shift_latched)
             else:
                 self.shift_holders.add(control)
                 if len(self.shift_holders) == 1 and self.on_hold_changed:

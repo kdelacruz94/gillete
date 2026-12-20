@@ -5,6 +5,7 @@ Journals stay where they are. Only files the service marks with
 written before the marker existed are kept. The scan is read-only.
 """
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,37 @@ def prune(directory, kind, keep=KEEP, finished_now=None):
             removed.append(path)
         except FileNotFoundError:
             pass
+        _unlink_lock(path.with_suffix('.lock'))
+    _prune_orphan_locks(directory)
     return removed
+
+
+def _unlink_lock(lock_path: Path):
+    """Unlink a finished/orphaned .lock file only if no process currently holds it."""
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    except OSError:
+        return
+    else:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _prune_orphan_locks(directory):
+    """Remove leftover transaction .lock files whose matching .json journal is gone."""
+    for lock_path in _paths(directory, '*.lock'):
+        if not lock_path.with_suffix('.json').exists():
+            _unlink_lock(lock_path)
 
 
 def _entry(path, document, step):

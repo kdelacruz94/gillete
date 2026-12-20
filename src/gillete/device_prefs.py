@@ -68,7 +68,7 @@ class DevicePreferences:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.entries = None
-        self.options = {'inter_device_hypershift': False}
+        self.options = {'inter_device_hypershift': False, 'notifications': True}
 
     def read_document(self):
         try:
@@ -92,11 +92,13 @@ class DevicePreferences:
         if self.entries is not None:
             return self.entries
         self.entries = {model: default_entry() for model in MODELS}
-        self.options = {'inter_device_hypershift': False}
+        self.options = {'inter_device_hypershift': False, 'notifications': True}
         try:
             mice, options = self.read_document()
             if type(options.get('inter_device_hypershift')) is bool:
                 self.options['inter_device_hypershift'] = options['inter_device_hypershift']
+            if type(options.get('notifications')) is bool:
+                self.options['notifications'] = options['notifications']
             for model, entry in mice.items():
                 if model not in MODELS or not isinstance(entry, dict):
                     continue
@@ -172,6 +174,18 @@ class DevicePreferences:
         self.options['inter_device_hypershift'] = target
         return True
 
+    def notifications(self) -> bool:
+        self.load()
+        return bool(self.options.get('notifications', True))
+
+    def set_notifications(self, enabled: bool) -> bool:
+        self.load()
+        target = bool(enabled)
+        if self.options.get('notifications', True) == target:
+            return False
+        self.options['notifications'] = target
+        return True
+
     def restore_target(self, model):
         """The DPI to set when this mouse's session starts, or None."""
         entry = self.load()[model]
@@ -201,8 +215,13 @@ class DevicePreferences:
                                 **({'profile_sensitivity': dict(sorted(entry['profile_sensitivity'].items()))}
                                    if entry['profile_sensitivity'] else {})}
                         for model, entry in self.load().items()}}
+        opts = {}
         if self.options.get('inter_device_hypershift'):
-            doc['options'] = {'inter_device_hypershift': True}
+            opts['inter_device_hypershift'] = True
+        if not self.options.get('notifications', True):
+            opts['notifications'] = False
+        if opts:
+            doc['options'] = opts
         return doc
 
     def save(self, document=None, *, writer=durable_json):

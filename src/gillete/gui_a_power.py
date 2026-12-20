@@ -7,7 +7,8 @@ PowerTransaction.
 
 import asyncio
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QColorDialog, QComboBox, QHBoxLayout, QLineEdit, QSpinBox, QVBoxLayout, QWidget
 
 from .device_prefs import DevicePreferences, preference_path
 from .gui_a_parts import card, push, restyle, text
@@ -16,8 +17,8 @@ from .model import MODELS
 from .service import request
 
 
-SMART_DIM_ITEMS = (('Off (dim to off)', 'off'), ('Quarter (25%)', 'quarter'),
-                   ('Half (50%)', 'half'), ('Disabled', 'disabled'))
+SMART_DIM_ITEMS = (('Turn LEDs off when idle', 'off'), ('Dim to 25% when idle', 'quarter'),
+                   ('Dim to 50% when idle', 'half'), ('Never dim (disabled)', 'disabled'))
 BATTERY_CURVE_ITEMS = (('Alkaline', 'alkaline'), ('NiMH rechargeable', 'nimh'), ('Lithium', 'lithium'))
 CHROMA_EFFECT_ITEMS = (('Keep current', None), ('Off', 'off'), ('Static', 'static'),
                        ('Breathing', 'breathing'), ('Spectrum cycling', 'spectrum'),
@@ -27,19 +28,23 @@ POLLING_CHOICES = (('Default (unchanged)', None), ('125 Hz (max battery)', 125),
 
 
 class PowerCard:
-    """Idle sleep timeout, low-power threshold, and V3 RGB brightness."""
+    """Idle sleep timeout, low-power threshold, V2 battery curve, and V3 RGB lighting."""
 
     def __init__(self, tab):
         self.tab, self.model = tab, tab.model
         self.is_v3 = self.model == MODELS[1]
         self.view = None
+        self.baseline: dict = {}
         self.job = None
+        self.tuning_job = None
+        self._prefs_cache_token = None
+        self._prefs_cache: DevicePreferences | None = None
         self.frame, layout = card('Battery & power saving')
         layout.setSpacing(12)
         self.summary = text(wrap=True)
         layout.addWidget(self.summary)
         self.tip = text('Read or tune hardware sleep timeout, low-power threshold'
-                        + (' and RGB brightness.' if self.is_v3 else '.')
+                        + (' and RGB lighting.' if self.is_v3 else ' and battery type.')
                         + ' Changes are journaled and readback-verified; sleeping mice are never woken.',
                         muted=True, small=True, wrap=True)
         layout.addWidget(self.tip)
@@ -64,9 +69,11 @@ class PowerCard:
         controls.addWidget(self.low_power)
         self.battery_curve = None
         self.rgb_spin = None
+        self.led_max_spin = None
         self.smart_dim = None
         self.chroma_effect = None
         self.chroma_color = None
+        self.color_pick_button = None
         if not self.is_v3:
             controls.addWidget(text('Battery type'))
             self.battery_curve = QComboBox()
@@ -81,18 +88,24 @@ class PowerCard:
             self.rgb_spin.setSingleStep(10)
             self.rgb_spin.setAccessibleName('V3 Pro RGB brightness percentage')
             controls.addWidget(self.rgb_spin)
-            controls.addWidget(text('Smart dim'))
-            self.smart_dim = QComboBox()
-            for label, value in SMART_DIM_ITEMS:
-                self.smart_dim.addItem(label, value)
-            self.smart_dim.setAccessibleName('V3 Pro smart illumination dimming')
-            controls.addWidget(self.smart_dim)
+            controls.addWidget(text('Max on battery (%)'))
+            self.led_max_spin = QSpinBox()
+            self.led_max_spin.setRange(0, 100)
+            self.led_max_spin.setSingleStep(10)
+            self.led_max_spin.setAccessibleName('V3 Pro max LED brightness on battery percentage')
+            controls.addWidget(self.led_max_spin)
         controls.addStretch(1)
         controls_outer.addLayout(controls)
         if self.is_v3:
             effect_row = QHBoxLayout()
             effect_row.setContentsMargins(0, 0, 0, 0)
             effect_row.setSpacing(10)
+            effect_row.addWidget(text('Smart dim'))
+            self.smart_dim = QComboBox()
+            for label, value in SMART_DIM_ITEMS:
+                self.smart_dim.addItem(label, value)
+            self.smart_dim.setAccessibleName('V3 Pro smart illumination dimming')
+            effect_row.addWidget(self.smart_dim)
             effect_row.addWidget(text('RGB effect'))
             self.chroma_effect = QComboBox()
             for label, value in CHROMA_EFFECT_ITEMS:
@@ -103,10 +116,13 @@ class PowerCard:
             effect_row.addWidget(text('Color'))
             self.chroma_color = QLineEdit('#00ff00')
             self.chroma_color.setMaxLength(7)
-            self.chroma_color.setFixedWidth(90)
+            self.chroma_color.setFixedWidth(84)
             self.chroma_color.setPlaceholderText('#00ff00')
             self.chroma_color.setAccessibleName('V3 Pro RGB effect hex color')
             effect_row.addWidget(self.chroma_color)
+            self.color_pick_button = push('Pick…', self.pick_chroma_color, small=True)
+            self.color_pick_button.setAccessibleName('Choose RGB color')
+            effect_row.addWidget(self.color_pick_button)
             effect_row.addStretch(1)
             controls_outer.addLayout(effect_row)
         layout.addWidget(self.controls_box)
@@ -160,6 +176,15 @@ class PowerCard:
         self.sync_profiles()
         self.show_view(None)
 
+    def pick_chroma_color(self):
+        if self.chroma_color is None:
+            return
+        initial = QColor(self.chroma_color.text().strip() or '#00ff00')
+        chosen = QColorDialog.getColor(initial if initial.isValid() else QColor('#00ff00'),
+                                       self.frame, 'Choose RGB color')
+        if chosen.isValid():
+            self.chroma_color.setText(chosen.name())
+
     def sleeping(self):
         status = self.tab.window.service.last
         state = status['devices'][self.model] if status else None
@@ -169,6 +194,14 @@ class PowerCard:
         status = self.tab.window.service.last
         state = status['devices'][self.model] if status else None
         return bool(state and state.get('active') and not state.get('sleeping'))
+
+    def is_wired_v3(self):
+        if self.view is not None and self.view.get('product') == 0xE7:
+            return True
+        status = self.tab.window.service.last
+        state = status['devices'][self.model] if status else None
+        transport = state.get('transport') if isinstance(state, dict) else None
+        return isinstance(transport, dict) and transport.get('product') == 0xE7
 
     def status_changed(self):
         self.sync_profiles()
@@ -183,8 +216,20 @@ class PowerCard:
                 self.update_idle_summary()
             self.set_enabled(self.job is None)
 
-    def _preferences(self) -> DevicePreferences:
-        return DevicePreferences(preference_path(self.tab.window.store.path))
+    def _preferences(self, *, force: bool = False) -> DevicePreferences:
+        path = preference_path(self.tab.window.store.path)
+        try:
+            st = path.stat()
+            token = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            token = 'missing'
+        if not force and self._prefs_cache is not None and self._prefs_cache_token == token:
+            return self._prefs_cache
+        prefs = DevicePreferences(path)
+        prefs.load()
+        self._prefs_cache = prefs
+        self._prefs_cache_token = token
+        return prefs
 
     def sync_profiles(self):
         profiles = self.tab.window.config.profiles
@@ -232,39 +277,61 @@ class PowerCard:
 
     def apply_profile_tuning(self):
         pid = self.profile_picker.currentData()
-        if not pid:
+        if not pid or self.tuning_job is not None:
             return
         hz = self.profile_polling_box.currentData()
         pct = self.profile_sensitivity_spin.value()
         sens_value = None if pct == 100 else pct
         store = self.tab.window.store
         if self.tab.window.service.last is not None:
-            try:
-                asyncio.run(request('polling-profile', model=self.model,
-                                    settings={'profile': pid, 'polling': hz}, config_path=store.path))
-                asyncio.run(request('sensitivity-profile', model=self.model,
-                                    settings={'profile': pid, 'sensitivity': sens_value}, config_path=store.path))
-                self.message.setText('')
-                self.update_profile_summary()
-                return
-            except (OSError, ValueError, RuntimeError) as error:
-                self.message.setText(f'Service error ({error}); saving locally instead.')
+            model = self.model
+            def run_rpc():
+                async def both():
+                    await request('polling-profile', model=model,
+                                  settings={'profile': pid, 'polling': hz}, config_path=store.path)
+                    return await request('sensitivity-profile', model=model,
+                                         settings={'profile': pid, 'sensitivity': sens_value}, config_path=store.path)
+                return asyncio.run(both())
+            self.tuning_job = HardwareJob(run_rpc, self.frame)
+            self.tuning_job.succeeded.connect(self._tuning_saved)
+            self.tuning_job.failed.connect(self._tuning_failed)
+            self.tuning_job.finished.connect(self._tuning_finished)
+            self.profile_apply_button.setEnabled(False)
+            self.message.setText('Saving profile tuning…')
+            self.tuning_job.start()
+            return
         try:
-            prefs = self._preferences()
+            prefs = self._preferences(force=True)
             prefs.set_profile_polling(self.model, pid, hz)
             prefs.set_profile_sensitivity(self.model, pid, sens_value)
             prefs.save()
+            self._prefs_cache_token = None
             self.message.setText('')
             self.update_profile_summary()
         except (OSError, ValueError) as error:
             self.message.setText(str(error))
+
+    def _tuning_saved(self, result):
+        self._prefs_cache_token = None
+        warning = result.get('warning') if isinstance(result, dict) else ''
+        self.message.setText(warning or '')
+        self.update_profile_summary()
+
+    def _tuning_failed(self, error):
+        self.message.setText(f'Could not save profile tuning: {error}')
+
+    def _tuning_finished(self):
+        if self.tuning_job is not None:
+            self.tuning_job.deleteLater()
+            self.tuning_job = None
+        self.profile_apply_button.setEnabled(True)
 
     def update_idle_summary(self):
         if self.sleeping():
             self.summary.setText('This mouse is asleep. Move it to wake it before reading or changing power settings.')
         elif self.connected():
             self.summary.setText('Click Read power settings to inspect sleep timeout, low-power mode'
-                                 + (' and RGB brightness.' if self.is_v3 else '.'))
+                                 + (' and RGB lighting.' if self.is_v3 else ' and battery type.'))
         else:
             self.summary.setText('Enable software control on Status to inspect or tune hardware power settings.')
 
@@ -289,24 +356,40 @@ class PowerCard:
         self.send('power-read')
 
     def apply_current(self):
-        if not self.connected() or self.view is None:
+        if not self.connected() or self.view is None or self.is_wired_v3():
             return
-        payload = {'idle_sleep_seconds': self.sleep_min.value() * 60,
-                   'low_power_percent': self.low_power.value()}
-        if not self.is_v3 and self.battery_curve is not None:
-            payload['battery_curve'] = self.battery_curve.currentData()
-        if self.is_v3 and self.rgb_spin is not None and self.smart_dim is not None:
-            payload['rgb_brightness'] = self.rgb_spin.value()
-            payload['led_max_battery_brightness'] = self.rgb_spin.value()
-            payload['smart_illumination'] = self.smart_dim.currentData()
+        payload = {}
+        if 'idle_sleep_seconds' in self.baseline:
+            minutes = self.sleep_min.value()
+            if minutes != self.baseline['idle_sleep_seconds']:
+                payload['idle_sleep_seconds'] = minutes * 60
+        if 'low_power_percent' in self.baseline:
+            if self.low_power.value() != self.baseline['low_power_percent']:
+                payload['low_power_percent'] = self.low_power.value()
+        if not self.is_v3 and self.battery_curve is not None and 'battery_curve' in self.baseline:
+            if self.battery_curve.currentData() != self.baseline['battery_curve']:
+                payload['battery_curve'] = self.battery_curve.currentData()
+        if self.is_v3:
+            if self.rgb_spin is not None and 'rgb_brightness' in self.baseline:
+                if self.rgb_spin.value() != self.baseline['rgb_brightness']:
+                    payload['rgb_brightness'] = self.rgb_spin.value()
+            if self.led_max_spin is not None and 'led_max_battery_brightness' in self.baseline:
+                if self.led_max_spin.value() != self.baseline['led_max_battery_brightness']:
+                    payload['led_max_battery_brightness'] = self.led_max_spin.value()
+            if self.smart_dim is not None and 'smart_illumination' in self.baseline:
+                if self.smart_dim.currentData() != self.baseline['smart_illumination']:
+                    payload['smart_illumination'] = self.smart_dim.currentData()
             if self.chroma_effect is not None and self.chroma_effect.currentData() is not None:
                 payload['chroma_effect'] = self.chroma_effect.currentData()
                 if self.chroma_color is not None and self.chroma_effect.currentData() in ('static', 'breathing', 'reactive'):
                     payload['chroma_color'] = self.chroma_color.text().strip() or '#00ff00'
+        if not payload:
+            self.message.setText('No power settings changed.')
+            return
         self.send('power-apply', payload, 'Saving hardware power settings…')
 
     def apply_max_battery(self):
-        if not self.connected():
+        if not self.connected() or self.is_wired_v3():
             return
         self.send('power-apply', {'preset': 'max-battery'}, 'Applying max-battery preset…')
 
@@ -324,20 +407,32 @@ class PowerCard:
 
     def set_enabled(self, enabled):
         connected = self.connected()
-        writable = enabled and connected and self.view is not None and self.view.get('product') != 0xE7
+        wired = self.is_wired_v3()
+        writable = enabled and connected and self.view is not None and not wired
         self.read_button.setEnabled(enabled and connected)
-        self.preset_button.setEnabled(enabled and connected)
+        self.preset_button.setEnabled(enabled and connected and not wired)
         self.apply_button.setEnabled(writable)
-        for widget in (self.sleep_min, self.low_power, self.battery_curve,
-                       self.rgb_spin, self.smart_dim, self.chroma_effect):
+        for key, widget in (
+                ('idle_sleep_seconds', self.sleep_min),
+                ('low_power_percent', self.low_power),
+                ('battery_curve', self.battery_curve),
+                ('rgb_brightness', self.rgb_spin),
+                ('led_max_battery_brightness', self.led_max_spin),
+                ('smart_illumination', self.smart_dim)):
             if widget is not None:
-                widget.setEnabled(writable)
-        if self.chroma_color is not None and self.chroma_effect is not None:
-            self.chroma_color.setEnabled(
-                writable and self.chroma_effect.currentData() in ('static', 'breathing', 'reactive'))
+                widget.setEnabled(writable and key in self.baseline)
+        if self.chroma_effect is not None:
+            self.chroma_effect.setEnabled(writable)
+        color_on = bool(writable and self.chroma_effect is not None
+                        and self.chroma_effect.currentData() in ('static', 'breathing', 'reactive'))
+        if self.chroma_color is not None:
+            self.chroma_color.setEnabled(color_on)
+        if self.color_pick_button is not None:
+            self.color_pick_button.setEnabled(color_on)
 
     def show_view(self, view):
         self.view = view
+        self.baseline = {}
         restyle(self.summary, metric=view is not None)
         self.controls_box.setVisible(view is not None)
         if view is None:
@@ -349,10 +444,14 @@ class PowerCard:
         polling = view.get('polling_hz')
         parts = []
         if isinstance(sleep_s, int):
-            self.sleep_min.setValue(max(1, min(15, round(sleep_s / 60))))
-            parts.append(f'sleep {sleep_s // 60} min')
+            mins = max(1, min(15, round(sleep_s / 60)))
+            self.sleep_min.setValue(mins)
+            self.baseline['idle_sleep_seconds'] = mins
+            parts.append(f'sleep {sleep_s // 60} min' if sleep_s % 60 == 0 else f'sleep {sleep_s} s')
         if isinstance(low_pct, int):
-            self.low_power.setValue(max(5, min(100, low_pct)))
+            clamped_low = max(5, min(100, low_pct))
+            self.low_power.setValue(clamped_low)
+            self.baseline['low_power_percent'] = clamped_low
             parts.append(f'low-power {low_pct}%')
         if isinstance(polling, int):
             parts.append(f'{polling} Hz')
@@ -361,13 +460,20 @@ class PowerCard:
             idx = self.battery_curve.findData(curve)
             if idx >= 0:
                 self.battery_curve.setCurrentIndex(idx)
+                self.baseline['battery_curve'] = curve
                 parts.append(f'battery {curve}')
         if self.is_v3:
             rgb = view.get('chroma_brightness') or {}
             levels = [info['percent'] for info in rgb.values() if isinstance(info, dict) and 'percent' in info]
             if levels and self.rgb_spin is not None:
-                self.rgb_spin.setValue(max(levels))
-                parts.append(f'RGB {max(levels)}%')
+                lvl = max(levels)
+                self.rgb_spin.setValue(lvl)
+                self.baseline['rgb_brightness'] = lvl
+                parts.append(f'RGB {lvl}%')
+            led_max = view.get('led_max_battery_brightness')
+            if isinstance(led_max, dict) and isinstance(led_max.get('percent'), int) and self.led_max_spin is not None:
+                self.led_max_spin.setValue(led_max['percent'])
+                self.baseline['led_max_battery_brightness'] = led_max['percent']
             effects = view.get('chroma_effects') or {}
             first_effect = next((info for info in effects.values() if isinstance(info, dict) and info.get('effect')), None)
             if first_effect is not None:
@@ -383,6 +489,9 @@ class PowerCard:
                 idx = self.smart_dim.findData(key)
                 if idx >= 0:
                     self.smart_dim.setCurrentIndex(idx)
+                    self.baseline['smart_illumination'] = key
+        if self.is_wired_v3():
+            parts.append('read-only on USB cable')
         overrides = view.get('profile_polling') or {}
         if overrides:
             parts.append('profile polling: ' + ', '.join(f'{k}={v} Hz' for k, v in sorted(overrides.items())))

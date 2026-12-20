@@ -6,8 +6,11 @@ and older Gillete builds remain fully compatible.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,6 +22,7 @@ FILE_NAME = 'macros.json'
 VERSION = 1
 MAX_BYTES = 2 * 1024 * 1024
 MAX_MACROS = 500
+MAX_NAME_LEN = 256
 
 
 def library_path(profile_path: Path) -> Path:
@@ -36,8 +40,10 @@ class NamedMacro:
     def __post_init__(self):
         if not isinstance(self.id, str) or not self.id or len(self.id) > 128:
             raise ConfigurationError('Invalid macro library ID')
-        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 256:
+        if not isinstance(self.name, str) or not self.name.strip():
             raise ConfigurationError('Macro name must not be empty')
+        if len(self.name) > MAX_NAME_LEN:
+            raise ConfigurationError(f'Macro name must be {MAX_NAME_LEN} characters or fewer')
         if not isinstance(self.action, Action) or self.action.kind != 'macro':
             raise ConfigurationError('Macro library entries must store macro actions')
 
@@ -56,6 +62,15 @@ class MacroLibrary:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+
+    @contextmanager
+    def _lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = self.path.with_name(self.path.name + '.lock')
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
     def read(self) -> dict[str, NamedMacro]:
         try:
@@ -88,40 +103,51 @@ class MacroLibrary:
         durable_json(self.path, payload)
 
     def add(self, name: str, action: Action) -> NamedMacro:
-        macros = self.read()
-        entry = NamedMacro(uuid4().hex, name.strip(), action)
-        macros[entry.id] = entry
-        self.save(macros)
-        return entry
+        with self._lock():
+            macros = self.read()
+            entry = NamedMacro(uuid4().hex, name.strip(), action)
+            macros[entry.id] = entry
+            self.save(macros)
+            return entry
 
     def update(self, macro_id: str, *, name: str | None = None, action: Action | None = None) -> NamedMacro:
-        macros = self.read()
-        if macro_id not in macros:
-            raise ConfigurationError('Macro not found in library')
-        current = macros[macro_id]
-        updated = NamedMacro(macro_id, (current.name if name is None else name).strip(),
-                             current.action if action is None else action)
-        macros[macro_id] = updated
-        self.save(macros)
-        return updated
+        with self._lock():
+            macros = self.read()
+            if macro_id not in macros:
+                raise ConfigurationError('Macro not found in library')
+            current = macros[macro_id]
+            updated = NamedMacro(macro_id, (current.name if name is None else name).strip(),
+                                 current.action if action is None else action)
+            macros[macro_id] = updated
+            self.save(macros)
+            return updated
 
     def duplicate(self, macro_id: str) -> NamedMacro:
-        macros = self.read()
-        if macro_id not in macros:
-            raise ConfigurationError('Macro not found in library')
-        source = macros[macro_id]
-        used = {m.name for m in macros.values()}
-        candidate = f'{source.name} copy'
-        index = 2
-        while candidate in used:
-            candidate = f'{source.name} copy {index}'
-            index += 1
-        return self.add(candidate, source.action)
+        with self._lock():
+            macros = self.read()
+            if macro_id not in macros:
+                raise ConfigurationError('Macro not found in library')
+            source = macros[macro_id]
+            used = {m.name for m in macros.values()}
+            suffix = ' copy'
+            base = source.name[:MAX_NAME_LEN - len(suffix)].rstrip() or 'Macro'
+            candidate = f'{base}{suffix}'
+            index = 2
+            while candidate in used:
+                suffix = f' copy {index}'
+                base = source.name[:MAX_NAME_LEN - len(suffix)].rstrip() or 'Macro'
+                candidate = f'{base}{suffix}'
+                index += 1
+            entry = NamedMacro(uuid4().hex, candidate, source.action)
+            macros[entry.id] = entry
+            self.save(macros)
+            return entry
 
     def delete(self, macro_id: str) -> bool:
-        macros = self.read()
-        if macro_id not in macros:
-            return False
-        del macros[macro_id]
-        self.save(macros)
-        return True
+        with self._lock():
+            macros = self.read()
+            if macro_id not in macros:
+                return False
+            del macros[macro_id]
+            self.save(macros)
+            return True

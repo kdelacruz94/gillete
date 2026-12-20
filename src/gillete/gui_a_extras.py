@@ -45,6 +45,7 @@ class HardwareExtrasCard:
         self.tab, self.model = tab, tab.model
         self.is_v3 = self.model == MODELS[1]
         self.view = None
+        self.baseline: dict = {}
         self.job = None
         title = 'HyperScroll Pro & optical sensor' if self.is_v3 else 'Optical sensor calibration'
         self.frame, layout = card(title)
@@ -52,7 +53,7 @@ class HardwareExtrasCard:
         self.summary = text(wrap=True)
         layout.addWidget(self.summary)
         self.tip = text(
-            ('Inspect or tune V3 HyperScroll Pro wheel presets, scroll acceleration, '
+            ('Inspect or tune V3 HyperScroll Pro wheel modes, Smart-Reel, scroll acceleration, '
              'Smart Tracking and lift-off distance.' if self.is_v3 else
              'Inspect or tune optical Smart Tracking and lift-off distance.')
             + ' Changes are journaled and readback-verified; sleeping mice are never woken.',
@@ -68,6 +69,7 @@ class HardwareExtrasCard:
         self.wheel_mode = None
         self.smart_reel_auto = None
         self.smart_reel_level = None
+        self.scroll_stage_label = None
         self.scroll_stage = None
         self.scroll_accel = None
         self.scroll_accel_level = None
@@ -96,7 +98,8 @@ class HardwareExtrasCard:
             scroll_row2 = QHBoxLayout()
             scroll_row2.setContentsMargins(0, 0, 0, 0)
             scroll_row2.setSpacing(10)
-            scroll_row2.addWidget(text('Scroll preset'))
+            self.scroll_stage_label = text('Scroll preset')
+            scroll_row2.addWidget(self.scroll_stage_label)
             self.scroll_stage = QComboBox()
             for label, value in SCROLL_STAGE_ITEMS:
                 self.scroll_stage.addItem(label, value)
@@ -203,26 +206,44 @@ class HardwareExtrasCard:
             return
         payload = {}
         if self.is_v3:
-            if 'wheel_mode' in self.view and self.wheel_mode is not None:
-                payload['wheel_mode'] = self.wheel_mode.currentData()
-            if 'smart_reel_auto' in self.view and self.smart_reel_auto is not None:
-                payload['smart_reel_auto'] = self.smart_reel_auto.isChecked()
-            if 'smart_reel_level' in self.view and self.smart_reel_level is not None:
-                payload['smart_reel_level'] = self.smart_reel_level.value()
-            if 'scroll_stage' in self.view and self.scroll_stage is not None:
-                payload['scroll_stage'] = self.scroll_stage.currentData()
-            if 'scroll_acceleration' in self.view and self.scroll_accel is not None:
-                payload['scroll_acceleration'] = self.scroll_accel.isChecked()
-            if 'scroll_accel_level' in self.view and self.scroll_accel_level is not None:
-                payload['scroll_accel_level'] = self.scroll_accel_level.value()
-            if 'scroll_browsing_mode' in self.view and self.browsing_mode is not None:
-                payload['scroll_browsing_mode'] = self.browsing_mode.isChecked()
-        if 'smart_tracking' in self.view:
-            payload['smart_tracking'] = self.smart_tracking.isChecked()
-        if 'lift_off_distance' in self.view:
-            payload['lift_off_distance'] = self.lift_off.currentData()
+            if 'wheel_mode' in self.baseline and self.wheel_mode is not None:
+                val = self.wheel_mode.currentData()
+                if val != self.baseline['wheel_mode']:
+                    payload['wheel_mode'] = val
+            if 'smart_reel_auto' in self.baseline and self.smart_reel_auto is not None:
+                val = self.smart_reel_auto.isChecked()
+                if val != self.baseline['smart_reel_auto']:
+                    payload['smart_reel_auto'] = val
+            if 'smart_reel_level' in self.baseline and self.smart_reel_level is not None:
+                val = self.smart_reel_level.value()
+                if val != self.baseline['smart_reel_level']:
+                    payload['smart_reel_level'] = val
+            if 'scroll_stage' in self.baseline and self.scroll_stage is not None:
+                val = self.scroll_stage.currentData()
+                if val != self.baseline['scroll_stage']:
+                    payload['scroll_stage'] = val
+            if 'scroll_acceleration' in self.baseline and self.scroll_accel is not None:
+                val = self.scroll_accel.isChecked()
+                if val != self.baseline['scroll_acceleration']:
+                    payload['scroll_acceleration'] = val
+            if 'scroll_accel_level' in self.baseline and self.scroll_accel_level is not None:
+                val = self.scroll_accel_level.value()
+                if val != self.baseline['scroll_accel_level']:
+                    payload['scroll_accel_level'] = val
+            if 'scroll_browsing_mode' in self.baseline and self.browsing_mode is not None:
+                val = self.browsing_mode.isChecked()
+                if val != self.baseline['scroll_browsing_mode']:
+                    payload['scroll_browsing_mode'] = val
+        if 'smart_tracking' in self.baseline:
+            val = self.smart_tracking.isChecked()
+            if val != self.baseline['smart_tracking']:
+                payload['smart_tracking'] = val
+        if 'lift_off_distance' in self.baseline:
+            val = self.lift_off.currentData()
+            if val != self.baseline['lift_off_distance']:
+                payload['lift_off_distance'] = val
         if not payload:
-            self.message.setText('This firmware did not expose writable scroll or sensor settings.')
+            self.message.setText('No scroll or sensor settings changed.')
             return
         self.send('extras-apply', payload, 'Saving scroll and sensor settings…')
 
@@ -255,10 +276,11 @@ class HardwareExtrasCard:
                 ('smart_tracking', self.smart_tracking),
                 ('lift_off_distance', self.lift_off)):
             if widget is not None:
-                widget.setEnabled(writable and view is not None and key in view)
+                widget.setEnabled(writable and key in self.baseline)
 
     def show_view(self, view):
         self.view = view
+        self.baseline = {}
         restyle(self.summary, metric=view is not None)
         self.controls_box.setVisible(view is not None)
         if view is None:
@@ -272,36 +294,52 @@ class HardwareExtrasCard:
                 idx = self.wheel_mode.findData(wm)
                 if idx >= 0:
                     self.wheel_mode.setCurrentIndex(idx)
+                    self.baseline['wheel_mode'] = wm
                 parts.append(f'wheel {wm.replace("_", " ")}')
             if isinstance(view.get('smart_reel_auto'), bool) and self.smart_reel_auto is not None:
                 self.smart_reel_auto.setChecked(view['smart_reel_auto'])
+                self.baseline['smart_reel_auto'] = view['smart_reel_auto']
                 if view['smart_reel_auto']:
                     parts.append('Smart-Reel auto on')
             if isinstance(view.get('smart_reel_level'), int) and self.smart_reel_level is not None:
-                self.smart_reel_level.setValue(max(1, min(5, view['smart_reel_level'])))
+                lvl = view['smart_reel_level']
+                if 1 <= lvl <= 5:
+                    self.smart_reel_level.setValue(lvl)
+                    self.baseline['smart_reel_level'] = lvl
             st = view.get('scroll_stage')
-            if isinstance(st, dict) and self.scroll_stage is not None:
-                idx = self.scroll_stage.findData(st.get('name'))
-                if idx >= 0:
-                    self.scroll_stage.setCurrentIndex(idx)
+            has_stage = isinstance(st, dict) and self.scroll_stage is not None and self.scroll_stage.findData(st.get('name')) >= 0
+            if self.scroll_stage_label is not None and self.scroll_stage is not None:
+                self.scroll_stage_label.setVisible(has_stage)
+                self.scroll_stage.setVisible(has_stage)
+            if has_stage:
+                self.scroll_stage.setCurrentIndex(self.scroll_stage.findData(st.get('name')))
+                self.baseline['scroll_stage'] = st.get('name')
                 parts.append(f"preset {str(st.get('name', '')).replace('_', ' ')}")
             if isinstance(view.get('scroll_acceleration'), bool) and self.scroll_accel is not None:
                 self.scroll_accel.setChecked(view['scroll_acceleration'])
+                self.baseline['scroll_acceleration'] = view['scroll_acceleration']
                 if view['scroll_acceleration']:
                     parts.append('scroll accel on')
             if isinstance(view.get('scroll_accel_level'), int) and self.scroll_accel_level is not None:
-                self.scroll_accel_level.setValue(max(1, min(5, view['scroll_accel_level'])))
+                lvl = view['scroll_accel_level']
+                if 1 <= lvl <= 5:
+                    self.scroll_accel_level.setValue(lvl)
+                    self.baseline['scroll_accel_level'] = lvl
             if isinstance(view.get('scroll_browsing_mode'), bool) and self.browsing_mode is not None:
                 self.browsing_mode.setChecked(view['scroll_browsing_mode'])
+                self.baseline['scroll_browsing_mode'] = view['scroll_browsing_mode']
         if isinstance(view.get('smart_tracking'), bool):
             self.smart_tracking.setChecked(view['smart_tracking'])
+            self.baseline['smart_tracking'] = view['smart_tracking']
             parts.append('Smart Tracking ' + ('on' if view['smart_tracking'] else 'off'))
         lod = view.get('lift_off_distance')
         if isinstance(lod, dict):
-            idx = self.lift_off.findData(lod.get('distance'))
+            dist = lod.get('distance')
+            idx = self.lift_off.findData(dist)
             if idx >= 0:
                 self.lift_off.setCurrentIndex(idx)
-            parts.append(f"lift-off {lod.get('distance')}")
+                self.baseline['lift_off_distance'] = dist
+            parts.append(f"lift-off {dist}")
         if not view.get('writable', True):
             parts.append('read-only on USB cable')
         self.summary.setText('Now: ' + ' · '.join(parts) if parts else 'Scroll and sensor settings read.')

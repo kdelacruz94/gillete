@@ -15,7 +15,8 @@ def decode(function: bytes, model: str) -> Action | None:
     if len(function) != 7:
         return None
     candidates = [Action('disabled'), Action('hypershift', playback='held'),
-                  Action('dpi', target='up'), Action('dpi', target='down')]
+                  Action('dpi', target='up'), Action('dpi', target='down'),
+                  Action('dpi', target='cycle_up'), Action('dpi', target='cycle_down')]
     if model == MODELS[1]:
         candidates.extend(Action('device', target=target) for target in ('wheel_mode_cycle', 'onboard_profile_cycle'))
     candidates.extend(Action('keys', keys=(key,)) for key in (*MOUSE, *MEDIA))
@@ -23,6 +24,10 @@ def decode(function: bytes, model: str) -> Action | None:
     normalized = function
     if function == bytes.fromhex('00010000000000'):
         return Action('disabled')
+    if function == bytes.fromhex('06010600000000'):
+        return Action('dpi', target='cycle_up')
+    if function == bytes.fromhex('06010700000000'):
+        return Action('dpi', target='cycle_down')
     if function[:2] in (b'\x02\x01', b'\x02\x02'):
         key = next((key for key, usage in USAGES.items() if usage == function[3]), None)
         if key is not None and (not function[2] or key not in MODIFIERS):

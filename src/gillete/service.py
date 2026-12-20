@@ -23,17 +23,19 @@ from .activity import ActivityWatch
 from .device_prefs import DevicePreferences, preference_path
 from .device_session import DeviceSession, SessionInterrupted, recover_device_mode, unreachable_error
 from .onboard import durable_json
-from .settings import SettingsDraft
 from .devices import discover
 from .diagnostics import transport_identity
 from .emergency import BindCollision, EmergencyShortcut
 from .focus import HyprlandWatcher, ProfileCoordinator
 from .hardware import journal_directory
 from .hotplug import HotplugWatch
+from .inotify_watch import DirectoryWatch
 from .macros import key_label
 from .model import ConfigurationError, MODELS
+from .notifications import Notifier
 from .protocol import ProtocolError
 from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
+from .settings import POLLING, SettingsDraft
 
 
 SEAT_GRACE_SECONDS = 15
@@ -62,7 +64,9 @@ CONFIG_WATCH_SECONDS = 2.0
 # (all requested mice have live ready sessions, no startup/recovery timer is
 # pending, and Linux netlink hotplug is active) versus while transitioning.
 SUPERVISE_ACTIVE_SECONDS = 0.5
-SUPERVISE_IDLE_SECONDS = 10.0
+SUPERVISE_IDLE_SECONDS = 60.0
+# Fallback recheck interval when Linux inotify is watching the config directory.
+CONFIG_INOTIFY_FALLBACK_SECONDS = 30.0
 # A pin waits at most this long for another program's lock on the profile file.
 SAVE_LOCK_SECONDS = 2
 # While any mouse session exists, Hyprland's configreloaded event triggers an
@@ -132,8 +136,12 @@ class Daemon:
             failure = error
         self.coordinator = ProfileCoordinator(prepared)
         self.emergency_wake = asyncio.Event()
+        self.keymap_wake = asyncio.Event()
         self.supervisor_wake = asyncio.Event()
-        self.focus = HyprlandWatcher(self.coordinator, on_config_reloaded=self.emergency_wake.set)
+        self.config_wake = asyncio.Event()
+        self.focus = HyprlandWatcher(self.coordinator, on_config_reloaded=self.emergency_wake.set,
+                                     on_keymap_event=self.keymap_wake.set)
+        self.config_watch = DirectoryWatch(store.path, self.config_wake.set)
         self.emergency = None
         self.requested = set()
         self.startup_pending = set()
@@ -165,6 +173,7 @@ class Daemon:
         self.preferences.load()
         self.preferences_lock = asyncio.Lock()
         self.preference_warning = ''
+        self.notifier = Notifier(enabled=self.preferences.notifications)
         # Leftover driver-mode recovery per discovered device, keyed by (model,
         # product, USB path): the journal-directory state last scanned, lease
         # names already checked, and the last failure with its retry time.
@@ -417,6 +426,7 @@ class Daemon:
                 'configuration_error': self.config_error,
                 'preference_warning': self.preference_warning,
                 'inter_device_hypershift': self.preferences.inter_device_hypershift(),
+                'notifications': self.preferences.notifications(),
                 'owned_leases': sorted(str(s.lease.path) for m, s in self.sessions.items()
                                        if getattr(s, 'lease', None) and not (m in self.tasks and self.tasks[m].done())),
                 'devices': {model: {'requested': model in self.requested,
@@ -656,6 +666,16 @@ class Daemon:
                 await self.save_preferences()
             return {'inter_device_hypershift': self.preferences.inter_device_hypershift(),
                     'warning': self.preference_warning}
+        elif command == 'notifications':
+            payload = data.get('settings') if isinstance(data.get('settings'), dict) else data
+            enabled = payload.get('enabled')
+            if type(enabled) is not bool:
+                raise ValueError('Choose true or false for desktop notifications')
+            changed = self.preferences.set_notifications(enabled)
+            if changed or self.preference_warning:
+                await self.save_preferences()
+            return {'notifications': self.preferences.notifications(),
+                    'warning': self.preference_warning}
         elif command == 'stop-actions':
             await self.stop_actions()
         elif command == 'shutdown':
@@ -750,7 +770,7 @@ class Daemon:
                 chroma_color=request.get('chroma_color', base.chroma_color),
             )
             polling = request.get('polling')
-            if polling is not None and type(polling) is not int:
+            if polling is not None and (type(polling) is not int or polling not in POLLING):
                 raise ValueError('Polling rate must be 125, 500 or 1000 Hz')
             outcome = await session.apply_power(draft, polling=polling)
             return {**await session.read_power(),
@@ -802,11 +822,19 @@ class Daemon:
                 'warning': self.preference_warning}
 
     def remember_dpi(self, model, pair):
-        """A mapped DPI button set this DPI: put it back after the next reconnect."""
+        """A mapped DPI button set this DPI: notify OSD and put it back after reconnect."""
+        self.notifier.notify_dpi(model, tuple(pair))
         if self.preferences.remember(model, pair) or self.preference_warning:
             task = asyncio.create_task(self.save_preferences())
             self.pin_tasks.add(task)
             task.add_done_callback(self.pin_tasks.discard)
+
+    def notify_profile_switch(self, model, profile_id):
+        config = self.coordinator.config
+        if config is None or profile_id not in config.profiles:
+            return
+        self.notifier.notify_profile(model, config.profiles[profile_id].name,
+                                     pinned=(model in config.pinned))
 
     async def save_preferences(self):
         async with self.preferences_lock:
@@ -890,7 +918,9 @@ class Daemon:
     def supervisor_idle(self) -> bool:
         """True when steady-state: all requested mice are ready or parked passively,
         nothing is starting, and no short timed retry/recovery is active."""
-        if not self.hotplug.active or self.startup_pending or self.suspended or not self.seat_active:
+        if self.suspended or not self.seat_active:
+            return True
+        if not self.hotplug.active or self.startup_pending:
             return False
         if not self.coordinator.available:
             return False
@@ -1084,6 +1114,10 @@ class Daemon:
             session.sensitivity_target = lambda profile_id, model=model: self.preferences.sensitivity_target(model, profile_id)
             session.external_shifted = lambda model=model: self.other_mouse_shifted(model)
             session.on_hold_changed = self.holds_changed
+            session.on_shift_toggled = lambda active, model=model: self.notifier.notify_hypershift_toggle(model, active)
+            session.on_profile_notified = lambda pid, model=model: self.notify_profile_switch(model, pid)
+            session.on_battery_recorded = lambda pct, model=model: self.notifier.check_battery(model, pct)
+            session.keymap_wake = self.keymap_wake
             self.sessions[model] = session
             task = asyncio.create_task(session.run())
             task.add_done_callback(lambda _t: self.supervisor_wake.set())
@@ -1236,14 +1270,29 @@ class Daemon:
                 logger.exception('Latest profile change was not applied')
 
     async def watch_config(self):
-        while not self.shutdown.is_set():
-            await self.reload_config()
-            if self.shutdown.is_set():
-                break
-            try:
-                await asyncio.wait_for(self.shutdown.wait(), timeout=CONFIG_WATCH_SECONDS)
-            except asyncio.TimeoutError:
-                pass
+        self.config_watch.start()
+        try:
+            while not self.shutdown.is_set():
+                self.config_wake.clear()
+                await self.reload_config()
+                if self.shutdown.is_set():
+                    break
+                if not self.config_watch.active:
+                    self.config_watch.start()
+                timeout = CONFIG_INOTIFY_FALLBACK_SECONDS if self.config_watch.active else CONFIG_WATCH_SECONDS
+                if self.config_wake.is_set():
+                    continue
+                wake = asyncio.create_task(self.config_wake.wait())
+                stop = asyncio.create_task(self.shutdown.wait())
+                try:
+                    await asyncio.wait((wake, stop), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for waiter in (wake, stop):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(wake, stop, return_exceptions=True)
+        finally:
+            self.config_watch.stop()
 
     async def _terminate_subprocess(self, process):
         if process is None or process.returncode is not None:
@@ -1429,6 +1478,8 @@ class Daemon:
             self.activity.close_all()
             self.recovery_activity.close_all()
             self.hotplug.close()
+            self.config_watch.stop()
+            await self.notifier.close()
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
             # Admitted profile switches settle (bounded by the file-lock wait).
             await asyncio.gather(*self.pin_tasks, return_exceptions=True)

@@ -97,7 +97,8 @@ def main():
         assert not any('/evidence/' in name or '.local' in name for name in names)
     with zipfile.ZipFile(wheel) as archive:
         assert not any('evidence/' in name or '.local' in name for name in archive.namelist())
-        for module in ('battery', 'hotplug', 'power_controls', 'power_reads', 'hardware_extras',
+        for module in ('battery', 'hotplug', 'hyprland_ipc', 'inotify_watch', 'notifications',
+                       'power_controls', 'power_reads', 'hardware_extras',
                        'macro_library', 'gui_presets', 'gui_a_power', 'gui_a_extras',
                        'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
                        'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut'):

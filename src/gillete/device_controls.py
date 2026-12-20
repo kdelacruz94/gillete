@@ -61,6 +61,7 @@ class Controls:
 
     def dpi(self, direction):
         """Step or cycle the DPI stage; returns the (x, y) DPI the mouse is now set to."""
+        self.require_writable()
         if direction not in ('up', 'down', 'cycle_up', 'cycle_down'):
             raise ProtocolError('Unknown DPI direction')
         before = {name: self.io.execute(query(name)) for name in ('stages', 'dpi')}
@@ -184,6 +185,7 @@ class Controls:
             return
         if target != 'wheel_mode_cycle':
             raise ProtocolError('Unsupported native control')
+        self.require_writable()
         query = bytes((1, 0))
         before = self.read(2, 0xB0, query)
         mode = decode_wheel_mode(before)

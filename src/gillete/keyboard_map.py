@@ -15,6 +15,7 @@ import stat
 from tempfile import TemporaryDirectory
 
 from .function_keymap import MAX_TEXT, compile_keymap
+from .hyprland_ipc import hyprctl as hyprland_query
 
 
 class KeyboardLost(RuntimeError):
@@ -36,18 +37,7 @@ class KeyboardMap:
         self.backend = 'lua'
 
     async def hyprctl(self, *args):
-        process = await asyncio.create_subprocess_exec(
-            'hyprctl', '-i', self.signature, *args,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            out, error = await asyncio.wait_for(process.communicate(), 3)
-        except BaseException:
-            if process.returncode is None: process.kill()
-            await process.wait()
-            raise
-        if process.returncode:
-            raise RuntimeError('Virtual keyboard setup: ' + error.decode(errors='replace').strip())
-        return out.decode()
+        return await hyprland_query(self.signature, *args, timeout=3.0, error_prefix='Virtual keyboard setup')
 
     async def keyboard(self):
         try:
@@ -147,9 +137,18 @@ class KeyboardMap:
         if self.source_path and (await asyncio.to_thread(self.read_source, self.source_path))[1] != self.source_hash:
             raise RuntimeError('Inherited custom keymap changed; restart software control to rebuild it')
 
-    async def watch(self):
+    async def watch(self, *, wake: asyncio.Event | None = None, sleeping=None, interval: float = 30.0):
         while True:
-            await asyncio.sleep(1)
+            if wake is not None:
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    pass
+                if sleeping is not None and sleeping() and not wake.is_set():
+                    continue
+            else:
+                await asyncio.sleep(interval)
             await self.verify()
 
     async def restore(self):

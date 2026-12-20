@@ -5,12 +5,16 @@ ServicePanel), ``hardware`` (a HardwarePanel) and ``diagnostics`` (a
 DiagnosticsPanel), and optionally ``discovered``, its latest device list.
 """
 
+import asyncio
+
 from PySide6.QtGui import QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from .battery import view as battery_view
+from .gui_hardware import HardwareJob
 from .model import MODELS
 from .profile_status import mouse_state
+from .service import request as service_request
 
 
 class TrayMenu:
@@ -81,6 +85,26 @@ class TrayMenu:
                 group.addAction(action)
                 action.triggered.connect(lambda _checked=False, m=model, p=identifier: self.select_pin(m, p))
             submenu.addSeparator()
+            awake_wireless = (
+                bool(state and state.get('active') and not state.get('sleeping'))
+                and isinstance(state.get('transport'), dict)
+                and state['transport'].get('product') in (0xB4, 0xE8)
+            )
+            if awake_wireless:
+                if model == MODELS[1]:
+                    wheel_menu = submenu.addMenu('Wheel mode')
+                    for wlabel, wmode in (('Tactile', 'tactile'), ('Free-spin', 'free_spin'), ('Smart-Reel', 'smart_reel')):
+                        waction = wheel_menu.addAction(wlabel)
+                        waction.triggered.connect(
+                            lambda _checked=False, m=model, mode=wmode:
+                            self._tray_rpc('extras-apply', m, {'wheel_mode': mode})
+                        )
+                preset_action = submenu.addAction('Apply max-battery preset')
+                preset_action.triggered.connect(
+                    lambda _checked=False, m=model:
+                    self._tray_rpc('power-apply', m, {'preset': 'max-battery'})
+                )
+                submenu.addSeparator()
             detail = 'Active: ' + active_name if state and state['active'] else summary.headline
             submenu.addAction(detail.replace('&', '&&')).setEnabled(False)
             enabled = state and (state['requested'] or state['active'])
@@ -100,12 +124,28 @@ class TrayMenu:
         # requests live validation or interlocks a genuinely offline save.
         self.service.send('pin', model, profile=identifier)
 
+    def _tray_rpc(self, command: str, model: str, settings: dict):
+        if getattr(self, '_tray_job', None) is not None:
+            return
+        store_path = self.store.path
+        job = HardwareJob(
+            lambda: asyncio.run(service_request(command, model=model, settings=settings, config_path=store_path)),
+            self,
+        )
+        def done():
+            job.deleteLater()
+            self._tray_job = None
+        job.finished.connect(done)
+        self._tray_job = job
+        job.start()
+
     def confirm_quit(self):
         """Whether quitting may go ahead; a window with unsaved work asks first."""
         return True
 
     def request_quit(self):
-        if self.hardware.busy:
+        busy = self.has_active_jobs() if hasattr(self, 'has_active_jobs') else self.hardware.busy
+        if busy or getattr(self, '_tray_job', None) is not None:
             QMessageBox.information(self, "Mouse operation in progress", "Wait for the current mouse operation to finish before quitting.")
         elif self.confirm_quit():
             QApplication.instance().quit()
