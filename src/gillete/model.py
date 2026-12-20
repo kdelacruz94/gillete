@@ -86,7 +86,7 @@ def distinct_keys(keys: tuple[str, ...]) -> bool:
     return len({key_code(key) for key in keys}) == len(keys)
 
 
-def object_fields(data: Any, allowed: set[str], context: str) -> dict:
+def object_fields(data: Any, allowed: set[str] | frozenset[str], context: str) -> dict:
     if not isinstance(data, dict) or set(data) - allowed:
         raise ConfigurationError(f"Invalid {context} fields")
     return data

@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import time
+from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton, QTextEdit, QWidget
@@ -36,8 +37,8 @@ class ControlPad(QWidget):
         self.keys_held = set()
         self.started_at = None
         self.preparing_since = time.monotonic()
-        self.document = {'version': 1, 'model': model, 'nonce': nonce,
-                         'status': 'preparing', 'passed': [], 'failed_attempts': []}
+        self.document: dict[str, Any] = {'version': 1, 'model': model, 'nonce': nonce,
+                                         'status': 'preparing', 'passed': [], 'failed_attempts': []}
         self.failure_recorded = False
         self.setWindowTitle(title)
         self.resize(820, 560)
@@ -69,7 +70,9 @@ class ControlPad(QWidget):
         finish.clicked.connect(self.close)
         layout.addWidget(finish)
         self.persist()
-        QApplication.instance().installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.poll)

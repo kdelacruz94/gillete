@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+from typing import Any
 
 from evdev import ecodes
 from PySide6.QtCore import QEvent, QTimer, Qt
@@ -26,7 +27,7 @@ def main():
     app = QApplication([])
     output = UInputOutput('diagnostic')
     events = []
-    result = {'error': 'Probe did not finish'}
+    result: dict[str, Any] = {'error': 'Probe did not finish'}
 
     class Pad(QLabel):
         def eventFilter(self, watched, event):

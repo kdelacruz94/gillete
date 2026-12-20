@@ -7,10 +7,11 @@ import asyncio
 from pathlib import Path
 import shlex
 import sys
+from typing import cast
 from uuid import uuid4
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -74,6 +75,8 @@ def overridden(view):
 
 
 class ActionDialog(QDialog):
+    also_other: QCheckBox | None
+
     def __init__(self, action: Action, profiles, parent=None, *, standalone_model=None, control=None, model=None, snapshot=None, macro_library=None):
         super().__init__(parent)
         self.action = action
@@ -379,16 +382,19 @@ class ActionDialog(QDialog):
             'device': 'Use the built-in function on supported Naga V3 connections.',
         }.get(kind, ''))
         self.hint.setVisible(bool(self.hint.text()))
-        self.form.labelForField(self.interval).setText(
-            'Repeat interval (ms)' if kind in ('turbo', 'scroll', 'ui:mouse') else 'Gap between repeats (ms)')
-        once_item = self.playback.model().item(self.playback.findData('once'))
-        count_item = self.playback.model().item(self.playback.findData('count'))
+        interval_label = self.form.labelForField(self.interval)
+        if isinstance(interval_label, QLabel):
+            interval_label.setText(
+                'Repeat interval (ms)' if kind in ('turbo', 'scroll', 'ui:mouse') else 'Gap between repeats (ms)')
+        playback_model = cast(QStandardItemModel, self.playback.model())
+        once_item = playback_model.item(self.playback.findData('once'))
+        count_item = playback_model.item(self.playback.findData('count'))
         if once_item is not None:
             once_item.setEnabled(kind in ('macro', 'scroll'))
         if count_item is not None:
             count_item.setEnabled(kind == 'macro')
         if self.standalone_model:
-            toggle_item = self.playback.model().item(self.playback.findData('toggle'))
+            toggle_item = playback_model.item(self.playback.findData('toggle'))
             if toggle_item is not None:
                 toggle_item.setEnabled(kind not in ('hypershift', 'scroll'))
             if kind == 'hypershift' and self.playback.currentData() != 'held':
@@ -429,7 +435,10 @@ class ActionDialog(QDialog):
         self.macro_caption.setVisible(kind == 'macro')
         for row in (self.macro_build, self.sequence_timing, self.macro_tools):
             for index in range(row.count()):
-                row.itemAt(index).widget().setVisible(kind == 'macro')
+                item = row.itemAt(index)
+                widget = item.widget() if item is not None else None
+                if widget is not None:
+                    widget.setVisible(kind == 'macro')
         self.playback.setEnabled(kind in {"macro", "turbo", "hypershift"} or scroll_playback)
         self.count.setEnabled(kind == "macro")
         show_interval = (kind == 'turbo'
@@ -461,7 +470,9 @@ class ActionDialog(QDialog):
         if self.displayed_kind != kind:
             self.displayed_kind = kind
             self.error.clear()
-            self.layout().activate()
+            dialog_layout = self.layout()
+            if dialog_layout is not None:
+                dialog_layout.activate()
             self.resize(710 if kind == 'macro' else 570, 610 if kind == 'macro' else self.sizeHint().height())
 
     def choose_program(self):
@@ -505,9 +516,11 @@ class ActionDialog(QDialog):
     def read_steps(self):
         result = []
         for row in range(self.steps.rowCount()):
-            kind = self.steps.cellWidget(row, 0).currentText()
-            text = self.steps.item(row, 1).text().strip()
-            value = self.steps.item(row, 2).text().strip()
+            kind = cast(QComboBox, self.steps.cellWidget(row, 0)).currentText()
+            key_item = self.steps.item(row, 1)
+            val_item = self.steps.item(row, 2)
+            text = key_item.text().strip() if key_item is not None else ''
+            value = val_item.text().strip() if val_item is not None else ''
             if kind in {"down", "up"}:
                 result.append(Step(kind, key=parse_key(text)))
             elif kind == "wait":
@@ -567,6 +580,8 @@ class ActionDialog(QDialog):
 
     def populate_library_menu(self):
         self.library_menu.clear()
+        if self.macro_library is None:
+            return
         try:
             entries = self.macro_library.read()
         except (OSError, ValueError) as error:
@@ -898,7 +913,9 @@ class MainWindow(TrayMenu, QMainWindow):
             event.ignore()
         else:
             super().closeEvent(event)
-            QApplication.instance().quit()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def confirm_quit(self):
         return self.confirm_rules() and self.startup.confirm_quit()
@@ -966,7 +983,7 @@ class MainWindow(TrayMenu, QMainWindow):
     def refresh_rule_profiles(self):
         # Preserve unsaved rule edits while names and available profiles change.
         for row in range(self.rules.rowCount()):
-            choice = self.rules.cellWidget(row, 0)
+            choice = cast(QComboBox, self.rules.cellWidget(row, 0))
             identifier = choice.currentData()
             choice.clear()
             for profile in self.config.profiles.values():
@@ -1011,9 +1028,11 @@ class MainWindow(TrayMenu, QMainWindow):
                 self.mapping.setItem(row, column, item)
             if foreign:
                 for column in range(3):
-                    font = self.mapping.item(row, column).font()
-                    font.setItalic(True)
-                    self.mapping.item(row, column).setFont(font)
+                    cell = self.mapping.item(row, column)
+                    if cell is not None:
+                        font = cell.font()
+                        font.setItalic(True)
+                        cell.setFont(font)
         selected_row = next((i for i, (_, control) in enumerate(self.mapping_rows) if control == selected), 0)
         self.mapping.setCurrentCell(selected_row, selected_column)
         self.mapping.blockSignals(False)
@@ -1036,12 +1055,16 @@ class MainWindow(TrayMenu, QMainWindow):
             self.end_preview()
         elif self.before_hold is None:
             self.before_hold = self.mapping.currentColumn(), self.control_selector.layer.currentIndex()
-            self.mapping.horizontalHeaderItem(2).setText('HyperShift · held')
+            header = self.mapping.horizontalHeaderItem(2)
+            if header is not None:
+                header.setText('HyperShift · held')
             self.preview_column(2, 1)
 
     def end_preview(self):
         if self.before_hold is not None:
-            self.mapping.horizontalHeaderItem(2).setText('HyperShift')
+            header = self.mapping.horizontalHeaderItem(2)
+            if header is not None:
+                header.setText('HyperShift')
             self.preview_column(*self.before_hold)
             self.before_hold = None
 
@@ -1055,7 +1078,9 @@ class MainWindow(TrayMenu, QMainWindow):
         row = MODEL_CONTROLS[self.model.currentData()].index(control)
         column = 2 if shifted else 1
         self.mapping.setCurrentCell(row, column)
-        self.mapping.scrollToItem(self.mapping.item(row, column))
+        target_item = self.mapping.item(row, column)
+        if target_item is not None:
+            self.mapping.scrollToItem(target_item)
         self.edit_mapping(row, column)
 
     def mapping_selected(self, row, column, _old_row, _old_column):
@@ -1098,7 +1123,9 @@ class MainWindow(TrayMenu, QMainWindow):
         note = QLabel(explanation, dialog)
         note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
-        dialog.layout().insertWidget(0, note)
+        dialog_layout = dialog.layout()
+        if isinstance(dialog_layout, QVBoxLayout):
+            dialog_layout.insertWidget(0, note)
         if not dialog.exec():
             return
         # Behind a HyperShift trigger an override would not reach this mouse
@@ -1228,7 +1255,7 @@ class MainWindow(TrayMenu, QMainWindow):
 
     def delete(self):
         identifier = self.current().id
-        if any(self.rules.cellWidget(row, 0).currentData() == identifier for row in range(self.rules.rowCount())):
+        if any(cast(QComboBox, self.rules.cellWidget(row, 0)).currentData() == identifier for row in range(self.rules.rowCount())):
             QMessageBox.information(self, 'Profile is in use',
                                     'Remove this profile’s window rules and save the rules before deleting it.')
             return
@@ -1364,8 +1391,9 @@ class MainWindow(TrayMenu, QMainWindow):
             self.status.setText('Program rule added. Select Save rules to apply it.')
 
     def applications_finished(self):
-        self.application_job.deleteLater()
-        self.application_job = None
+        if self.application_job is not None:
+            self.application_job.deleteLater()
+            self.application_job = None
         self.application_button.setEnabled(True)
 
     def load_rules(self):
@@ -1375,13 +1403,18 @@ class MainWindow(TrayMenu, QMainWindow):
 
     def edited_rules(self):
         rules = []
+
+        def cell(row: int, col: int) -> str:
+            item = self.rules.item(row, col)
+            return item.text() if item is not None else ''
+
         for r in range(self.rules.rowCount()):
             try:
                 rules.append(Rule(
-                    self.rules.cellWidget(r, 0).currentData(),
-                    self.rules.item(r, 1).text(), self.rules.item(r, 2).text(),
-                    self.rules.item(r, 3).text(), self.rules.cellWidget(r, 4).currentData(),
-                    int(self.rules.item(r, 5).text()), self.rules.cellWidget(r, 6).isChecked()))
+                    cast(QComboBox, self.rules.cellWidget(r, 0)).currentData(),
+                    cell(r, 1), cell(r, 2), cell(r, 3),
+                    cast(QComboBox, self.rules.cellWidget(r, 4)).currentData(),
+                    int(cell(r, 5)), cast(QCheckBox, self.rules.cellWidget(r, 6)).isChecked()))
             except ValueError as error:
                 raise ConfigurationError(f'Rule {r + 1}: {error}') from error
         return rules
@@ -1423,7 +1456,8 @@ def start(store=None, *, background=False, start_service=False, layout=None):
     window_type = window_class(layout)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("Gillete")
-    app.setDesktopFileName('org.gillete.Gillete')
+    if isinstance(app, QApplication):
+        app.setDesktopFileName('org.gillete.Gillete')
     store = store or ProfileStore()
     instance = EditorInstance(store.path, app)
     window = None

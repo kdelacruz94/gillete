@@ -29,6 +29,7 @@ class EditorInstance(QObject):
         self.server.newConnection.connect(self.accept_connections)
 
     def claim(self, *, show, start_service):
+        assert self.fd is not None
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -40,7 +41,7 @@ class EditorInstance(QObject):
                 client.write((json.dumps({'show': show, 'start_service': start_service}) + '\n').encode())
                 if not client.waitForBytesWritten(3000) or not client.waitForReadyRead(3000):
                     raise RuntimeError('The existing Gillete editor did not acknowledge the request')
-                if bytes(client.readLine()) != b'ok\n':
+                if bytes(client.readLine().data()) != b'ok\n':
                     raise RuntimeError('The existing Gillete editor rejected the request')
                 return False
             finally:

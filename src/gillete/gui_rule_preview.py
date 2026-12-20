@@ -132,7 +132,7 @@ class RulePreviewDialog(QDialog):
             reason = 'default profile'
         return f'{name} ({reason})'
 
-    def render(self, *_):
+    def render(self, *_):  # ty: ignore[incompatible-method-override]
         if not hasattr(self, 'rules'):
             return
         window = self.focused_window()

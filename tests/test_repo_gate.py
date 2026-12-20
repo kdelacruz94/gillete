@@ -32,6 +32,7 @@ PLACEHOLDER_LOGINS = {'user', 'username', 'you', 'me', 'example', 'alice', 'bob'
 
 def load_tool(name):
     spec = importlib.util.spec_from_file_location(f'gillete_tool_{name}', ROOT / 'tools' / f'{name}.py')
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -120,6 +121,29 @@ def test_a_missing_or_doubled_ruff_pin_is_refused(tmp_path):
         requirements.write_text(body, encoding='utf-8')
         with pytest.raises(SystemExit):
             check.ruff_pin(requirements)
+
+
+def test_the_local_gate_and_ci_take_ty_from_the_same_pin():
+    pin = check.ty_pin()
+    assert re.fullmatch(r'\d+\.\d+\.\d+', pin)
+    if WORKFLOWS.is_dir():
+        workflow = (WORKFLOWS / 'test.yml').read_text(encoding='utf-8')
+        assert 'pip install -r requirements-dev.txt' in workflow
+        assert 'ty==' not in workflow and 'ty@' not in workflow
+        assert 'ty check' in workflow
+
+
+def test_the_local_gate_uses_an_installed_ty_only_at_the_pinned_version():
+    assert check.ty_command('1.5.0', '1.5.0', None, '/bin/py') == ['ty', 'check', '--python', '/bin/py']
+    assert check.ty_command('1.5.0', '1.4.0', '/usr/bin/uv', '/bin/py') == [
+        '/usr/bin/uv', 'tool', 'run', 'ty@1.5.0', 'check', '--python', '/bin/py'
+    ]
+    assert check.ty_command('1.5.0', None, '/usr/bin/uv', '/bin/py') == [
+        '/usr/bin/uv', 'tool', 'run', 'ty@1.5.0', 'check', '--python', '/bin/py'
+    ]
+    with pytest.raises(SystemExit) as refused:
+        check.ty_command('1.5.0', '1.4.0', None, '/bin/py')
+    assert 'ty 1.5.0 is required' in str(refused.value)
 
 
 def test_the_suite_uses_offscreen_qt_and_no_inherited_git_variables():

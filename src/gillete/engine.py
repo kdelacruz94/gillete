@@ -217,6 +217,7 @@ class Engine:
             self.input_boundary()
         self.generation += 1
         if failed:
+            assert cause is not None
             raise ReleaseFailed(sorted(set(failed)), cause)
 
     async def change_profile(self, profile: Profile):

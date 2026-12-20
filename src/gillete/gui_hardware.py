@@ -75,11 +75,15 @@ class SavePreview(QDialog):
                                           describe_action(profile.resolve(snapshot.model, control, shifted)),
                                           describe_function(snapshot.baseline[where]), saved)):
                 table.setItem(row, column, QTableWidgetItem(text))
-            table.item(row, 3).setToolTip(snapshot.baseline[where].hex(" "))
+            cell3 = table.item(row, 3)
+            if cell3 is not None:
+                cell3.setToolTip(snapshot.baseline[where].hex(" "))
             choices = alternatives.shifted if shifted else alternatives.normal
             explanation = ('Explicit standalone choice: ' + describe_action(choices[control]) if control in choices
                            else 'Follows the profile; unassigned HyperShift actions inherit normal standalone actions.')
-            table.item(row, 4).setToolTip(explanation + ('\n' + value.hex(' ') if value is not None else ''))
+            cell4 = table.item(row, 4)
+            if cell4 is not None:
+                cell4.setToolTip(explanation + ('\n' + value.hex(' ') if value is not None else ''))
         self.change_filter = change_filter(layout, table, unchanged)
         has_standalone = plan.issues and parent is not None and hasattr(parent.window(), 'edit_standalone')
         if plan.issues:
@@ -339,8 +343,9 @@ class HardwarePanel(QWidget):
         job.start()
 
     def finished(self):
-        self.job.deleteLater()
-        self.job = None
+        if self.job is not None:
+            self.job.deleteLater()
+            self.job = None
         self.setEnabled(True)
         self.reconcile()
 
@@ -578,6 +583,8 @@ class HardwarePanel(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         draft = dialog.draft
+        if draft is None:
+            return
         path = hardware.journal_directory() / f'settings-{uuid4().hex}.json'
         self.run_job(f'Saving device settings… Recovery journal: {path}',
                      lambda: hardware.apply_settings(device, snapshot, draft, path),

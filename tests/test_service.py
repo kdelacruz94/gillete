@@ -369,11 +369,19 @@ def test_focus_loss_rejects_new_input_before_it_can_start_an_action(tmp_path):
     asyncio.run(check())
 
 
-def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(tmp_path, monkeypatch):
-    import gillete.service as services
+def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(tmp_path):
     from gillete.engine import Engine
     from gillete.macros import KeyLedger, RecordingOutput
     from gillete.model import Action, Layers, Profile
+    from gillete.sleep_watcher import (
+        ClosedEvent,
+        LOGIN1_MANAGER_INTERFACE,
+        LOGIN1_PATH,
+        PREPARE_FOR_SLEEP,
+        PrepareForSleepEvent,
+        ReadyEvent,
+    )
+
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         profile = Profile('default', 'Default', Layers(normal={
@@ -389,35 +397,57 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
         await engine.release('side_1')
         await asyncio.sleep(0)
         assert engine.macros.jobs and engine.ledger.holders
-        reader = asyncio.StreamReader()
-        class Monitor:
-            stdout, returncode = reader, None
-            def terminate(self): self.returncode = 0
-            async def wait(self): return self.returncode
-        monitor = Monitor()
-        async def spawn(*args, **kwargs):
-            assert args[:2] == ('dbus-monitor', '--system')
-            return monitor
-        monkeypatch.setattr(services.asyncio, 'create_subprocess_exec', spawn)
+
+        queue = asyncio.Queue()
+
+        class FakeMonitor:
+            def __init__(self):
+                self.closed = False
+
+            async def events(self):
+                while True:
+                    event = await queue.get()
+                    yield event
+                    if isinstance(event, ClosedEvent):
+                        return
+
+            async def close(self):
+                self.closed = True
+
+        monitor = FakeMonitor()
+        daemon.sleep_monitor_factory = lambda: monitor
         task = asyncio.create_task(daemon.watch_sleep())
         try:
-            reader.feed_data(b'signal member=NameAcquired\nboolean true\n')
+            queue.put_nowait(ReadyEvent(owner=':1.7'))
+            queue.put_nowait(PrepareForSleepEvent(
+                sender=':1.7',
+                path=LOGIN1_PATH,
+                interface=LOGIN1_MANAGER_INTERFACE,
+                member=PREPARE_FOR_SLEEP,
+                params=(True,),
+            ))
             await asyncio.wait_for(stop.wait(), 1)
             assert daemon.suspended and daemon.sleep_monitor_ready
             assert not engine.macros.jobs and not engine.ledger.holders
             count = len(output.events)
-            reader.feed_data(b'boolean false\n')
+            queue.put_nowait(PrepareForSleepEvent(
+                sender=':1.7',
+                path=LOGIN1_PATH,
+                interface=LOGIN1_MANAGER_INTERFACE,
+                member=PREPARE_FOR_SLEEP,
+                params=(False,),
+            ))
             async with asyncio.timeout(1):
                 while daemon.suspended:
                     await asyncio.sleep(.001)
             assert stop.is_set() and len(output.events) == count and not engine.macros.jobs
             assert daemon.requested == {MODELS[0]}  # Supervisor may create a new, empty session.
         finally:
-            reader.feed_eof()
+            queue.put_nowait(ClosedEvent())
             with pytest.raises(RuntimeError, match='Suspend monitor disconnected'):
                 await task
         assert not daemon.sleep_monitor_ready and not daemon.requested
-        assert monitor.returncode == 0
+        assert monitor.closed
     asyncio.run(check())
 
 

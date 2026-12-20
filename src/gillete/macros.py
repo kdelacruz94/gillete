@@ -33,7 +33,7 @@ class ReleaseFailed(RuntimeError):
 
 class KeyLedger:
     def __init__(self, output: Output):
-        self.output = output
+        self.output: Output = output
         self.owners: dict[str, list[int]] = {}
         self.holders: dict[int, set[str]] = defaultdict(set)
 
@@ -71,6 +71,7 @@ class KeyLedger:
                 failed.append(code)
                 cause = cause or error
         if failed:
+            assert cause is not None
             raise ReleaseFailed(failed, cause)
 
     def release_all(self):
@@ -82,6 +83,7 @@ class KeyLedger:
                 failed.extend(error.codes)
                 cause = cause or error.cause
         if failed:
+            assert cause is not None
             raise ReleaseFailed(sorted(set(failed)), cause)
 
 
@@ -156,6 +158,7 @@ class MacroRunner:
                 failed.extend(error.codes)
                 cause = cause or error.cause
         if failed:
+            assert cause is not None
             raise ReleaseFailed(failed, cause)
 
     async def _step(self, owner: str, step: Step):

@@ -22,6 +22,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = re.compile(r'^ruff==(\d+\.\d+\.\d+)\s*$', re.MULTILINE)
+TY_PIN = re.compile(r'^ty==(\d+\.\d+\.\d+)\s*$', re.MULTILINE)
 
 
 def ruff_pin(requirements=None):
@@ -29,6 +30,14 @@ def ruff_pin(requirements=None):
     pins = PIN.findall(text)
     if len(pins) != 1:
         raise SystemExit(f'check: expected one ruff==X.Y.Z line in requirements-dev.txt, found {len(pins)}')
+    return pins[0]
+
+
+def ty_pin(requirements=None):
+    text = (requirements or ROOT / 'requirements-dev.txt').read_text(encoding='utf-8')
+    pins = TY_PIN.findall(text)
+    if len(pins) != 1:
+        raise SystemExit(f'check: expected one ty==X.Y.Z line in requirements-dev.txt, found {len(pins)}')
     return pins[0]
 
 
@@ -41,6 +50,15 @@ def installed_ruff_version():
     return words[1] if done.returncode == 0 and len(words) == 2 else None
 
 
+def installed_ty_version():
+    ty = shutil.which('ty')
+    if ty is None:
+        return None
+    done = subprocess.run([ty, '--version'], capture_output=True, text=True, check=False)
+    words = done.stdout.split()
+    return words[1] if done.returncode == 0 and len(words) >= 2 else None
+
+
 def ruff_command(pin, installed, uv):
     if installed == pin:
         return ['ruff', 'check']
@@ -51,6 +69,19 @@ def ruff_command(pin, installed, uv):
             'Install uv, or run: python -m pip install -r requirements-dev.txt'
         )
     return [uv, 'tool', 'run', f'ruff@{pin}', 'check']
+
+
+def ty_command(pin, installed, uv, python=None):
+    target_python = python or sys.executable
+    if installed == pin:
+        return ['ty', 'check', '--python', target_python]
+    if uv is None:
+        found = 'none' if installed is None else installed
+        raise SystemExit(
+            f'check: ty {pin} is required (found: {found}) and uv is not installed to fetch it. '
+            'Install uv, or run: python -m pip install -r requirements-dev.txt'
+        )
+    return [uv, 'tool', 'run', f'ty@{pin}', 'check', '--python', target_python]
 
 
 def run_step(label, command):
@@ -96,7 +127,9 @@ def main(argv=None):
             raise SystemExit('check: staged tree changed during verification. Run the gate again.')
         return 0
 
-    run_step('ruff', ruff_command(ruff_pin(), installed_ruff_version(), shutil.which('uv')))
+    uv = shutil.which('uv')
+    run_step('ruff', ruff_command(ruff_pin(), installed_ruff_version(), uv))
+    run_step('ty', ty_command(ty_pin(), installed_ty_version(), uv))
     if not args.lint_only:
         run_step('tests', [sys.executable, '-m', 'pytest', '-q'])
     print('check: ALL CHECKS PASSED')

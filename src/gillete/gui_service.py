@@ -46,9 +46,10 @@ class HyperShiftMonitor(QObject):
     def service_updated(self, status):
         # The regular status poll can reconnect us after a service restart.
         # Never replay its older snapshot over a newer press or release.
+        parent = self.parent()
         if status is None:
             self.stop()
-        elif self.parent().isVisible() and 'hypershift_held' in status['devices'][MODELS[0]]:
+        elif isinstance(parent, QWidget) and parent.isVisible() and 'hypershift_held' in status['devices'][MODELS[0]]:
             self.watch()
 
     def watch(self):
@@ -56,14 +57,17 @@ class HyperShiftMonitor(QObject):
             self.socket.connectToServer(str(socket_path()))
 
     def subscribe(self):
-        request = {'command': 'watch-hypershift', 'config_path': str(self.parent().store.path.resolve())}
+        store = getattr(self.parent(), 'store', None)
+        if store is None:
+            return
+        request = {'command': 'watch-hypershift', 'config_path': str(store.path.resolve())}
         self.socket.write((json.dumps(request) + '\n').encode())
 
     def read_state(self):
         latest = None
         while self.socket.canReadLine():
             try:
-                reply = json.loads(bytes(self.socket.readLine()))
+                reply = json.loads(bytes(self.socket.readLine().data()))
                 models = reply.get('result') if isinstance(reply, dict) and reply.get('ok') else None
                 if not isinstance(models, list) or any(model not in MODELS for model in models):
                     return self.stop()
@@ -253,8 +257,9 @@ class ServicePanel(QWidget):
         self.job.start()
 
     def finished(self):
-        self.job.deleteLater()
-        self.job = None
+        if self.job is not None:
+            self.job.deleteLater()
+            self.job = None
         if self.pending:
             command, model, quiet, profile = self.pending.pop(0)
             self.send(command, model, quiet, profile)

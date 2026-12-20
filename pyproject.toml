@@ -27,3 +27,13 @@ include = ["src/**/*.py", "tests/**/*.py", "tools/**/*.py", "packaging/**/*.py"]
 # Syntax errors, pyflakes and bugbear. zip(strict=) (B905) is left for later.
 select = ["E9", "F", "B"]
 ignore = ["B905"]
+
+[tool.ty.src]
+include = ["src", "tools"]
+
+[[tool.ty.overrides]]
+include = ["tools/remapper_handoff.py"]
+
+[tool.ty.overrides.rules]
+# input-remapper is an optional host-only tool not installed in CI environments.
+import-not-found = "ignore"

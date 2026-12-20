@@ -255,8 +255,9 @@ class HardwareExtrasCard:
         self.message.setText(error)
 
     def finished(self):
-        self.job.deleteLater()
-        self.job = None
+        if self.job is not None:
+            self.job.deleteLater()
+            self.job = None
         self.set_enabled(True)
 
     def set_enabled(self, enabled):

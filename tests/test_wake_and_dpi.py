@@ -610,6 +610,22 @@ def test_the_editor_reads_and_sets_the_dpi_through_the_running_session(tmp_path)
     asyncio.run(check())
 
 
+@pytest.mark.parametrize('draft', [
+    {'dpi': [800.5, 800]},
+    {'stages': [['800', 800]], 'active': 1},
+])
+def test_settings_command_does_not_coerce_invalid_axis_values(tmp_path, draft):
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        mouse = SettingsMouse()
+        daemon.sessions[V2] = LiveSession(mouse, tmp_path)
+        view = await daemon.settings_command('settings-read', V2, {})
+        with pytest.raises(ValueError, match='Invalid DPI pair'):
+            await daemon.settings_command('settings-apply', V2, {'reviewed': view['settings'], 'draft': draft})
+        assert mouse.dpi() == (400, 400)
+    asyncio.run(check())
+
+
 def test_settings_commands_need_a_connected_mouse(tmp_path):
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))

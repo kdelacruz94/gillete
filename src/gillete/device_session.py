@@ -179,6 +179,16 @@ def recover_device_mode(device, state, skip=()):
     return recover_leases(state, device.product_id, lambda: opener(device), skip)
 
 
+class _UnboundOutput:
+    """Placeholder until UInputOutput is created after preflight passes."""
+
+    def key(self, code: int, value: int) -> None:
+        raise RuntimeError('Virtual output is not ready')
+
+    def relative(self, code: int, value: int) -> None:
+        raise RuntimeError('Virtual output is not ready')
+
+
 class DeviceSession:
     def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None,
                  seat_active=None):
@@ -360,8 +370,10 @@ class DeviceSession:
                     frame = decoder(self.device.model, interface, raw, side_plate=self.side_plate)
                 else:
                     frame = decoder(self.device.model, interface, raw)
+                engine = self.engine
                 if frame is not None:
-                    self.frames.put_nowait((time.monotonic(), self.engine.generation, frame))
+                    assert engine is not None
+                    self.frames.put_nowait((time.monotonic(), engine.generation, frame))
                 else:
                     if self.device.model == MODELS[1]:
                         plate = side_plate_notice(interface, raw)
@@ -377,7 +389,8 @@ class DeviceSession:
                         self.cancel_resync()
                         if not was_sleeping:
                             logger.info('%s: mouse asleep; session parked', self.device.model)
-                        self.frames.put_nowait((time.monotonic(), self.engine.generation, LinkEvent('down')))
+                        assert engine is not None
+                        self.frames.put_nowait((time.monotonic(), engine.generation, LinkEvent('down')))
                     elif notice == 'link_up':
                         if self.sleeping:
                             logger.debug('%s: mouse radio link up', self.device.model)
@@ -409,8 +422,11 @@ class DeviceSession:
                 break
 
     async def enqueue(self, kind, target):
+        engine = self.engine
+        if engine is None:
+            return
         try:
-            self.control_queue.put_nowait((self.engine.generation, kind, target))
+            self.control_queue.put_nowait((engine.generation, kind, target))
         except asyncio.QueueFull:
             # A fast wheel mapped to DPI or a profile outpaces the USB settings
             # transactions. Skip the excess commands; the session stays up.
@@ -473,6 +489,7 @@ class DeviceSession:
 
     async def verify_required_macros(self, prepared):
         from .stored_native import required_ids, verify as verify_native_macros
+        assert self.engine is not None
         required = required_ids(self.snapshot, reachable_profiles(prepared, self.device.model, self.engine.stored))
         await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
 
@@ -545,6 +562,7 @@ class DeviceSession:
                 raise held_buttons_error(held)
 
     async def verify_mode(self):
+        assert self.io is not None
         mode = await self.hardware_call(self.io.execute, Command(0, 0x84, bytes(2)))
         if mode == b'\0\0':
             raise ModeReset('Mouse returned to normal mode or restarted; reconnecting')
@@ -619,11 +637,13 @@ class DeviceSession:
                     async with self.coordinator.lock:
                         if self.stop_requested.is_set():
                             return
-                        if router.held or self.engine.pressed or self.engine.macros.jobs or self.engine.shift_latched:
+                        engine = self.engine
+                        if router.held or (engine is not None and (engine.pressed or engine.macros.jobs or engine.shift_latched)):
                             router.groups.clear()
                             if router.trace is not None:
                                 router.trace.held = frozenset()
-                            await self.engine.cancel(preserve_pointer=False)
+                            if engine is not None:
+                                await engine.cancel(preserve_pointer=False)
                 continue
             frame = item
             # A slow probe can finish while no reports arrive. Its result
@@ -651,7 +671,9 @@ class DeviceSession:
             if self.resync is None and (timestamp - previous > IDLE_GAP_SECONDS or self.needs_mode_check):
                 self.needs_mode_check = False
                 self.start_resync()
-                await asyncio.wait((self.resync,), timeout=WAKE_PROBE_SECONDS)
+                resync = self.resync
+                if resync is not None:
+                    await asyncio.wait((resync,), timeout=WAKE_PROBE_SECONDS)
                 self.finish_resync()
             previous = timestamp
             self.last_input_at = timestamp
@@ -663,11 +685,12 @@ class DeviceSession:
                 # Releases and pointer motion still pass; new presses wait for
                 # focus details, for the emergency stop to be confirmed bound
                 # and for a waking mouse to confirm its mode.
+                engine = self.engine
                 await router.feed(frame, activate=(self.resync is None
                                                    and not self.sleeping
                                                    and not self.coordinator.focus_pending
                                                    and self.coordinator.emergency_ready
-                                                   and generation == self.engine.generation))
+                                                   and (engine is None or generation == engine.generation)))
             if self.resync is None and not self.sleeping:
                 self.battery_activity.set()
                 if was_sleeping and self.polling_target is not None:
@@ -703,6 +726,7 @@ class DeviceSession:
 
     async def watch_keymap(self):
         try:
+            assert self.output is not None
             watch = self.output.keymap.watch
             if self.keymap_wake is not None:
                 try:
@@ -719,15 +743,17 @@ class DeviceSession:
         # Link-down notices cancel held controls and macros at once with no
         # radio traffic. Only run the 15 s check while a hold or macro is active;
         # idle sessions sleep on held_activity with zero periodic wakeups.
+        engine = self.engine
+        assert engine is not None
         while not self.stop_requested.is_set():
-            if not (self.engine.pressed or self.engine.macros.jobs):
+            if not (engine.pressed or engine.macros.jobs):
                 self.held_activity.clear()
                 await self.held_activity.wait()
                 if self.stop_requested.is_set():
                     return
             await asyncio.sleep(HELD_CHECK_SECONDS)
             if (not self.sleeping and not self.waking
-                    and (self.engine.pressed or self.engine.macros.jobs)
+                    and (engine.pressed or engine.macros.jobs)
                     and time.monotonic() - self.last_input_at >= HELD_CHECK_SECONDS):
                 await self.verify_mode()
 
@@ -933,9 +959,9 @@ class DeviceSession:
             await self.hardware_call(self.check_released)
             self.snapshot = await self.hardware_call(self.inspect_mouse)
             stored, _ = from_snapshot(self.snapshot)
-            # Create the engine with a fake-free output only after preflight.
+            # Create the engine with a placeholder output until preflight passes.
             profile = self.coordinator.config.select(self.device.model, self.coordinator.window)
-            self.engine = Engine(self.device.model, profile, KeyLedger(None), stored=stored,
+            self.engine = Engine(self.device.model, profile, KeyLedger(_UnboundOutput()), stored=stored,
                                  launch=self.launch,
                                  dpi=lambda target: self.enqueue('dpi', target),
                                  device_action=lambda target: self.enqueue('native', target),
@@ -1070,7 +1096,8 @@ class DeviceSession:
                     self.cleanup_error('Session worker failed', result, allow_retry=True)
             if self.output is not None:
                 try:
-                    self.engine.ledger.release_all()
+                    if self.engine is not None:
+                        self.engine.ledger.release_all()
                 except Exception as error:
                     self.cleanup_error('Output release failed', error)
                 finally:

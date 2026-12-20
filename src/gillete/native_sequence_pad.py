@@ -40,7 +40,9 @@ class Pad(QWidget):
         cancel.setProperty('danger', True)
         cancel.clicked.connect(self.close)
         layout.addWidget(cancel)
-        QApplication.instance().installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.duration = QTimer(self)
         self.duration.setSingleShot(True)
         self.duration.timeout.connect(self.close)

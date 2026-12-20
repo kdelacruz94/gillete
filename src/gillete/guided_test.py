@@ -110,7 +110,7 @@ def main():
                             data = os.read(source, 64)
                             if not data:
                                 raise ProtocolError("Raw keyboard disconnected")
-                            pressed = keyboard_usages(data, numbered=raw_sources[source]["numbered"])
+                            pressed = keyboard_usages(data, numbered=bool(raw_sources[source]["numbered"]))
                             if pressed is None:
                                 continue
                             raw_sources[source]["held"] = pressed

@@ -106,12 +106,13 @@ class PersistenceDialog(QDialog):
         self.render()
 
     def job_finished(self):
-        self.job.deleteLater()
-        self.job = None
+        if self.job is not None:
+            self.job.deleteLater()
+            self.job = None
         if self.pending_close:
             self.close_check(self.pending_close)
 
-    def render(self):
+    def render(self):  # ty: ignore[incompatible-method-override]
         phase = self.verification.phase
         if self.verification.owned:
             self.receipt.setText('Verification receipt: ' + str(self.verification.path))

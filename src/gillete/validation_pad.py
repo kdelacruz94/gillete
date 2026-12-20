@@ -37,7 +37,9 @@ class Pad(QWidget):
         finish.setProperty('primary', True)
         finish.clicked.connect(self.close)
         layout.addWidget(finish)
-        QApplication.instance().installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.save()
         self.duration = QTimer(self)
         self.duration.setSingleShot(True)
@@ -55,6 +57,8 @@ class Pad(QWidget):
             self.duration.start(seconds * 1000)
 
     def check_ready(self):
+        if self.ready_path is None:
+            return
         try:
             document = read_journal(self.ready_path)
         except FileNotFoundError:

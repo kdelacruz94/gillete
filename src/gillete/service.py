@@ -36,6 +36,19 @@ from .notifications import Notifier
 from .protocol import ProtocolError
 from .profiles import Configuration, parse_prepared, prepare, read_capped_bytes
 from .settings import POLLING, SettingsDraft
+from .sleep_watcher import (
+    ClosedEvent,
+    GioSleepMonitor,
+    LOGIN1_BUS_NAME,
+    LOGIN1_MANAGER_INTERFACE,
+    LOGIN1_PATH,
+    NameOwnerChangedEvent,
+    PREPARE_FOR_SLEEP,
+    PrepareForSleepEvent,
+    ReadyEvent,
+    SleepMonitorFactory,
+    SleepSignalGuard,
+)
 
 
 SEAT_GRACE_SECONDS = 15
@@ -183,6 +196,8 @@ class Daemon:
         self.startup_retry_at = {}  # model -> clock time of its next startup attempt
         self.suspended = False
         self.sleep_monitor_ready = False
+        self.sleep_monitor_factory: SleepMonitorFactory = GioSleepMonitor
+        self.sleep_guard = SleepSignalGuard()
         # The desktop session can go inactive without a suspend (a console
         # switch, another login on the seat). The compositor then drops every
         # input device, including the virtual keyboard, and the user loses
@@ -398,7 +413,7 @@ class Daemon:
     def status(self):
         now = time.monotonic()
         held = self.held_models()
-        config, emergency = self.coordinator.config, self.emergency is not None
+        config, emergency = self.coordinator.config, self.emergency
         routes = {model: transport_identity(session.device) for model, session in self.sessions.items()
                   if getattr(session, 'device', None) is not None}
         batteries = {model: session.battery.status(now) for model, session in self.sessions.items()
@@ -415,14 +430,14 @@ class Daemon:
                 # Without a loaded configuration the chord is unknown: the
                 # configured and saved entries are left out.
                 # Claimed only while the base chord is confirmed bound.
-                'emergency_shortcut': (self.emergency.label if emergency and self.emergency.installed
+                'emergency_shortcut': (emergency.label if emergency is not None and emergency.installed
                                        and self.coordinator.emergency_ready else None),
                 'emergency_error': self.emergency_error,
-                'emergency_skipped': list(self.emergency.skipped) if emergency else [],
-                **({'emergency_shortcut_configured': self.emergency.label} if emergency else {}),
+                'emergency_skipped': list(emergency.skipped) if emergency is not None else [],
+                **({'emergency_shortcut_configured': emergency.label} if emergency is not None else {}),
                 **({'emergency_shortcut_saved': config.emergency_shortcut} if config else {}),
-                'emergency_shortcut_restart_required': bool(emergency and config
-                                                            and self.emergency.label != config.emergency_shortcut),
+                'emergency_shortcut_restart_required': bool(emergency is not None and config
+                                                            and emergency.label != config.emergency_shortcut),
                 'configuration_error': self.config_error,
                 'preference_warning': self.preference_warning,
                 'inter_device_hypershift': self.preferences.inter_device_hypershift(),
@@ -538,6 +553,8 @@ class Daemon:
         """Enable: install the chord (and its variants) under shortcut ownership."""
         async with self.emergency_lock:
             try:
+                if self.emergency is None:
+                    raise RuntimeError('No emergency shortcut is configured')
                 await self.emergency.install()
             except Exception as error:
                 await self.emergency_lost(error)
@@ -713,9 +730,11 @@ class Daemon:
             return {'model': model, **self.preference_view(model)}
         if command == 'polling-profile':
             self.refuse_without_configuration()
+            config = self.coordinator.config
+            assert config is not None
             profile_id = request.get('profile')
             polling = request.get('polling')
-            if not isinstance(profile_id, str) or profile_id not in self.coordinator.config.profiles:
+            if not isinstance(profile_id, str) or profile_id not in config.profiles:
                 raise ValueError('Unknown profile')
             if polling is not None and type(polling) is not int:
                 raise ValueError('Polling rate must be 125, 500, 1000 or omitted')
@@ -729,9 +748,11 @@ class Daemon:
                     'warning': self.preference_warning}
         if command == 'sensitivity-profile':
             self.refuse_without_configuration()
+            config = self.coordinator.config
+            assert config is not None
             profile_id = request.get('profile')
             sensitivity = request.get('sensitivity')
-            if not isinstance(profile_id, str) or profile_id not in self.coordinator.config.profiles:
+            if not isinstance(profile_id, str) or profile_id not in config.profiles:
                 raise ValueError('Unknown profile')
             if sensitivity is not None and type(sensitivity) is not int:
                 raise ValueError('Sensitivity must be an integer percentage (25..300) or omitted')
@@ -806,9 +827,21 @@ class Daemon:
                     or set(draft) - {'dpi', 'stages', 'active', 'polling'}
                     or any(not isinstance(v, str) for v in reviewed.values())):
                 raise ValueError('Invalid settings change')
-            pairs = lambda value: None if value is None else tuple(tuple(v) if isinstance(v, list) else v for v in value)
-            change = SettingsDraft(dpi=pairs(draft.get('dpi')),
-                                   stages=None if draft.get('stages') is None else tuple(pairs(v) for v in draft['stages']),
+            def as_pair(value: object) -> tuple[int, int]:
+                if not isinstance(value, (list, tuple)) or len(value) != 2:
+                    raise ValueError('Invalid DPI pair')
+                x, y = value
+                if type(x) is not int or type(y) is not int:
+                    raise ValueError('Invalid DPI pair')
+                return x, y
+
+            raw_dpi = draft.get('dpi')
+            raw_stages = draft.get('stages')
+            dpi_pair: tuple[int, int] | None = None if raw_dpi is None else as_pair(raw_dpi)
+            stages_tuple: tuple[tuple[int, int], ...] | None = (
+                None if raw_stages is None else tuple(as_pair(v) for v in raw_stages)
+            )
+            change = SettingsDraft(dpi=dpi_pair, stages=stages_tuple,
                                    active=draft.get('active'), polling=draft.get('polling'))
             await session.apply_settings(reviewed, change)
         view = settings_view(await session.read_settings(), model, session.device.product_id)
@@ -1305,35 +1338,66 @@ class Daemon:
                 process.kill()
             await process.wait()
 
+    async def _on_suspend(self):
+        self.suspended = True
+        # Another system may run before the resume (hibernation).
+        self.snapshots.clear()
+        await self.release_engines('Suspend release failed: ')
+        for session in self.sessions.values():
+            session.stop_requested.set()
+
     async def watch_sleep(self):
-        process = None
+        monitor = self.sleep_monitor_factory()
+        guard = SleepSignalGuard(
+            bus_name=getattr(monitor, 'bus_name', LOGIN1_BUS_NAME),
+            object_path=getattr(monitor, 'object_path', LOGIN1_PATH),
+            interface=getattr(monitor, 'interface', LOGIN1_MANAGER_INTERFACE),
+            member=getattr(monitor, 'member', PREPARE_FOR_SLEEP),
+        )
+        self.sleep_guard = guard
         try:
-            process = await asyncio.create_subprocess_exec(
-                'dbus-monitor', '--system',
-                "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16384)
-            while line := await process.stdout.readline():
-                text = line.strip()
-                # dbus-monitor emits NameAcquired on successful bus connection.
-                if b'member=NameAcquired' in text:
-                    self.sleep_monitor_ready = True
-                if text == b'boolean true':
-                    self.suspended = True
-                    # Another system may run before the resume (hibernation).
-                    self.snapshots.clear()
-                    await self.release_engines('Suspend release failed: ')
-                    for session in self.sessions.values():
-                        session.stop_requested.set()
-                elif text == b'boolean false':
-                    self.suspended = False
-                    self.reset_retry()
+            async for event in monitor.events():
+                if isinstance(event, ReadyEvent):
+                    guard.set_owner(event.owner)
+                    self.sleep_monitor_ready = guard.owner is not None
+                    if self.sleep_monitor_ready and event.suspended and not self.suspended:
+                        guard.suspended = True
+                        await self._on_suspend()
+                elif isinstance(event, NameOwnerChangedEvent):
+                    if guard.handle_name_owner_changed(
+                        sender=event.sender,
+                        path=event.path,
+                        interface=event.interface,
+                        member=event.member,
+                        params=event.params,
+                    ):
+                        self.sleep_monitor_ready = guard.owner is not None
+                elif isinstance(event, PrepareForSleepEvent):
+                    if not self.sleep_monitor_ready:
+                        guard.rejected += 1
+                        continue
+                    transition = guard.handle_prepare_for_sleep(
+                        sender=event.sender,
+                        path=event.path,
+                        interface=event.interface,
+                        member=event.member,
+                        params=event.params,
+                        destination=event.destination,
+                    )
+                    if transition is True:
+                        await self._on_suspend()
+                    elif transition is False:
+                        self.suspended = False
+                        self.reset_retry()
+                elif isinstance(event, ClosedEvent):
+                    raise RuntimeError('Suspend monitor disconnected')
             raise RuntimeError('Suspend monitor disconnected')
         finally:
             self.sleep_monitor_ready = False
             self.requested.clear()
             for session in self.sessions.values():
                 session.stop_requested.set()
-            await self._terminate_subprocess(process)
+            await monitor.close()
 
     async def busctl(self, *args):
         process = await asyncio.create_subprocess_exec(
@@ -1404,7 +1468,9 @@ class Daemon:
                     'dbus-monitor', '--system',
                     f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='{self.seat_query}'",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16384)
-                while line := await process.stdout.readline():
+                stdout = process.stdout
+                assert stdout is not None
+                while line := await stdout.readline():
                     if b'member=NameAcquired' in line:
                         await self.refresh_seat()
                         self.seat_monitor_ready = True

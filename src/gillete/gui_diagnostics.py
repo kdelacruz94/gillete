@@ -151,7 +151,7 @@ class DiagnosticsPanel(QWidget):
                 table.setItem(row, column, item)
         table.resizeRowsToContents()
 
-    def render(self):
+    def render(self):  # ty: ignore[incompatible-method-override]
         device = self.selector.currentData()
         if device is None:
             self.last_report = None

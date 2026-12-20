@@ -6,6 +6,7 @@ Nothing here runs the real uv, makepkg or pacman, and nothing is installed.
 
 import datetime
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_tool(name):
     spec = importlib.util.spec_from_file_location(f'gillete_tool_{name}', ROOT / 'tools' / f'{name}.py')
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -231,6 +233,7 @@ def test_the_build_stamp_is_written_to_the_staged_copy_and_names_pkgrel_and_comm
     (tmp_path / 'src/gillete').mkdir(parents=True)
     build_arch.write_build_stamp(tmp_path, '4', 'c' * 40)
     spec = importlib.util.spec_from_file_location('staged_build_stamp', tmp_path / 'src/gillete/_build.py')
+    assert spec is not None and spec.loader is not None
     stamp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stamp)
     assert (stamp.PKGREL, stamp.COMMIT) == ('4', 'c' * 40)

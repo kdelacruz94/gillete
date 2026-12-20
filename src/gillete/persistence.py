@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
+from typing import Any
 
 from .compile_onboard import CONTROL_IDS
 from .devices import discover
@@ -175,7 +176,7 @@ class Verification:
         self.path = directory / 'result.json'
         self.owned = False
         self.phase = 'new'
-        self.document = {'version': 1, 'kind': 'binding-persistence-readback', 'status': 'new',
+        self.document: dict[str, Any] = {'version': 1, 'kind': 'binding-persistence-readback', 'status': 'new',
                          'source_journal': str(source), 'read_only': True,
                          'power_cycle_reported': False, 'power_cycle_readback_verified': False,
                          'receiver_disconnect_observed': False, 'receiver_replug_readback_verified': False,

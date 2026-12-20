@@ -75,7 +75,9 @@ class SettingsDialog(QDialog):
         self.polling_available = polling is not None
 
         self.link_axes = QCheckBox('Link X and Y DPI')
-        self.link_axes.setChecked(self.dpi_available and dpi[0] == dpi[1] and all(x == y for x, y in stages.values))
+        self.link_axes.setChecked(
+            dpi is not None and stages is not None and dpi[0] == dpi[1] and all(x == y for x, y in stages.values)
+        )
         self.link_axes.setEnabled(self.dpi_available)
         layout.addWidget(self.link_axes)
 
