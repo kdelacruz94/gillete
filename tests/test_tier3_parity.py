@@ -67,11 +67,14 @@ class FakeHardwareIO:
             (15, 0x82, 4): bytes((1, 4, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
             (2, 0xB0): bytes((1, 0)),                    # tactile
             (2, 0x96): bytes((1, 0)),                    # scroll accel off
+            (2, 0x97): bytes((1, 0)),                    # Smart-Reel auto off (variable-length reply)
+            (2, 0xA2): bytes((1, 2)),                    # scroll accel level 2
+            (2, 0xA3): bytes((1, 2)),                    # Smart-Reel threshold level 2
             (0x15, 0x80): bytes((1, 1)),                 # standard preset
-            (0x15, 0x87): bytes((1, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0, 0)),
+            (0x15, 0x87): bytes((1, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0)),
             (0x15, 0x88): bytes((0,)),                   # browsing mode off
             (0x0B, 0x83): bytes((0, 4, 1)),              # Smart Tracking on
-            (0x0B, 0x89): bytes((0, 4, 1, 2)),           # Lift-off medium
+            (0x0B, 0x8B): bytes((0, 4, 1, 1)),           # Lift-off symmetric medium (mode=1, height=1)
         }
 
     def device_serial(self) -> str:
@@ -106,11 +109,17 @@ class FakeHardwareIO:
             (7, 0x13): (7, 0x93),
             (2, 0x30): (2, 0xB0),
             (2, 0x16): (2, 0x96),
+            (2, 0x17): (2, 0x97),
+            (2, 0x22): (2, 0xA2),
+            (2, 0x23): (2, 0xA3),
             (0x15, 0x00): (0x15, 0x80),
             (0x15, 0x08): (0x15, 0x88),
             (0x0B, 0x03): (0x0B, 0x83),
-            (0x0B, 0x09): (0x0B, 0x89),
+            (0x0B, 0x0B): (0x0B, 0x8B),
         }
+        if (cat, op) == (2, 0x17):
+            self.state[(2, 0x97)] = payload[:2]
+            return payload[:2]
         if (cat, op) == (15, 0x04):
             self.state[(15, 0x84, payload[1])] = payload
             return payload
@@ -208,35 +217,45 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     view = read_extras(io)
     assert view['writable'] is True
     assert view['wheel_mode'] == 'tactile'
+    assert view['smart_reel_auto'] is False
+    assert view['smart_reel_level'] == 2
     assert view['scroll_stage'] == {'profile': 1, 'stage': 1, 'name': 'standard'}
     assert view['scroll_stage_info']['count'] == 5
     assert view['scroll_acceleration'] is False
+    assert view['scroll_accel_level'] == 2
     assert view['scroll_browsing_mode'] is False
     assert view['smart_tracking'] is True
-    assert view['lift_off_distance'] == {'type': 1, 'stage': 2, 'distance': 'medium'}
+    assert view['lift_off_distance'] == {'mode': 1, 'height': 1, 'asymmetric': False, 'distance': 'medium'}
 
     journal = tmp_path / 'extras.json'
     doc = ExtrasTransaction(io, journal, io.serial, mode=3).apply(ExtrasDraft(
         wheel_mode='smart_reel',
+        smart_reel_auto=True,
+        smart_reel_level=4,
         scroll_stage='smooth_scroll',
         scroll_acceleration=True,
+        scroll_accel_level=3,
         scroll_browsing_mode=True,
         smart_tracking=False,
-        lift_off_distance='low',
+        lift_off_distance='asymmetric_1_3',
     ))
     assert doc['status'] == 'applied-readback-verified'
     updated = read_extras(io)
     assert updated['wheel_mode'] == 'smart_reel'
+    assert updated['smart_reel_auto'] is True
+    assert updated['smart_reel_level'] == 4
     assert updated['scroll_stage']['name'] == 'smooth_scroll'
     assert updated['scroll_acceleration'] is True
+    assert updated['scroll_accel_level'] == 3
     assert updated['scroll_browsing_mode'] is True
     assert updated['smart_tracking'] is False
-    assert updated['lift_off_distance']['distance'] == 'low'
+    assert updated['lift_off_distance']['distance'] == 'asymmetric_1_3'
+    assert updated['lift_off_distance']['asymmetric'] is True
 
     # Unchanged draft skips all writes.
     writes_before = len(io.writes)
     assert ExtrasTransaction(io, tmp_path / 'noop.json', io.serial, mode=3).apply(
-        ExtrasDraft(wheel_mode='smart_reel', lift_off_distance='low'))['status'] == 'unchanged'
+        ExtrasDraft(wheel_mode='smart_reel', lift_off_distance='asymmetric_1_3'))['status'] == 'unchanged'
     assert len(io.writes) == writes_before
 
     # Interrupted journal detection recognizes device-extras.
@@ -247,12 +266,12 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     assert any(entry['kind'] == 'device-extras' and Path(entry['path']) == stuck for entry in found)
 
     # Readback mismatch rolls back cleanly.
-    io.mismatch_setters.add((0x0B, 0x09))
+    io.mismatch_setters.add((0x0B, 0x0B))
     bad = tmp_path / 'mismatch.json'
     with pytest.raises(ProtocolError, match='readback mismatch'):
         ExtrasTransaction(io, bad, io.serial, mode=3).apply(ExtrasDraft(lift_off_distance='high'))
     assert read_journal(bad)['status'] == 'rolled-back-readback-verified'
-    assert read_extras(io)['lift_off_distance']['distance'] == 'low'
+    assert read_extras(io)['lift_off_distance']['distance'] == 'asymmetric_1_3'
     io.mismatch_setters.clear()
 
     # Restore reverts all modified registers back to baseline.
@@ -260,6 +279,8 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     assert restored['status'] == 'restored-readback-verified'
     final = read_extras(io)
     assert final['wheel_mode'] == 'tactile'
+    assert final['smart_reel_auto'] is False
+    assert final['smart_reel_level'] == 2
     assert final['scroll_stage']['name'] == 'standard'
     assert final['smart_tracking'] is True
     assert final['lift_off_distance']['distance'] == 'medium'
@@ -292,10 +313,35 @@ def test_extras_v2_and_wired_v3_boundaries(tmp_path):
             ExtrasDraft(smart_tracking=False))
 
     # Unsupported getter status is isolated into 'unsupported' without breaking other fields.
-    v2_io.fail_getters.add((0x0B, 0x89))
+    v2_io.fail_getters.add((0x0B, 0x8B))
     partial = read_extras(v2_io)
     assert 'lift_off_distance' in partial['unsupported']
     assert partial['smart_tracking'] is False
+
+
+def test_protocol_variable_length_chroma_and_smart_reel_replies():
+    from gillete.protocol import checksum
+    for cat, op, reply_payload in (
+        (15, 0x80, bytes((1, 0, 0, 0, 0, 4, 0, 0, 0, 0))),
+        (15, 0x82, bytes((1, 1, 1, 0, 0, 1, 0x00, 0xFF, 0x00))),
+        (2, 0x97, bytes((1, 1))),
+    ):
+        cmd = Command(cat, op, bytes((1,)) + bytes(79))
+        report = bytearray(90)
+        report[0] = 2
+        report[1] = 0x1F
+        report[5:8] = bytes((len(reply_payload), cat, op))
+        report[8:8 + len(reply_payload)] = reply_payload
+        report[88] = checksum(report)
+        assert cmd.decode(bytes(report)) == reply_payload
+
+    # Non-allowlisted commands still enforce strict exact length.
+    strict = Command(7, 0x83, bytes(2))
+    bad = bytearray(90)
+    bad[0], bad[1], bad[5], bad[6], bad[7] = 2, 0x1F, 1, 7, 0x83
+    bad[88] = checksum(bad)
+    with pytest.raises(ProtocolError, match='Unexpected response payload size'):
+        strict.decode(bytes(bad))
 
 
 # ---- HyperScroll preset native button actions ----------------------------------------------------

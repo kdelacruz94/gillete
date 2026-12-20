@@ -98,6 +98,12 @@ class Command:
             if report[5] not in (0, size):
                 raise ProtocolError("Unexpected profile response payload size")
             return bytes(report[8:8 + size])
+        # Chroma region/effect queries (0F:80, 0F:82) and Smart-Reel auto-switch
+        # (02:97) submit an 80-byte buffer while firmware sets report[5] to the
+        # actual returned payload length (at most 80 bytes).
+        if ((self.category, self.operation) in {(15, 0x80), (15, 0x82), (2, 0x97)}
+                and len(self.payload) == 80 and report[5] <= 80):
+            return bytes(report[8:8 + report[5]])
         if report[5] != len(self.payload):
             raise ProtocolError("Unexpected response payload size")
         return bytes(report[8:8 + report[5]])

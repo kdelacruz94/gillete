@@ -761,14 +761,18 @@ class Daemon:
             return await session.read_extras()
         if command == 'extras-apply':
             from .hardware_extras import ExtrasDraft
-            allowed = {'wheel_mode', 'scroll_stage', 'scroll_acceleration',
-                       'scroll_browsing_mode', 'smart_tracking', 'lift_off_distance'}
+            allowed = {'wheel_mode', 'smart_reel_auto', 'smart_reel_level', 'scroll_stage',
+                       'scroll_acceleration', 'scroll_accel_level', 'scroll_browsing_mode',
+                       'smart_tracking', 'lift_off_distance'}
             if set(request) - allowed:
                 raise ValueError('Invalid scroll or sensor settings field')
             draft = ExtrasDraft(
                 wheel_mode=request.get('wheel_mode'),
+                smart_reel_auto=request.get('smart_reel_auto'),
+                smart_reel_level=request.get('smart_reel_level'),
                 scroll_stage=request.get('scroll_stage'),
                 scroll_acceleration=request.get('scroll_acceleration'),
+                scroll_accel_level=request.get('scroll_accel_level'),
                 scroll_browsing_mode=request.get('scroll_browsing_mode'),
                 smart_tracking=request.get('smart_tracking'),
                 lift_off_distance=request.get('lift_off_distance'),

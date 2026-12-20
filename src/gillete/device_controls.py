@@ -171,7 +171,7 @@ class Controls:
             if count is None:
                 try:
                     info = self.io._exchange(Command(0x15, 0x87, bytes((before[0],)) + bytes(8)))
-                    count = info[1] if len(info) >= 3 and 1 <= info[1] <= 6 else 6
+                    count = info[2] if len(info) >= 4 and 1 <= info[2] <= 6 else 6
                 except DeviceUnavailable:
                     raise
                 except (OSError, ProtocolError):

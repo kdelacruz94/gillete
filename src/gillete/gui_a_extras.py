@@ -7,7 +7,7 @@ ExtrasTransaction. Wired V3 (0xE7) remains read-only until validated.
 
 import asyncio
 
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QSpinBox, QVBoxLayout, QWidget
 
 from .gui_a_parts import card, push, restyle, text
 from .gui_hardware import HardwareJob
@@ -29,9 +29,12 @@ SCROLL_STAGE_ITEMS = (
     ('Custom', 'custom'),
 )
 LIFT_OFF_ITEMS = (
-    ('Low', 'low'),
-    ('Medium', 'medium'),
-    ('High', 'high'),
+    ('Low (1 mm)', 'low'),
+    ('Medium (2 mm)', 'medium'),
+    ('High (3 mm)', 'high'),
+    ('Asymmetric (land 1 / lift 2)', 'asymmetric_1_2'),
+    ('Asymmetric (land 1 / lift 3)', 'asymmetric_1_3'),
+    ('Asymmetric (land 2 / lift 3)', 'asymmetric_2_3'),
 )
 
 
@@ -63,8 +66,11 @@ class HardwareExtrasCard:
         outer.setSpacing(8)
 
         self.wheel_mode = None
+        self.smart_reel_auto = None
+        self.smart_reel_level = None
         self.scroll_stage = None
         self.scroll_accel = None
+        self.scroll_accel_level = None
         self.browsing_mode = None
         if self.is_v3:
             scroll_row = QHBoxLayout()
@@ -76,20 +82,39 @@ class HardwareExtrasCard:
                 self.wheel_mode.addItem(label, value)
             self.wheel_mode.setAccessibleName('V3 HyperScroll wheel mode')
             scroll_row.addWidget(self.wheel_mode)
-            scroll_row.addWidget(text('Scroll preset'))
+            self.smart_reel_auto = QCheckBox('Smart-Reel auto')
+            self.smart_reel_auto.setAccessibleName('V3 Smart-Reel automatic free-spin')
+            scroll_row.addWidget(self.smart_reel_auto)
+            scroll_row.addWidget(text('Threshold'))
+            self.smart_reel_level = QSpinBox()
+            self.smart_reel_level.setRange(1, 5)
+            self.smart_reel_level.setAccessibleName('V3 Smart-Reel threshold level')
+            scroll_row.addWidget(self.smart_reel_level)
+            scroll_row.addStretch(1)
+            outer.addLayout(scroll_row)
+
+            scroll_row2 = QHBoxLayout()
+            scroll_row2.setContentsMargins(0, 0, 0, 0)
+            scroll_row2.setSpacing(10)
+            scroll_row2.addWidget(text('Scroll preset'))
             self.scroll_stage = QComboBox()
             for label, value in SCROLL_STAGE_ITEMS:
                 self.scroll_stage.addItem(label, value)
             self.scroll_stage.setAccessibleName('V3 HyperScroll haptic preset')
-            scroll_row.addWidget(self.scroll_stage)
+            scroll_row2.addWidget(self.scroll_stage)
             self.scroll_accel = QCheckBox('Scroll acceleration')
             self.scroll_accel.setAccessibleName('V3 scroll acceleration')
-            scroll_row.addWidget(self.scroll_accel)
+            scroll_row2.addWidget(self.scroll_accel)
+            scroll_row2.addWidget(text('Level'))
+            self.scroll_accel_level = QSpinBox()
+            self.scroll_accel_level.setRange(1, 5)
+            self.scroll_accel_level.setAccessibleName('V3 scroll acceleration level')
+            scroll_row2.addWidget(self.scroll_accel_level)
             self.browsing_mode = QCheckBox('Browsing mode')
             self.browsing_mode.setAccessibleName('V3 haptic browsing mode')
-            scroll_row.addWidget(self.browsing_mode)
-            scroll_row.addStretch(1)
-            outer.addLayout(scroll_row)
+            scroll_row2.addWidget(self.browsing_mode)
+            scroll_row2.addStretch(1)
+            outer.addLayout(scroll_row2)
 
         sensor_row = QHBoxLayout()
         sensor_row.setContentsMargins(0, 0, 0, 0)
@@ -180,10 +205,16 @@ class HardwareExtrasCard:
         if self.is_v3:
             if 'wheel_mode' in self.view and self.wheel_mode is not None:
                 payload['wheel_mode'] = self.wheel_mode.currentData()
+            if 'smart_reel_auto' in self.view and self.smart_reel_auto is not None:
+                payload['smart_reel_auto'] = self.smart_reel_auto.isChecked()
+            if 'smart_reel_level' in self.view and self.smart_reel_level is not None:
+                payload['smart_reel_level'] = self.smart_reel_level.value()
             if 'scroll_stage' in self.view and self.scroll_stage is not None:
                 payload['scroll_stage'] = self.scroll_stage.currentData()
             if 'scroll_acceleration' in self.view and self.scroll_accel is not None:
                 payload['scroll_acceleration'] = self.scroll_accel.isChecked()
+            if 'scroll_accel_level' in self.view and self.scroll_accel_level is not None:
+                payload['scroll_accel_level'] = self.scroll_accel_level.value()
             if 'scroll_browsing_mode' in self.view and self.browsing_mode is not None:
                 payload['scroll_browsing_mode'] = self.browsing_mode.isChecked()
         if 'smart_tracking' in self.view:
@@ -215,8 +246,11 @@ class HardwareExtrasCard:
         self.apply_button.setEnabled(writable)
         for key, widget in (
                 ('wheel_mode', self.wheel_mode),
+                ('smart_reel_auto', self.smart_reel_auto),
+                ('smart_reel_level', self.smart_reel_level),
                 ('scroll_stage', self.scroll_stage),
                 ('scroll_acceleration', self.scroll_accel),
+                ('scroll_accel_level', self.scroll_accel_level),
                 ('scroll_browsing_mode', self.browsing_mode),
                 ('smart_tracking', self.smart_tracking),
                 ('lift_off_distance', self.lift_off)):
@@ -239,6 +273,12 @@ class HardwareExtrasCard:
                 if idx >= 0:
                     self.wheel_mode.setCurrentIndex(idx)
                 parts.append(f'wheel {wm.replace("_", " ")}')
+            if isinstance(view.get('smart_reel_auto'), bool) and self.smart_reel_auto is not None:
+                self.smart_reel_auto.setChecked(view['smart_reel_auto'])
+                if view['smart_reel_auto']:
+                    parts.append('Smart-Reel auto on')
+            if isinstance(view.get('smart_reel_level'), int) and self.smart_reel_level is not None:
+                self.smart_reel_level.setValue(max(1, min(5, view['smart_reel_level'])))
             st = view.get('scroll_stage')
             if isinstance(st, dict) and self.scroll_stage is not None:
                 idx = self.scroll_stage.findData(st.get('name'))
@@ -249,6 +289,8 @@ class HardwareExtrasCard:
                 self.scroll_accel.setChecked(view['scroll_acceleration'])
                 if view['scroll_acceleration']:
                     parts.append('scroll accel on')
+            if isinstance(view.get('scroll_accel_level'), int) and self.scroll_accel_level is not None:
+                self.scroll_accel_level.setValue(max(1, min(5, view['scroll_accel_level'])))
             if isinstance(view.get('scroll_browsing_mode'), bool) and self.browsing_mode is not None:
                 self.browsing_mode.setChecked(view['scroll_browsing_mode'])
         if isinstance(view.get('smart_tracking'), bool):

@@ -227,12 +227,14 @@ def read_power(io) -> dict:
         for region_id in region_ids[:8]:
             name = REGION_NAMES.get(region_id, f'region_{region_id}')
             raw, err = _try_query(io, Command(15, 0x82, bytes((1, region_id)) + bytes(78)))
-            if err is None:
-                report['raw'][f'chroma_effect_{name}'] = raw.hex()
-                try:
-                    effects[name] = decode_chroma_effect(raw)
-                except ProtocolError:
-                    pass
+            if err is not None:
+                report['unsupported'][f'chroma_effect_{name}'] = err
+                continue
+            report['raw'][f'chroma_effect_{name}'] = raw.hex()
+            try:
+                effects[name] = decode_chroma_effect(raw)
+            except ProtocolError as error:
+                report['unsupported'][f'chroma_effect_{name}'] = str(error)
         if effects:
             report['chroma_effects'] = effects
     report['recommendations'] = recommendations(report)

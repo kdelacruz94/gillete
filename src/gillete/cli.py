@@ -54,14 +54,21 @@ def main(argv=None):
     extras_set.add_argument('--model', required=True, choices=('v2', 'v3'))
     extras_set.add_argument('--wheel-mode', choices=('tactile', 'free_spin', 'smart_reel'),
                             help='V3 Pro wheel mode')
+    extras_set.add_argument('--smart-reel-auto', choices=('on', 'off'),
+                            help='V3 Pro Smart-Reel auto-switch')
+    extras_set.add_argument('--smart-reel-level', type=int, choices=(1, 2, 3, 4, 5),
+                            help='V3 Pro Smart-Reel threshold level (1..5)')
     extras_set.add_argument('--scroll-stage',
                             choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom'),
                             help='V3 Pro HyperScroll haptic preset')
     extras_set.add_argument('--scroll-accel', choices=('on', 'off'), help='V3 Pro scroll acceleration')
+    extras_set.add_argument('--scroll-accel-level', type=int, choices=(1, 2, 3, 4, 5),
+                            help='V3 Pro scroll acceleration level (1..5)')
     extras_set.add_argument('--browsing-mode', choices=('on', 'off'), help='V3 Pro haptic browsing mode')
     extras_set.add_argument('--smart-tracking', choices=('on', 'off'), help='Optical sensor Smart Tracking')
-    extras_set.add_argument('--lift-off', choices=('low', 'medium', 'high'),
-                            help='Optical sensor lift-off distance')
+    extras_set.add_argument('--lift-off',
+                            choices=('low', 'medium', 'high', 'asymmetric_1_2', 'asymmetric_1_3', 'asymmetric_2_3'),
+                            help='Optical sensor lift-off / asymmetric cut-off distance')
     extras_set.add_argument('--json', action='store_true', help='Print result as JSON')
     snapshot = sub.add_parser("snapshot", help="Read-only hardware metadata and binding snapshot")
     snapshot.add_argument("--product", required=True, type=lambda x: int(x, 16), choices=(0xB4, 0xE8, 0xE7))
@@ -164,8 +171,11 @@ def main(argv=None):
                 model = MODELS[0 if args.model == 'v2' else 1]
                 payload = {}
                 for key, value in (('wheel_mode', args.wheel_mode),
+                                   ('smart_reel_auto', None if args.smart_reel_auto is None else args.smart_reel_auto == 'on'),
+                                   ('smart_reel_level', args.smart_reel_level),
                                    ('scroll_stage', args.scroll_stage),
                                    ('scroll_acceleration', None if args.scroll_accel is None else args.scroll_accel == 'on'),
+                                   ('scroll_accel_level', args.scroll_accel_level),
                                    ('scroll_browsing_mode', None if args.browsing_mode is None else args.browsing_mode == 'on'),
                                    ('smart_tracking', None if args.smart_tracking is None else args.smart_tracking == 'on'),
                                    ('lift_off_distance', args.lift_off)):
@@ -289,6 +299,11 @@ def print_extras_report(results, model_names):
             continue
         if 'wheel_mode' in info:
             print(f"  Wheel mode:         {info['wheel_mode']}")
+        if 'smart_reel_auto' in info:
+            lvl = f" (level {info['smart_reel_level']})" if 'smart_reel_level' in info else ''
+            print(f"  Smart-Reel auto:    {'on' if info['smart_reel_auto'] else 'off'}{lvl}")
+        elif 'smart_reel_level' in info:
+            print(f"  Smart-Reel level:   {info['smart_reel_level']}")
         if 'scroll_stage' in info:
             st = info['scroll_stage']
             print(f"  HyperScroll preset: {st['name']} (stage {st['stage']})")
@@ -297,7 +312,8 @@ def print_extras_report(results, model_names):
             if stages:
                 print(f"  Available presets:  {stages}")
         if 'scroll_acceleration' in info:
-            print(f"  Scroll accel:       {'on' if info['scroll_acceleration'] else 'off'}")
+            lvl = f" (level {info['scroll_accel_level']})" if 'scroll_accel_level' in info else ''
+            print(f"  Scroll accel:       {'on' if info['scroll_acceleration'] else 'off'}{lvl}")
         if 'scroll_browsing_mode' in info:
             print(f"  Browsing mode:      {'on' if info['scroll_browsing_mode'] else 'off'}")
         if 'smart_tracking' in info:
