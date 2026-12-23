@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import NamedTuple
 
 from .profiles import Window
@@ -46,11 +47,19 @@ def retrying(state) -> str:
     return f' (retrying in {(milliseconds + 999) // 1000} s)' if milliseconds > 0 else ''
 
 
-def mouse_state(status, model, discovered=()) -> MouseState:
+def without_countdown(text) -> str:
+    """The text without the seconds of retrying(), which change while it says the same."""
+    return re.sub(r' \(retrying in \d+ s\)', '', text)
+
+
+def mouse_state(status, model, discovered=(), trouble='') -> MouseState:
     """One honest summary of a mouse for the tab, banner, Status card, top bar and tray.
 
-    Gillete is named as the mouse's owner only while its session is active.
+    Gillete is named as the mouse's owner only while its session is active. `trouble` is why a service
+    that does run gives no status.
     """
+    if status is None and trouble:
+        return MouseState('error', 'Background service can’t be used', trouble)
     if status is None:
         return MouseState('off', 'Background service isn’t running', 'Start it in Settings to remap this mouse.')
     state = status['devices'][model]
@@ -58,6 +67,10 @@ def mouse_state(status, model, discovered=()) -> MouseState:
     error = state.get('error') or ''
     unplugged = connection(status, model, discovered) == NOT_CONNECTED
     if state.get('active'):
+        if missing := status.get('emergency_error'):
+            return MouseState('error', 'Buttons are on hold: ' + missing,
+                              'The emergency shortcut is not bound. Clicks wait until it is, or until Gillete '
+                              'gives this mouse back.')
         if problem:
             return MouseState('error', 'Profile file problem: ' + problem,
                               'Gillete keeps remapping this mouse with the profiles it loaded before.')
@@ -114,17 +127,16 @@ def reason(config, model, state, window) -> tuple[str, str]:
 
 
 def active_line(config, model, picked, status) -> ActiveLine:
-    pinned = config.pinned.get(model)
-    if status is None:
-        text = 'Background service isn’t reachable'
-        return ActiveLine(text, 'unpin' if pinned else None, None)
-    state = status['devices'][model]
+    state = status['devices'][model] if status is not None else {}
     if not state.get('active'):
-        text = 'Not active now · ' + mouse_state(status, model).headline
-        return ActiveLine(text, 'unpin' if pinned else 'pin' if picked != pinned else None, None)
+        text = ('Background service isn’t reachable' if status is None else
+                'Not active now · ' + mouse_state(status, model).headline)
+        # A pin is saved all the same, and used once the mouse is.
+        pinned = config.pinned.get(model)
+        return ActiveLine(text, 'pin' if picked not in (None, pinned) else 'unpin' if pinned else None, None)
     active = state.get('profile')
     why, short = reason(config, model, state, focused(status))
-    link = 'pin' if active != picked else 'unpin' if state.get('mode') == 'pinned' else None
+    link = 'unpin' if active == picked and state.get('mode') == 'pinned' else 'pin'
     if active == picked:
         return ActiveLine('Active now · ' + why, link, active)
     name = config.profiles[active].name if active in config.profiles else active

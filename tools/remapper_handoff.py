@@ -1,6 +1,6 @@
 """Hand the V2 over from input-remapper and back, with a receipt.
 
-Usage: .venv/bin/python tools/remapper_handoff.py state|stop|restore RECEIPT.json
+Usage: python tools/remapper_handoff.py state|stop|restore RECEIPT.json
 
 stop: requires a RUNNING V2 preset, records its name and the SHA-256 of
 input-remapper's config.json and that preset file, then stops only the V2.
@@ -15,13 +15,11 @@ from pathlib import Path
 import sys
 import time
 
-from inputremapper.configs.paths import PathUtils
-from inputremapper.daemon import DAEMON
-
 GROUP = 'Razer Razer Naga V2 HyperSpeed'
 
 
 def files(preset):
+    from inputremapper.configs.paths import PathUtils  # Only where it is installed: the usage needs none of it.
     root = Path(PathUtils.get_config_path())
     return [root / 'config.json', root / 'presets' / PathUtils.sanitize_path_component(GROUP) / (preset + '.json')]
 
@@ -39,6 +37,7 @@ def wait(proxy, states, seconds=10):
 
 
 def main(action, receipt_path):
+    from inputremapper.daemon import DAEMON
     proxy = DAEMON.get_proxy()
     receipt = Path(receipt_path)
     state, running = proxy.get_state(GROUP), proxy.get_running_preset(GROUP)
@@ -78,4 +77,6 @@ def main(action, receipt_path):
 
 
 if __name__ == '__main__':
-    sys.exit(main(*sys.argv[1:3]))
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    sys.exit(main(*sys.argv[1:]))

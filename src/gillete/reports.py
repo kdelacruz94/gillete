@@ -100,8 +100,13 @@ def decode_wired(model, interface, raw, *, side_plate: str | None = None):
     if (model != MODELS[1] or interface not in ('00', '01', '02')
             or len(raw) != (16 if interface == '01' else 8)
             or interface == '01' and raw[0] not in range(1, 6)):
-        raise ProtocolError('Input does not match the captured V3 wired report layout')
+        raise UnexpectedInput('Input does not match the captured V3 wired report layout')
     return decode(model, interface, raw, side_plate=side_plate)
+
+
+def keyboard_frame(source, usages, mapping, model):
+    """None when the report does not say which buttons are down: they stay as they are."""
+    return None if usages is None else Frame(source, mapped(usages, mapping, model))
 
 
 def mapped(usages, mapping, model):
@@ -118,11 +123,11 @@ def decode(model: str, interface: str, raw: bytes, *, side_plate: str | None = N
         raise ProtocolError('Unknown mouse or empty HID input')
     if interface == '00':
         if len(raw) != 8:
-            raise ProtocolError('Unknown pointer report length')
+            raise UnexpectedInput('Unknown pointer report length')
         buttons, reserved, pan, wheel, x, y = struct.unpack('<BBbbhh', raw)
         button_map = {**BUTTONS, **TWO_BUTTON_EXTRA} if (model == MODELS[1] and side_plate == '2-button') else BUTTONS
         if reserved or buttons & ~sum(button_map):
-            raise ProtocolError('Unsupported button plate or pointer report bits')
+            raise UnexpectedInput('Unsupported button plate or pointer report bits')
         held = frozenset(control for bit, control in button_map.items() if buttons & bit)
         motion = tuple((axis, value) for axis, value in (('REL_X', x), ('REL_Y', y)) if value)
         pulses = []
@@ -136,14 +141,14 @@ def decode(model: str, interface: str, raw: bytes, *, side_plate: str | None = N
                 pulses.append((control, abs(pan)))
         return Frame('00:pointer', held, motion, tuple(pulses))
     if interface == '02':
-        return Frame('02:keyboard', mapped(keyboard_usages(raw, numbered=False), SIDE_USAGES, model))
+        return keyboard_frame('02:keyboard', keyboard_usages(raw, numbered=False), SIDE_USAGES, model)
     if interface == '01':
         if raw[0] == 4:
             if len(raw) != 16:
-                raise ProtocolError('Unknown vendor-button report length')
+                raise UnexpectedInput('Unknown vendor-button report length')
             return Frame('01:vendor', mapped(set(raw[1:]) - {0}, VENDOR, model))
         if raw[0] == 1:
-            return Frame('01:keyboard', mapped(keyboard_usages(raw, numbered=True), TRANSLATED, model))
+            return keyboard_frame('01:keyboard', keyboard_usages(raw, numbered=True), TRANSLATED, model)
         # Reports 5/8/9 carry device-state notifications, and a zero Consumer
         # Control report (ID 2) releases consumer keys on RF link drop.
         if notification_kind('01', raw) is not None:

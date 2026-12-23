@@ -1,0 +1,99 @@
+"""A mouse in memory that answers the settings commands."""
+
+from gillete.protocol import Command, DeviceStatusError, ProtocolError
+
+
+class FakeHardwareIO:
+    """In-memory Razer command responder covering Class 0x00, 0x02, 0x07, 0x0B, 0x0F, 0x15."""
+
+    def __init__(self, product: int, serial: str = 'SN-TEST-0001', mode: int = 3):
+        self.product = product
+        self.serial = serial
+        self.mode = mode
+        self.mismatch_setters: set[tuple[int, int]] = set()
+        self.fail_getters: set[tuple[int, int]] = set()
+        self.writes: list[tuple[int, int, bytes]] = []
+        self.state: dict[tuple, bytes] = {
+            (0, 0x85): bytes((2,)),                      # 500 Hz
+            (7, 0x80): bytes((0, 0xCC)),                 # 80% battery
+            (7, 0x81): bytes((0x4D,)),                   # ~30% low power
+            (7, 0x82): bytes((0x80,)),                   # 50% LED max battery
+            (7, 0x83): (60).to_bytes(2, 'big'),          # 60s sleep
+            (7, 0x84): bytes((0, 0)),                    # not charging
+            (7, 0x8B): bytes((1, 1, 0, 60, 0x20)),       # time to dim
+            (7, 0x93): bytes((1, 1, 2)),                 # smart dim off
+            (7, 0x94): bytes((0,)),                      # alkaline curve
+            (7, 0x95): bytes((0,)),                      # low power inactive
+            (15, 0x80): bytes((1, 0, 0, 0, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0)) + bytes(65),
+            (15, 0x84, 1): bytes((1, 1, 0)),
+            (15, 0x84, 4): bytes((1, 4, 0)),
+            (15, 0x84, 5): bytes((1, 5, 85)),            # 34% side keypad backlight
+            (15, 0x82, 1): bytes((1, 1, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (15, 0x82, 4): bytes((1, 4, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (15, 0x82, 5): bytes((1, 5, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (2, 0xB0): bytes((1, 0)),                    # tactile
+            (2, 0x96): bytes((1, 0)),                    # scroll accel off
+            (2, 0x97): bytes((1, 0)),                    # Smart-Reel auto off (variable-length reply)
+            (2, 0xA2): bytes((1, 2)),                    # scroll accel level 2
+            (2, 0xA3): bytes((1, 2)),                    # Smart-Reel threshold level 2
+            (0x15, 0x80): bytes((1, 1)),                 # standard preset
+            (0x15, 0x87): bytes((1, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0)),
+            (0x15, 0x88): bytes((0,)),                   # browsing mode off
+            (0x0B, 0x83): bytes((0, 4, 1)),              # Smart Tracking on
+            (0x0B, 0x8B): bytes((0, 4, 1, 1)),           # Lift-off symmetric medium (mode=1, height=1)
+        }
+
+    def device_serial(self) -> str:
+        return self.serial
+
+    def execute(self, command: Command) -> bytes:
+        if (command.category, command.operation) == (0, 0x84):
+            return bytes((self.mode, 0))
+        return self._exchange(command)
+
+    def _exchange(self, command: Command) -> bytes:
+        cat, op, payload = command.category, command.operation, command.payload
+        if (cat, op) in self.fail_getters:
+            raise DeviceStatusError(3)
+        if (cat, op) == (0, 0x84):
+            return bytes((self.mode, 0))
+        if (cat, op) == (15, 0x84):
+            return self.state[(15, 0x84, payload[1])]
+        if (cat, op) == (15, 0x82):
+            return self.state[(15, 0x82, payload[1])]
+        if (cat, op) in self.state:
+            return self.state[(cat, op)]
+        # Setters
+        self.writes.append((cat, op, payload))
+        if (cat, op) in self.mismatch_setters:
+            return payload  # Accept wire ACK without mutating state -> triggers readback mismatch
+        setter_map = {
+            (7, 0x03): (7, 0x83),
+            (7, 0x01): (7, 0x81),
+            (7, 0x14): (7, 0x94),
+            (7, 0x02): (7, 0x82),
+            (7, 0x13): (7, 0x93),
+            (2, 0x30): (2, 0xB0),
+            (2, 0x16): (2, 0x96),
+            (2, 0x17): (2, 0x97),
+            (2, 0x22): (2, 0xA2),
+            (2, 0x23): (2, 0xA3),
+            (0x15, 0x00): (0x15, 0x80),
+            (0x15, 0x08): (0x15, 0x88),
+            (0x0B, 0x03): (0x0B, 0x83),
+            (0x0B, 0x0B): (0x0B, 0x8B),
+        }
+        if (cat, op) == (2, 0x17):
+            self.state[(2, 0x97)] = payload[:2]
+            return payload[:2]
+        if (cat, op) == (15, 0x04):
+            self.state[(15, 0x84, payload[1])] = payload
+            return payload
+        if (cat, op) == (15, 0x02):
+            padded = payload + bytes(max(0, 80 - len(payload)))
+            self.state[(15, 0x82, payload[1])] = padded
+            return payload
+        if (cat, op) in setter_map:
+            self.state[setter_map[(cat, op)]] = payload
+            return payload
+        raise ProtocolError(f'Unexpected command ({cat:#x}, {op:#x})')

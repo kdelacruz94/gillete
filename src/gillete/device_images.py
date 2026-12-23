@@ -261,7 +261,7 @@ class DeviceImages:
                 if self.cancel.is_set():
                     break
                 written.append(self.save(key, process(data, source), source))
-            except Exception as error:  # noqa: BLE001 - reported per picture below
+            except Exception as error:
                 problems.append((key, str(error) or type(error).__name__))
         if problems and not self.cancel.is_set():
             raise ImageError(failures(problems))

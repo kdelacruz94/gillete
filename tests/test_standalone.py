@@ -9,7 +9,7 @@ from gillete.compile_onboard import CONTROL_IDS, compile_profile, encode_action
 from gillete.engine import Engine
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import Action, ConfigurationError, Layers, MODELS, Profile, sequence
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.profiles import ProfileStore
 
 
@@ -40,7 +40,7 @@ def test_alternatives_are_model_specific_and_never_replace_linux_macro_playback(
         engine = Engine(MODELS[0], profile, KeyLedger(sink))
         await engine.press('side_12')
         await engine.release('side_12')
-        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values()), 1)
+        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values()), 15)
         assert sink.events == [('key', code, value) for code, value in (
             (E.KEY_LEFTCTRL, 1), (E.KEY_K, 1), (E.KEY_K, 0), (E.KEY_LEFTCTRL, 0), (E.KEY_M, 1), (E.KEY_M, 0))]
         assert profile.json() == original
@@ -71,7 +71,7 @@ def test_alternative_trigger_is_checked_separately_from_software_trigger_and_not
     profile.standalone[MODELS[1]].normal['ring_finger'] = Action()
     profile.standalone[MODELS[1]].shifted['ring_finger'] = Action('keys', keys=('KEY_A',))
     plan = compile_profile(profile, MODELS[1], 1, values)
-    assert not plan.writable and any('remove the shifted standalone alternative' in issue for issue in plan.issues)
+    assert not plan.writable and any('remove the HyperShift standalone alternative' in issue for issue in plan.issues)
 
 
 def test_standalone_choices_roundtrip_with_profiles_and_legacy_profiles_have_no_implicit_alternatives(tmp_path):

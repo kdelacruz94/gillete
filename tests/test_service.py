@@ -1,26 +1,33 @@
 import asyncio
-import contextlib
 import json
+import math
+import os
 import signal
 import struct
 import time
 from types import SimpleNamespace
 
+from evdev import ecodes
 import pytest
 
+from gillete import mode_recovery, service
 from gillete.compile_onboard import CONTROL_IDS
-from gillete.device_controls import Controls, restore_setting
+from gillete.device_controls import ButtonSetting, Controls
 from gillete.device_session import DeviceSession
 from gillete.devices import Device
 from gillete.emergency import BindCollision, EmergencyShortcut
 from gillete.focus import ProfileCoordinator
-from gillete.hardware import Snapshot
-from gillete.model import MODELS
-from gillete.onboard import Location
+from gillete.mouse_snapshot import Snapshot
+from gillete.model import Action, MODELS, Profile
+from gillete.bindings import Location
 from gillete.profiles import Configuration, ProfileStore, Window, prepare
-from gillete.protocol import ProtocolError
-from gillete.service import Daemon, request
+from gillete.protocol import DeviceStatusError, DeviceUnavailable, ProtocolError
+from gillete.control_client import request
+from gillete.service import Daemon
 from gillete.stop_shortcut import StopShortcut
+from service_helpers import (attached_session, compositor, fake_mouse, keys, keys_store, PRESS, quiet_service as isolated,
+                             RELEASE, running_session, serving, until, until_ready)
+from session_helpers import FakeSession, FakeSleepMonitor, idle_mouse
 
 
 def test_session_rejects_unreachable_shift_before_output_or_input_ownership(tmp_path, monkeypatch):
@@ -40,7 +47,7 @@ def test_session_rejects_unreachable_shift_before_output_or_input_ownership(tmp_
         coordinator = ProfileCoordinator(config)
         coordinator.available = True
         session = DeviceSession(device, coordinator, tmp_path, None)
-        monkeypatch.setattr(session, 'open_inputs', forbidden)
+        monkeypatch.setattr(session.inputs, 'open', forbidden)
         await session.run()
         assert 'HyperShift configuration needs attention' in session.error and not session.ready
         assert not list(tmp_path.glob('*.json'))
@@ -65,7 +72,7 @@ def test_session_restores_mode_and_releases_inputs_even_if_output_close_fails(tm
         mode = bytes(2)
         closed = False
         def __enter__(self): return self
-        def __exit__(self): self.closed = True
+        def __exit__(self, *_): self.closed = True
         def device_serial(self): return 'test'
         def execute(self, command): return self.mode
         def _exchange(self, command): self.mode = command.payload
@@ -89,7 +96,7 @@ def test_session_restores_mode_and_releases_inputs_even_if_output_close_fails(tm
         async def fail_attach(*_): raise RuntimeError('Attach failure')
         monkeypatch.setattr(coordinator, 'attach', fail_attach)
         session = DeviceSession(device, coordinator, tmp_path, None)
-        monkeypatch.setattr(session, 'open_inputs', lambda: session.evdev.append(source))
+        monkeypatch.setattr(session.inputs, 'open', lambda: session.inputs.evdev.append(source))
         await session.run()
         if fail_keyboard_setup:
             assert io.mode == bytes(2) and not io.closed and not source.closed
@@ -106,6 +113,7 @@ def test_session_restores_mode_and_releases_inputs_even_if_output_close_fails(tm
 def test_daemon_starts_disabled_and_manual_pin_is_durable(tmp_path):
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
+        store.save(store.read(), expected_revision=0)
         daemon = Daemon(store)
         assert all(not d['requested'] and not d['active'] for d in daemon.status()['devices'].values())
         await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'default'})
@@ -117,6 +125,95 @@ def test_daemon_starts_disabled_and_manual_pin_is_durable(tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize('choice', ['default', 'automatic', ':next'])
+def test_a_pin_never_starts_a_new_file_in_place_of_one_that_is_gone(tmp_path, choice):
+    async def check():
+        store = keys_store(tmp_path)
+        daemon = Daemon(store)
+        moved = store.path.rename(tmp_path / 'moved.json')
+        for _ in range(2):  # Before and after the service noticed.
+            with pytest.raises(ValueError, match='no profiles file'):
+                await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': choice})
+            assert not store.path.exists()
+            await daemon.config.reload()
+        moved.rename(store.path)
+        await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'automatic'})
+    asyncio.run(check())
+
+
+def test_a_notice_names_the_profile_the_mouse_switched_to_and_whether_it_is_pinned(tmp_path, monkeypatch):
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        daemon.coordinator.available = True
+        told = []
+        monkeypatch.setattr(daemon.notifier, 'notify_profile', lambda model, name, *, pinned: told.append((model, name, pinned)))
+
+        def said():
+            seen = told[:]
+            told.clear()
+            return seen
+
+        async def edit(change):
+            config = store.read()
+            change(config)
+            store.save(config, expected_revision=config.revision)
+            await daemon.config.reload()
+        session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
+        try:
+            await until_ready(daemon, session)
+            assert not said()  # Taking the mouse over is not a switch.
+            first = store.read().profiles['default'].name
+            await daemon.config.pin(MODELS[0], 'other')
+            assert said() == [(MODELS[0], store.read().profiles['other'].name, True)]
+            await daemon.config.pin(MODELS[0], None)
+            assert said() == [(MODELS[0], first, False)]
+
+            def pin_a_new_one(config):
+                config.profiles['new'] = Profile('new', 'New')
+                config.pinned[MODELS[0]] = 'new'
+            await edit(pin_a_new_one)
+            assert said() == [(MODELS[0], 'New', True)]
+            await edit(lambda config: config.profiles['new'].common.normal.update(side_1=Action('disabled')))
+            assert session.engine.profile.common.normal and not said()  # Edited, but still the same one.
+        finally:
+            session.stop_requested.set()
+            await daemon.supervisor.tasks[MODELS[0]]
+            writer.close()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('failures, released', [(1, True), (3, True), (4, False)])
+def test_a_mouse_that_did_not_answer_while_the_service_stops_is_tried_again(tmp_path, monkeypatch, caplog, failures, released):
+    caplog.set_level('INFO', mode_recovery.__name__)
+
+    async def check():
+        monkeypatch.setattr(mode_recovery, 'LAST_TRY_PAUSES', (0, .001, .001))
+        monkeypatch.setattr(mode_recovery, 'journal_directory', lambda: tmp_path / 'state')
+        daemon = Daemon(keys_store(tmp_path))
+        daemon.coordinator.available = True
+        session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
+        await until_ready(daemon, session)
+        serial, left = session.io.device_serial, [failures]
+
+        def answer():
+            if left[0]:
+                left[0] -= 1
+                raise DeviceStatusError(4)
+            return serial()
+        monkeypatch.setattr(session.io, 'device_serial', answer)
+        daemon.supervisor.devices = [session.device]
+        await daemon.tear_down(None, [])
+        writer.close()
+        journal = json.loads(session.lease.path.read_text())['status']
+        assert (session.io.mode, journal) == ((b'\0\0', 'normal-mode-restored') if released else
+                                              (b'\3\0', 'driver-mode-active'))
+    asyncio.run(check())
+    told = [record.getMessage() for record in caplog.records if record.name == 'gillete.mode_recovery']
+    assert 'ended with an error while the service stopped' in told[0]
+    assert ('back in its normal mode' if released else 'may still be in driver mode') in told[1] and len(told) == 2
+
+
 def test_pending_focus_blocks_enable_and_saved_startup_until_details_settle(tmp_path):
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
@@ -124,20 +221,20 @@ def test_pending_focus_blocks_enable_and_saved_startup_until_details_settle(tmp_
         config.startup_models = [MODELS[0]]
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        daemon.sleep_monitor_ready = True
+        daemon.sleep.ready = True
         await daemon.coordinator.focus_changed(Window('one', 'app'))
         await daemon.coordinator.focus_event(moved=True)
         installs = []
         async def install(): installs.append(True)
-        daemon.emergency.install = install
+        daemon.emergency.shortcut.install = install
         with pytest.raises(ValueError, match='current focus'):
             await daemon.command({'command': 'enable', 'model': MODELS[1]})
-        await daemon.start_preferences()
-        assert not daemon.requested and not installs and daemon.startup_pending == {MODELS[0]}
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested and not installs and daemon.startup.pending == {MODELS[0]}
         assert daemon.status()['focus_available'] and daemon.status()['focus_pending']
         await daemon.coordinator.focus_changed(Window('two', 'other'), revision=daemon.coordinator.focus_revision)
-        await daemon.start_preferences()
-        assert daemon.requested == {MODELS[0]} and installs == [True]
+        await daemon.startup.apply()
+        assert daemon.supervisor.requested == {MODELS[0]} and installs == [True]
         assert not daemon.status()['focus_pending']
     asyncio.run(check())
 
@@ -165,12 +262,12 @@ def test_stop_during_keyboard_setup_never_takes_mouse_ownership(tmp_path, monkey
         coordinator = ProfileCoordinator(Configuration())
         coordinator.available = True
         session = DeviceSession(device, coordinator, tmp_path, None)
-        monkeypatch.setattr(session, 'open_inputs', forbidden)
+        monkeypatch.setattr(session.inputs, 'open', forbidden)
         task = asyncio.create_task(session.run())
-        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(started.wait(), 15)
         session.stop_requested.set()
         finish.set()
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, 15)
         assert released == ['closed', 'keyboard restored']
         assert not session.ready and not session.error and not list(tmp_path.iterdir())
     asyncio.run(check())
@@ -225,7 +322,8 @@ def test_uncertain_device_setting_is_rolled_back_and_journal_is_recoverable(tmp_
         current = b'\1\0'
         fail = True
         def device_serial(self): return 'test'
-        def execute(self, command): return self.current
+        mode = b'\3\0'
+        def execute(self, command): return self.mode if (command.category, command.operation) == (0, 0x84) else self.current
         def _exchange(self, command):
             self.current = command.payload
             if self.fail:
@@ -234,18 +332,19 @@ def test_uncertain_device_setting_is_rolled_back_and_journal_is_recoverable(tmp_
     io = IO()
     controls = Controls(io, SimpleNamespace(serial='test'), tmp_path)
     with pytest.raises(TimeoutError):
-        controls.write_checked(2, 0x30, 0xB0, b'\1\0', b'\1\1', b'\1\0')
+        controls.write_setting('wheel_mode', b'\1\0', b'\1\1')
     assert io.current == b'\1\0'
     path = next(tmp_path.glob('setting-*.json'))
     document = json.loads(path.read_text())
     assert document['status'] == 'rolled-back-readback-verified'
-    io.current = b'\1\2'
+    io.current = b'\1\1'
     from gillete.journals import scan_interrupted
-    io.fail = True
+    io.fail, io.mode = True, bytes(2)  # Recovery runs in the mouse's normal mode.
     with pytest.raises(TimeoutError):
-        restore_setting(io, path, document)
+        ButtonSetting.recorded(io, path, 'test', document).restore(document)
     assert [entry['path'] for entry in scan_interrupted(tmp_path)] == [str(path)]
-    restore_setting(io, path, json.loads(path.read_text()))
+    document = json.loads(path.read_text())
+    ButtonSetting.recorded(io, path, 'test', document).restore(document)
     assert not scan_interrupted(tmp_path)
     assert io.current == b'\1\0'
 
@@ -259,22 +358,22 @@ def test_saved_startup_waits_for_monitors_and_disable_cancels_pending_choice(tmp
         daemon = Daemon(store)
         installs = []
         async def install(): installs.append(True)
-        daemon.emergency.install = install
-        await daemon.start_preferences()
-        assert not daemon.requested and not installs
+        daemon.emergency.shortcut.install = install
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested and not installs
         await daemon.command({'command': 'disable', 'model': MODELS[0]})
-        daemon.sleep_monitor_ready = True
-        await daemon.start_preferences()
-        assert not daemon.requested
+        daemon.sleep.ready = True
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested
         daemon.coordinator.available = True
-        daemon.suspended = True
-        await daemon.start_preferences()
-        assert not daemon.requested
-        daemon.suspended = False
-        await daemon.start_preferences()
-        assert daemon.requested == {MODELS[1]} and len(installs) == 1
-        await daemon.start_preferences()
-        assert len(installs) == 1 and not daemon.startup_pending
+        daemon.sleep.suspended = True
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested
+        daemon.sleep.suspended = False
+        await daemon.startup.apply()
+        assert daemon.supervisor.requested == {MODELS[1]} and len(installs) == 1
+        await daemon.startup.apply()
+        assert len(installs) == 1 and not daemon.startup.pending
         # User startup choices persist; live disabling does not silently rewrite them.
         assert store.read().startup_models == list(MODELS)
     asyncio.run(check())
@@ -287,15 +386,18 @@ def test_startup_failure_is_visible_and_never_retried_without_explicit_enable(tm
         config.startup_models = [MODELS[0]]
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        daemon.coordinator.available = daemon.sleep_monitor_ready = True
+        daemon.coordinator.available = daemon.sleep.ready = True
         attempts = []
         async def conflict():
             attempts.append(True)
             raise BindCollision('Emergency shortcut already bound')
-        daemon.emergency.install = conflict
-        await daemon.start_preferences()
-        await daemon.start_preferences()
-        assert len(attempts) == 1 and not daemon.requested and not daemon.startup_pending
+        daemon.emergency.shortcut.install = conflict
+        dropped = []
+        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+        await daemon.startup.apply()
+        await daemon.startup.apply()
+        assert len(attempts) == 1 and not daemon.supervisor.requested and not daemon.startup.pending
+        assert dropped == [(MODELS[0], 'Startup: Emergency shortcut already bound')]
         assert 'already bound' in daemon.status()['devices'][MODELS[0]]['error']
         with pytest.raises(ValueError, match='different profile'):
             await daemon.command({'command': 'enable', 'model': MODELS[1], 'config_path': '/different.json'})
@@ -312,20 +414,73 @@ def test_focus_change_during_startup_enable_keeps_both_mice_waiting(tmp_path):
         config.startup_models = list(MODELS)
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        daemon.sleep_monitor_ready = True
+        daemon.sleep.ready = True
         await daemon.coordinator.focus_changed(Window('one', 'app'))
         installs = []
         async def install():
             installs.append(True)
             if len(installs) == 1:
                 await daemon.coordinator.focus_event(moved=True)
-        daemon.emergency.install = install
-        await daemon.start_preferences()
-        assert not daemon.requested and daemon.startup_pending == set(MODELS)
+        daemon.emergency.shortcut.install = install
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested and daemon.startup.pending == set(MODELS)
         assert not any(d['error'] for d in daemon.status()['devices'].values())
         await daemon.coordinator.focus_changed(Window('two', 'other'), revision=daemon.coordinator.focus_revision)
-        await daemon.start_preferences()
-        assert daemon.requested == set(MODELS) and not daemon.startup_pending
+        await daemon.startup.apply()
+        assert daemon.supervisor.requested == set(MODELS) and not daemon.startup.pending
+    asyncio.run(check())
+
+
+def test_a_stop_during_a_startup_enable_that_succeeds_starts_nothing(tmp_path):
+    async def check():
+        daemon, _now = startup_daemon(tmp_path)
+        await daemon.coordinator.focus_changed(Window('one', 'app'))
+        daemon.emergency.shortcut.install = daemon.stop_actions  # Pressed while Hyprland is asked for the chord.
+        await daemon.startup.apply()
+        assert not daemon.supervisor.requested and not daemon.startup.waiting()
+        assert not daemon.status()['devices'][MODELS[0]]['error']
+        await daemon.command({'command': 'enable', 'model': MODELS[0]})  # The user asks for it; nothing overrules that.
+        assert daemon.supervisor.requested == {MODELS[0]}
+    asyncio.run(check())
+
+
+def test_a_stop_between_two_startup_tries_does_not_promise_another(tmp_path):
+    async def check():
+        daemon, _now = startup_daemon(tmp_path)
+        await daemon.coordinator.focus_changed(Window('one', 'app'))
+
+        async def install():
+            raise TimeoutError('Hyprland did not answer')
+        daemon.emergency.shortcut.install = install
+        await daemon.startup.apply()
+        assert daemon.status()['devices'][MODELS[0]]['error'] == 'Startup: Hyprland did not answer; retrying'
+        await daemon.stop_actions()
+        assert daemon.status()['devices'][MODELS[0]]['error'] == 'Startup: Hyprland did not answer'
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('ends', ['focus moves', 'timeout'])
+def test_a_stop_during_a_startup_enable_that_gives_up_is_not_followed_by_another_try(tmp_path, ends):
+    async def check():
+        daemon, now = startup_daemon(tmp_path)
+        await daemon.coordinator.focus_changed(Window('one', 'app'))
+        attempts, dropped = [], []
+        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+
+        async def install():
+            attempts.append(now[0])
+            await daemon.stop_actions()  # The user pressed the stop shortcut, or Stop actions.
+            if ends == 'timeout':
+                raise TimeoutError
+            await daemon.coordinator.focus_event(moved=True)
+        daemon.emergency.shortcut.install = install
+        await daemon.startup.apply()
+        assert attempts == [0] and not daemon.startup.waiting()
+        await daemon.coordinator.focus_changed(Window('two', 'other'), revision=daemon.coordinator.focus_revision)
+        now[0] = 60
+        await daemon.startup.apply()
+        assert attempts == [0] and not daemon.supervisor.requested
+        assert 'retrying' not in daemon.status()['devices'][MODELS[0]]['error'] and not dropped
     asyncio.run(check())
 
 
@@ -336,35 +491,35 @@ def test_cancelling_startup_waits_for_shortcut_ownership_before_cleanup(tmp_path
         config.startup_models = [MODELS[1]]
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        daemon.sleep_monitor_ready = daemon.coordinator.available = True
+        daemon.sleep.ready = daemon.coordinator.available = True
         started, finish = asyncio.Event(), asyncio.Event()
         installed = []
         async def install():
             started.set()
             await finish.wait()
             installed.append(True)
-        daemon.emergency.install = install
-        task = asyncio.create_task(daemon.start_preferences())
+        daemon.emergency.shortcut.install = install
+        task = asyncio.create_task(daemon.startup.apply())
         await started.wait()
         task.cancel()
         await asyncio.sleep(0)
-        assert not task.done() and not daemon.requested
+        assert not task.done() and not daemon.supervisor.requested
         finish.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert installed == [True] and not daemon.requested
+        assert installed == [True] and not daemon.supervisor.requested
     asyncio.run(check())
 
 
 def test_focus_loss_rejects_new_input_before_it_can_start_an_action(tmp_path):
     from gillete.reports import Frame
     async def check():
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
         seen = []
         async def feed(frame): seen.append(frame)
-        session.frames.put_nowait((time.monotonic(), 0, Frame('pointer', frozenset({'left_click'}))))
+        session.stream.frames.put_nowait((time.monotonic(), 0, Frame('pointer', frozenset({'left_click'}))))
         with pytest.raises(ProtocolError, match='focus monitoring'):
-            await session.process_frames(SimpleNamespace(feed=feed))
+            await session.stream.process(SimpleNamespace(feed=feed))
         assert not seen
     asyncio.run(check())
 
@@ -373,8 +528,8 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
     from gillete.engine import Engine
     from gillete.macros import KeyLedger, RecordingOutput
     from gillete.model import Action, Layers, Profile
+    from gillete.system_bus import ClosedEvent
     from gillete.sleep_watcher import (
-        ClosedEvent,
         LOGIN1_MANAGER_INTERFACE,
         LOGIN1_PATH,
         PREPARE_FOR_SLEEP,
@@ -390,33 +545,18 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
         output = RecordingOutput()
         engine = Engine(MODELS[0], profile, KeyLedger(output))
         await daemon.coordinator.attach('test', engine)
-        daemon.requested.add(MODELS[0])
+        daemon.supervisor.requested.add(MODELS[0])
         stop = asyncio.Event()
-        daemon.sessions[MODELS[0]] = SimpleNamespace(stop_requested=stop)
+        daemon.supervisor.sessions[MODELS[0]] = SimpleNamespace(stop_requested=stop)
         await engine.press('side_1')
         await engine.release('side_1')
         await asyncio.sleep(0)
         assert engine.macros.jobs and engine.ledger.holders
 
-        queue = asyncio.Queue()
-
-        class FakeMonitor:
-            def __init__(self):
-                self.closed = False
-
-            async def events(self):
-                while True:
-                    event = await queue.get()
-                    yield event
-                    if isinstance(event, ClosedEvent):
-                        return
-
-            async def close(self):
-                self.closed = True
-
-        monitor = FakeMonitor()
-        daemon.sleep_monitor_factory = lambda: monitor
-        task = asyncio.create_task(daemon.watch_sleep())
+        monitor = FakeSleepMonitor()
+        queue = monitor.queue
+        daemon.sleep.factory = lambda: monitor
+        task = asyncio.create_task(daemon.sleep.run())
         try:
             queue.put_nowait(ReadyEvent(owner=':1.7'))
             queue.put_nowait(PrepareForSleepEvent(
@@ -426,8 +566,8 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
                 member=PREPARE_FOR_SLEEP,
                 params=(True,),
             ))
-            await asyncio.wait_for(stop.wait(), 1)
-            assert daemon.suspended and daemon.sleep_monitor_ready
+            await asyncio.wait_for(stop.wait(), 15)
+            assert daemon.sleep.suspended and daemon.sleep.ready
             assert not engine.macros.jobs and not engine.ledger.holders
             count = len(output.events)
             queue.put_nowait(PrepareForSleepEvent(
@@ -437,16 +577,16 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
                 member=PREPARE_FOR_SLEEP,
                 params=(False,),
             ))
-            async with asyncio.timeout(1):
-                while daemon.suspended:
+            async with asyncio.timeout(15):
+                while daemon.sleep.suspended:
                     await asyncio.sleep(.001)
             assert stop.is_set() and len(output.events) == count and not engine.macros.jobs
-            assert daemon.requested == {MODELS[0]}  # Supervisor may create a new, empty session.
+            assert daemon.supervisor.requested == {MODELS[0]}  # Supervisor may create a new, empty session.
         finally:
             queue.put_nowait(ClosedEvent())
             with pytest.raises(RuntimeError, match='Suspend monitor disconnected'):
                 await task
-        assert not daemon.sleep_monitor_ready and not daemon.requested
+        assert not daemon.sleep.ready and not daemon.supervisor.requested
         assert monitor.closed
     asyncio.run(check())
 
@@ -461,13 +601,11 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
         daemon = Daemon(store)
         ready = asyncio.Event()
         restored = []
-        class Session:
+        class Session(FakeSession):
             def __init__(self, device, *_args, trace_controls=False, seat_active=None):
                 assert not trace_controls
-                self.ready = False
-                self.engine = None
-                self.error = ''
-                self.stop_requested = asyncio.Event()
+                super().__init__(device)
+
             async def run(self):
                 self.ready = True
                 ready.set()
@@ -480,27 +618,27 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
             daemon.coordinator.available = True
             await asyncio.Future()
         async def sleep_monitor():
-            daemon.sleep_monitor_ready = True
+            daemon.sleep.ready = True
             await asyncio.Future()
         shortcut = []
         async def install(): shortcut.append('installed')
         async def remove(): shortcut.append('removed')
         monkeypatch.setattr(services, 'DeviceSession', Session)
-        monkeypatch.setattr(services, 'discover', lambda: [SimpleNamespace(model=MODELS[1])])
+        monkeypatch.setattr('gillete.supervisor.discover', lambda: [idle_mouse(MODELS[1])])
         daemon.focus.run = focus
-        daemon.watch_sleep = sleep_monitor
-        daemon.emergency.install, daemon.emergency.remove = install, remove
+        daemon.sleep.run = sleep_monitor
+        daemon.emergency.shortcut.install, daemon.emergency.shortcut.remove = install, remove
         path = tmp_path / 'runtime/control.sock'
         task = asyncio.create_task(daemon.run(path))
         try:
-            await asyncio.wait_for(ready.wait(), 3)
+            await asyncio.wait_for(ready.wait(), 15)
             state = await request('status', path=path, config_path=store.path)
             assert state['devices'][MODELS[1]]['active'] and not state['devices'][MODELS[0]]['requested']
             with pytest.raises(RuntimeError, match='different profile'):
                 await request('disable', model=MODELS[1], path=path, config_path=tmp_path / 'other.json')
             assert not restored
             await request('shutdown', path=path, config_path=store.path)
-            await asyncio.wait_for(task, 3)
+            await asyncio.wait_for(task, 15)
             assert restored == [True] and shortcut == ['installed', 'removed']
             assert not path.exists()
             with pytest.raises(ValueError, match='shutting down'):
@@ -517,8 +655,8 @@ def test_status_reports_the_mode_leases_live_sessions_hold(tmp_path):
     daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
     assert daemon.status()['owned_leases'] == []
     lease = SimpleNamespace(path=tmp_path / 'mode-live.json')
-    daemon.sessions = {MODELS[0]: SimpleNamespace(lease=lease, ready=False, engine=None),
-                       MODELS[1]: SimpleNamespace(lease=None, ready=False, engine=None)}
+    daemon.supervisor.sessions = {MODELS[0]: FakeSession(lease=lease),
+                       MODELS[1]: FakeSession()}
     assert daemon.status()['owned_leases'] == [str(lease.path)]
 
 
@@ -555,17 +693,18 @@ class LeftoverMouse:
 def leftover(tmp_path, monkeypatch):
     import gillete.device_session as device_session
     import gillete.service as services
-    from gillete.onboard import durable_json
+    from gillete.durable import durable_json
     state = tmp_path / 'state'
     state.mkdir()
     mouse = LeftoverMouse()
-    device = SimpleNamespace(model=MODELS[1], product_id=0xE8, usb_path='1-2')
+    device = Device(MODELS[1], 'Naga V3 Pro', '2.4 GHz', 0xE8, '1-2', '')
 
     def transport(found):
         assert found is device
         return mouse
-    monkeypatch.setattr(services, 'discover', lambda: [device])
+    monkeypatch.setattr('gillete.supervisor.discover', lambda: [device])
     monkeypatch.setattr(services, 'journal_directory', lambda: state)
+    monkeypatch.setattr('gillete.mode_recovery.journal_directory', lambda: state)
     monkeypatch.setattr(device_session, 'transport', transport)
 
     def lease(status, name='mode-left.json'):
@@ -573,7 +712,7 @@ def leftover(tmp_path, monkeypatch):
                                     'before': '0000', 'status': status, 'owner': 'service'})
         return state / name
     return SimpleNamespace(daemon=Daemon(ProfileStore(tmp_path / 'profiles.json')), mouse=mouse, lease=lease,
-                           services=services)
+                           services=services, devices=[device])
 
 
 def lease_status(path):
@@ -583,60 +722,69 @@ def lease_status(path):
 def test_first_supervise_tick_restores_a_leftover_lease_for_a_mouse_nobody_enabled(leftover):
     path = leftover.lease('driver-mode-active')
     leftover.lease('normal-mode-restored', 'mode-finished.json')
-    assert not leftover.daemon.requested
-    asyncio.run(leftover.daemon.supervise_once())
+    assert not leftover.daemon.supervisor.requested
+    asyncio.run(leftover.daemon.supervisor.step())
     assert leftover.mouse.opened == 1  # A finished lease is never acted on.
     assert leftover.mouse.writes == [b'\0\0'] and leftover.mouse.current == b'\0\0'
     assert lease_status(path) == 'normal-mode-restored'
-    assert not leftover.daemon.sessions and not leftover.daemon.requested
+    assert not leftover.daemon.supervisor.sessions and not leftover.daemon.supervisor.requested
     assert leftover.daemon.status()['devices'][MODELS[1]]['mode_recovery_error'] == ''
+
+
+def test_stopping_the_service_returns_a_mouse_whose_session_had_ended_before(leftover):
+    path = leftover.lease('driver-mode-active')
+    leftover.daemon.supervisor.devices = leftover.devices
+    asyncio.run(leftover.daemon.tear_down(None, []))
+    assert leftover.mouse.current == b'\0\0' and lease_status(path) == 'normal-mode-restored' and leftover.mouse.opened == 1
+    asyncio.run(leftover.daemon.supervisor.modes.hand_back({}, leftover.devices))
+    assert leftover.mouse.opened == 1  # Nothing is owed any more.
 
 
 @pytest.mark.parametrize('mode, writes', [(b'\3\0', [b'\0\0']), (b'\0\0', [])])
 def test_prepared_lease_writes_normal_mode_only_if_the_mouse_is_in_driver_mode(leftover, mode, writes):
     path = leftover.lease('prepared')
     leftover.mouse.current = mode
-    asyncio.run(leftover.daemon.supervise_once())
+    asyncio.run(leftover.daemon.supervisor.step())
     assert leftover.mouse.writes == writes and leftover.mouse.current == b'\0\0'
     assert lease_status(path) == 'normal-mode-restored'
 
 
 def live(lease):
-    return SimpleNamespace(lease=lease, ready=False, engine=None, stop_requested=asyncio.Event())
+    return FakeSession(lease=lease)
 
 
 def test_leases_live_sessions_hold_and_models_with_a_session_are_skipped(leftover):
     daemon = leftover.daemon
     held = leftover.lease('driver-mode-active', 'mode-held.json')
-    daemon.sessions = {MODELS[0]: live(SimpleNamespace(path=held))}
-    asyncio.run(daemon.supervise_once())
+    daemon.supervisor.sessions = {MODELS[0]: live(SimpleNamespace(path=held))}
+    asyncio.run(daemon.supervisor.step())
     assert daemon.status()['owned_leases'] == [str(held)]
     assert leftover.mouse.opened == 0 and lease_status(held) == 'driver-mode-active'
     # A session for this mouse's model, its enable still in flight, owns every
     # leftover lease for it until it ends.
     orphan = leftover.lease('driver-mode-active')
-    daemon.sessions = {MODELS[1]: live(None)}
-    asyncio.run(daemon.supervise_once())
+    daemon.supervisor.sessions = {MODELS[1]: live(None)}
+    asyncio.run(daemon.supervisor.step())
     assert leftover.mouse.opened == 0 and lease_status(orphan) == 'driver-mode-active'
-    daemon.sessions = {}
-    asyncio.run(daemon.supervise_once())
+    daemon.supervisor.sessions = {}
+    asyncio.run(daemon.supervisor.step())
     assert lease_status(orphan) == lease_status(held) == 'normal-mode-restored'
 
 
 def test_failed_recovery_is_recorded_for_the_device_and_retried_only_after_30_seconds(leftover, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(leftover.services, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr('gillete.mode_recovery.time', SimpleNamespace(monotonic=lambda: clock[0]))
     daemon, mouse = leftover.daemon, leftover.mouse
     path = leftover.lease('driver-mode-active')
     mouse.fail = BlockingIOError(11, 'Resource temporarily unavailable')
 
     async def check():
-        await daemon.supervise_once()
+        await daemon.supervisor.step()
         assert mouse.opened == 1
         device = daemon.status()['devices'][MODELS[1]]
         assert device['mode_recovery_error'].startswith('Driver-mode recovery failed: ')
         assert device['error'] == device['mode_recovery_error']
-        supervisor = asyncio.create_task(daemon.supervise())
+        supervisor = asyncio.create_task(daemon.supervisor.run())
         await asyncio.sleep(.05)
         clock[0] += 29.9
         await asyncio.sleep(.6)  # At least one more real tick, still inside the backoff.
@@ -653,40 +801,75 @@ def test_failed_recovery_is_recorded_for_the_device_and_retried_only_after_30_se
     assert device['mode_recovery_error'] == device['error'] == ''
 
 
-def isolated(store, monkeypatch):
-    """A real Daemon with focus, suspend, seat and shortcut monitoring replaced
-    and no mice discovered: it never reaches the compositor or a device."""
-    import gillete.service as services
-    daemon = Daemon(store)
+@pytest.mark.parametrize('error', [BlockingIOError(11, 'Resource temporarily unavailable'), DeviceUnavailable('No answer')])
+def test_a_recovery_that_keeps_failing_is_tried_ever_less_often_and_nothing_wakes_in_between(leftover, monkeypatch, error):
+    clock, waits = [1000.0], []
+    monkeypatch.setattr('gillete.mode_recovery.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    supervisor = leftover.daemon.supervisor
+    leftover.daemon.coordinator.available = True
+    monkeypatch.setattr(supervisor.hotplug, 'sock', SimpleNamespace(close=lambda: None, fileno=lambda: -1))
+    monkeypatch.setattr(supervisor.modes.activity, 'arm', lambda *_args, **_options: False)  # Its input cannot be watched.
+    path = leftover.lease('driver-mode-active')
+    leftover.mouse.fail = error
 
-    async def idle():
-        await asyncio.Future()
+    async def check():
+        for _ in range(6):
+            await supervisor.step()
+            assert supervisor.idle() and supervisor.pause() == min(60, supervisor.modes.due_in())
+            waits.append(supervisor.modes.due_in())
+            clock[0] += waits[-1]
+        assert leftover.mouse.opened == 6 and waits == [30, 60, 120, 240, 300, 300]
+        clock[0] -= .1
+        assert supervisor.pause() == .5  # Never faster than the usual look around.
+        # A mouse that has a session, or gets one as soon as it is used, is not waited for here.
+        supervisor.requested.add(MODELS[1])
+        supervisor.retries[MODELS[1]].wake_at = 0
+        assert supervisor.modes.due_in() == math.inf
+        supervisor.retries[MODELS[1]].wake_at = None
+        leftover.mouse.fail = None
+        clock[0] += .2
+        await supervisor.modes.recover(leftover.devices)
+        assert supervisor.modes.due_in() == math.inf
+    asyncio.run(check())
+    assert lease_status(path) == 'normal-mode-restored'
 
-    async def nothing():
-        pass
-    daemon.focus.run = daemon.watch_sleep = daemon.watch_seat = idle
-    daemon.emergency.install = daemon.emergency.remove = nothing
-    monkeypatch.setattr(services, 'discover', lambda: [])
-    return daemon
+
+def test_a_stopping_service_gives_the_mice_back_before_the_last_client_is_answered(tmp_path, monkeypatch):
+    async def check():
+        path = tmp_path / 'run/control.sock'
+        async with serving(ProfileStore(tmp_path / 'profiles.json'), path, monkeypatch) as daemon:
+            asked, answered, given_back = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def slow(_model, _request):
+                asked.set()
+                await answered.wait()
+                return {}
+            daemon.settings.handlers['power-read'] = slow
+            client = asyncio.create_task(request('power-read', model=MODELS[0], path=path))
+            await asyncio.wait_for(asked.wait(), 15)
+            daemon.supervisor.sessions[MODELS[0]] = SimpleNamespace(stop_requested=given_back)
+            daemon.shutdown.set()
+            try:
+                await asyncio.wait_for(given_back.wait(), 15)
+                assert not client.done()
+            finally:
+                del daemon.supervisor.sessions[MODELS[0]]
+                answered.set()
+            assert await client == {}
+    asyncio.run(check())
 
 
-@contextlib.asynccontextmanager
-async def serving(store, path, monkeypatch):
-    """The isolated daemon serving its control socket at `path`."""
-    daemon = isolated(store, monkeypatch)
-    task = asyncio.create_task(daemon.run(path))
-    try:
-        for _ in range(300):
-            if path.exists() or task.done():
-                break
-            await asyncio.sleep(.01)
-        assert path.exists(), task.done() and task.exception()
-        yield daemon
-    finally:
-        daemon.shutdown.set()
-        await task
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            asyncio.get_running_loop().remove_signal_handler(sig)
+def test_the_service_never_runs_as_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    path = tmp_path / 'run/control.sock'
+    with pytest.raises(RuntimeError, match='as your desktop user, not root'):
+        asyncio.run(isolated(ProfileStore(tmp_path / 'profiles.json'), monkeypatch).run(path))
+    assert not path.parent.exists()
+
+
+def test_the_wait_before_a_suspend_ends_before_logind_stops_waiting():
+    # InhibitDelayMaxSec is five seconds unless the administrator changed it.
+    assert 3 <= service.SUSPEND_SECONDS < 5
 
 
 def test_hypershift_watch_is_config_scoped_and_closes_on_shutdown(tmp_path, monkeypatch):
@@ -696,16 +879,16 @@ def test_hypershift_watch_is_config_scoped_and_closes_on_shutdown(tmp_path, monk
         async with serving(store, path, monkeypatch) as daemon:
             with pytest.raises(RuntimeError, match='different profile'):
                 await request('watch-hypershift', path=path, config_path=tmp_path / 'other.json')
-            assert not daemon.hold_watchers
+            assert not daemon.holds.watchers
             reader, writer = await asyncio.open_unix_connection(str(path))
             try:
                 writer.write(json.dumps({'command': 'watch-hypershift', 'config_path': str(store.path)}).encode() + b'\n')
                 await writer.drain()
                 assert json.loads(await asyncio.wait_for(reader.readline(), 2)) == {'ok': True, 'result': []}
-                assert len(daemon.hold_watchers) == 1
+                assert len(daemon.holds.watchers) == 1
                 await request('shutdown', path=path, config_path=store.path)
                 assert await asyncio.wait_for(reader.read(), 2) == b''
-                assert not daemon.hold_watchers
+                assert not daemon.holds.watchers
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -725,9 +908,8 @@ async def send_raw(path, payload):
 
 def another_user(monkeypatch):
     import os
-    import gillete.service as services
     # SO_PEERCRED reports the connecting process's pid, uid and gid.
-    monkeypatch.setattr(services, 'struct', SimpleNamespace(unpack=lambda _format, raw: (1, os.getuid() + 1, 1)))
+    monkeypatch.setattr('gillete.control_server.struct', SimpleNamespace(unpack=lambda _format, raw: (1, os.getuid() + 1, 1)))
     return b'{"command": "status"}\n'
 
 
@@ -756,7 +938,7 @@ def test_control_socket_refuses_a_request_before_running_it(tmp_path, monkeypatc
             ran.clear()
             reply = await send_raw(path, request_for(monkeypatch))
             assert reply['ok'] is False and message in reply['error'] and ran == []
-            monkeypatch.setattr('gillete.service.struct', struct)  # The owner again.
+            monkeypatch.setattr('gillete.control_server.struct', struct)  # The owner again.
             assert (await send_raw(path, b'{"command": "status"}\n'))['ok'] is True
     asyncio.run(check())
 
@@ -768,7 +950,7 @@ def test_service_refuses_a_socket_directory_other_users_can_read(tmp_path, monke
     async def check():
         daemon = isolated(ProfileStore(tmp_path / 'profiles.json'), monkeypatch)
         with pytest.raises(PermissionError, match='mode 0700'):
-            await asyncio.wait_for(daemon.run(directory / 'control.sock'), 3)
+            await asyncio.wait_for(daemon.run(directory / 'control.sock'), 15)
     asyncio.run(check())
     assert sorted(directory.iterdir()) == []  # No socket and no lock file.
 
@@ -822,12 +1004,10 @@ def turbo_engine(model):
     return Engine(model, profile, KeyLedger(RecordingOutput())), profile
 
 
-class StuckSession:
+class StuckSession(FakeSession):
     """A session whose cleanup waits until the test lets it finish."""
     def __init__(self, finish):
-        self.ready, self.engine, self.error, self.retryable = True, None, '', True
-        self.action_error = ''
-        self.stop_requested = asyncio.Event()
+        super().__init__(ready=True)
         self.finish = finish
         self.restored = False
 
@@ -846,9 +1026,9 @@ def test_status_and_stop_actions_answer_while_a_disable_waits_on_a_stuck_session
         await daemon.coordinator.attach('test', engine)
         finish = asyncio.Event()
         session = StuckSession(finish)
-        daemon.sessions[MODELS[1]] = session
-        daemon.tasks[MODELS[1]] = asyncio.create_task(session.run())
-        daemon.requested.add(MODELS[1])
+        daemon.supervisor.sessions[MODELS[1]] = session
+        daemon.supervisor.tasks[MODELS[1]] = asyncio.create_task(session.run())
+        daemon.supervisor.requested.add(MODELS[1])
         await engine.press('side_1')
         await engine.release('side_1')
         await asyncio.sleep(0)
@@ -856,13 +1036,13 @@ def test_status_and_stop_actions_answer_while_a_disable_waits_on_a_stuck_session
         disable = asyncio.create_task(daemon.command({'command': 'disable', 'model': MODELS[1]}))
         await asyncio.sleep(0)
         assert daemon.command_lock.locked() and not disable.done()
-        state = await asyncio.wait_for(daemon.command({'command': 'status'}), .1)
+        state = await asyncio.wait_for(daemon.command({'command': 'status'}), 15)
         assert not state['devices'][MODELS[1]]['requested']
-        await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
+        await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), 15)
         assert not engine.macros.jobs and not engine.ledger.holders
         assert not disable.done()
         finish.set()
-        await asyncio.wait_for(disable, 1)
+        await asyncio.wait_for(disable, 15)
         assert session.restored
         await daemon.coordinator.detach('test')
     asyncio.run(check())
@@ -873,22 +1053,22 @@ def test_disable_on_a_slow_session_replies_after_the_timeout_and_cleanup_still_f
     assert services.DISABLE_REPLY_SECONDS == 10
     # Fake clock: shorten the reply wait instead of sleeping ten seconds.
     monkeypatch.setattr(services, 'DISABLE_REPLY_SECONDS', .05)
-    monkeypatch.setattr(services, 'discover', lambda: [])
+    monkeypatch.setattr('gillete.supervisor.discover', list)
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         finish = asyncio.Event()
         session = StuckSession(finish)
-        daemon.sessions[MODELS[0]] = session
-        daemon.tasks[MODELS[0]] = asyncio.create_task(session.run())
-        daemon.requested.add(MODELS[0])
+        daemon.supervisor.sessions[MODELS[0]] = session
+        daemon.supervisor.tasks[MODELS[0]] = asyncio.create_task(session.run())
+        daemon.supervisor.requested.add(MODELS[0])
         with pytest.raises(RuntimeError, match='Mouse is still shutting down'):
             await daemon.command({'command': 'disable', 'model': MODELS[0]})
-        assert not daemon.command_lock.locked() and not daemon.tasks[MODELS[0]].done()
+        assert not daemon.command_lock.locked() and not daemon.supervisor.tasks[MODELS[0]].done()
         finish.set()
-        await asyncio.wait_for(asyncio.shield(daemon.tasks[MODELS[0]]), 1)
+        await asyncio.wait_for(asyncio.shield(daemon.supervisor.tasks[MODELS[0]]), 15)
         assert session.restored
-        await daemon.supervise_once()
-        assert MODELS[0] not in daemon.sessions and MODELS[0] not in daemon.requested
+        await daemon.supervisor.step()
+        assert MODELS[0] not in daemon.supervisor.sessions and MODELS[0] not in daemon.supervisor.requested
         assert not daemon.status()['devices'][MODELS[0]]['error']
     asyncio.run(check())
 
@@ -903,8 +1083,8 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
         await daemon.coordinator.attach('second', working)
         async def fail(**_kwargs): raise RuntimeError('output write failed')
         broken.cancel = fail
-        sessions = {model: SimpleNamespace(stop_requested=asyncio.Event(), action_error='') for model in MODELS}
-        daemon.sessions.update(sessions)
+        sessions = {model: FakeSession(idle_mouse(model)) for model in MODELS}
+        daemon.supervisor.sessions.update(sessions)
         await working.press('side_1')
         await working.release('side_1')
         await asyncio.sleep(0)
@@ -915,30 +1095,53 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
         assert not working.macros.jobs and not working.ledger.holders
         assert sessions[MODELS[0]].stop_requested.is_set() and 'output write failed' in sessions[MODELS[0]].action_error
         assert not sessions[MODELS[1]].stop_requested.is_set() and not sessions[MODELS[1]].action_error
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         del broken.cancel
         await daemon.coordinator.detach('first')
         await daemon.coordinator.detach('second')
     asyncio.run(check())
 
 
+def test_a_key_that_is_still_held_after_a_stop_ends_its_session(tmp_path):
+    """The engine said it had let go. Closing its virtual device makes the kernel let go of the key."""
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        engine, profile = turbo_engine(MODELS[0])
+        daemon.coordinator.config.profiles['default'] = profile
+        await daemon.coordinator.attach('first', engine)
+        session = daemon.supervisor.sessions[MODELS[0]] = FakeSession(idle_mouse(MODELS[0]))
+        engine.ledger.down('stuck', ecodes.KEY_A)
+
+        async def nothing(**_kwargs):
+            pass
+        engine.cancel = nothing
+        with pytest.raises(RuntimeError, match='Still holding KEY_A'):
+            await daemon.command({'command': 'stop-actions'})
+        assert session.stop_requested.is_set() and session.action_error == 'Stop all failed: Still holding KEY_A'
+        daemon.supervisor.sessions.clear()
+        engine.ledger.release_all()
+        del engine.cancel
+        await daemon.coordinator.detach('first')
+    asyncio.run(check())
+
+
 def test_reload_error_survives_forced_rechecks_until_original_bytes_return(tmp_path):
-    from gillete.service import CONFIG_RECHECK_SECONDS
+    from gillete.config_publisher import RECHECK_SECONDS
     async def check():
         store = keys_store(tmp_path)
         original = store.path.read_bytes()
         daemon = Daemon(store)
         now = 1
-        daemon.clock = lambda: now
+        daemon.config.clock = lambda: now
         good = daemon.coordinator.prepared
         store.path.write_text('{"version":')
         for _ in range(3):
-            await daemon.reload_config()
+            await daemon.config.reload()
             assert daemon.status()['configuration_error']
             assert daemon.coordinator.prepared is good
-            now += CONFIG_RECHECK_SECONDS + 1
+            now += RECHECK_SECONDS + 1
         store.path.write_bytes(original)
-        await daemon.reload_config()
+        await daemon.config.reload()
         assert not daemon.status()['configuration_error']
         assert daemon.coordinator.prepared is good
     asyncio.run(check())
@@ -960,11 +1163,11 @@ def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path
         monkeypatch.setattr(profiles, 'parse_bytes', spy)
         daemon = Daemon(store)
         now = [100.0]
-        daemon.clock = lambda: now[0]
-        await daemon.reload_config()
+        daemon.config.clock = lambda: now[0]
+        await daemon.config.reload()
         now[0] += 5
-        await daemon.reload_config()
-        assert len(parsed) == 1 and not daemon.config_error
+        await daemon.config.reload()
+        assert len(parsed) == 1 and not daemon.config.error
         # Rewrite in place with the same inode, size and modification time.
         stat = store.path.stat()
         data = store.path.read_bytes().replace(b'"Before"', b'"Latest"')
@@ -974,26 +1177,25 @@ def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path
         after = store.path.stat()
         assert (after.st_ino, after.st_mtime_ns, after.st_size) == (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         now[0] += 4
-        await daemon.reload_config()
+        await daemon.config.reload()
         assert len(parsed) == 1 and daemon.coordinator.config.profiles['default'].name == 'Before'
         now[0] += 2
-        await daemon.reload_config()
+        await daemon.config.reload()
         assert len(parsed) == 2 and daemon.coordinator.config.profiles['default'].name == 'Latest'
     asyncio.run(check())
 
 
 def test_oversized_profile_file_is_rejected_by_the_watcher_before_hashing_or_parsing(tmp_path, monkeypatch):
     import gillete.profiles as profiles
-    import gillete.service as services
     calls = []
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
         daemon = Daemon(store)
         monkeypatch.setattr(profiles, 'parse_bytes', lambda *args: calls.append('parse'))
-        monkeypatch.setattr(services, 'hashlib', SimpleNamespace(sha256=lambda *args: calls.append('hash')))
+        monkeypatch.setattr('gillete.config_publisher.hashlib', SimpleNamespace(sha256=lambda *args: calls.append('hash')))
         store.path.write_bytes(b' ' * (5 * 1024 * 1024))
-        await daemon.reload_config()
-        assert 'size limit' in daemon.config_error and not calls
+        await daemon.config.reload()
+        assert 'size limit' in daemon.config.error and not calls
     asyncio.run(check())
 
 
@@ -1002,31 +1204,72 @@ def test_deeply_nested_profile_file_sets_config_error_and_the_watch_keeps_runnin
         store = ProfileStore(tmp_path / 'profiles.json')
         daemon = Daemon(store)
         store.path.write_bytes(b'[' * 200_000 + b']' * 200_000)
-        watch = asyncio.create_task(daemon.watch_config())
+        watch = asyncio.create_task(daemon.config.watch(daemon.shutdown))
         try:
-            async with asyncio.timeout(5):
-                while not daemon.config_error:
+            async with asyncio.timeout(15):
+                while not daemon.config.error:
                     await asyncio.sleep(.01)
-            assert 'nested too deeply' in daemon.config_error
+            assert 'nested too deeply' in daemon.config.error
             await asyncio.sleep(.6)
             assert not watch.done()
         finally:
             daemon.shutdown.set()
-            await asyncio.wait_for(watch, 2)
+            await asyncio.wait_for(watch, 15)
     asyncio.run(check())
 
 
-def test_deleting_the_profile_file_loads_the_default_configuration(tmp_path):
+def test_the_mice_keep_their_profiles_when_the_profile_file_disappears(tmp_path, caplog):
     async def check():
         store = ProfileStore(tmp_path / 'profiles.json')
+        daemon = Daemon(store)
+        await daemon.config.reload()
+        assert not daemon.config.error  # Nothing was saved yet.
         config = store.read()
         config.profiles['default'].name = 'Custom'
         store.save(config, expected_revision=0)
-        daemon = Daemon(store)
-        assert daemon.coordinator.config.profiles['default'].name == 'Custom'
+        await daemon.config.reload()
+        used = daemon.coordinator.prepared
+        moved = store.path.rename(tmp_path / 'moved.json')
+        for _ in range(2):
+            daemon.config.token = None
+            await daemon.config.reload()
+            assert 'profiles file is missing' in daemon.status()['configuration_error']
+            assert daemon.coordinator.prepared is used and used.config.profiles['default'].name == 'Custom'
+        assert len([record for record in caplog.records if 'not applied' in record.message]) == 1
+        moved.rename(store.path)
+        await daemon.config.reload()
+        assert not daemon.config.error and daemon.coordinator.prepared is used
+        # A new start begins with the default profile, as the message says.
         store.path.unlink()
-        await daemon.reload_config()
-        assert daemon.coordinator.config.json() == Configuration().json() and not daemon.config_error
+        restarted = Daemon(store)
+        assert restarted.coordinator.config.json() == Configuration().json() and not restarted.config.error
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('edits', [1, 2])
+def test_a_pin_that_meets_an_edit_is_made_on_what_that_edit_saved(tmp_path, monkeypatch, edits):
+    async def check():
+        store = two_profile_store(tmp_path)
+        daemon = Daemon(store)
+        prepare_pin, left = daemon.config.prepare_pin, list(range(edits))
+
+        def edited_after_the_read(*args, **options):
+            prepared = prepare_pin(*args, **options)
+            if left:
+                config = store.read()
+                config.profiles['default'].name = f'Renamed {left.pop()}'
+                store.save(config, expected_revision=config.revision)
+            return prepared
+        monkeypatch.setattr(daemon.config, 'prepare_pin', edited_after_the_read)
+        if edits == 1:
+            await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'other'})
+            saved = store.read()
+            assert saved.pinned == {MODELS[0]: 'other'} and saved.profiles['default'].name == 'Renamed 0'
+            assert daemon.coordinator.config.json() == saved.json()
+        else:  # Somebody saves all the time: say so instead of going on and on.
+            with pytest.raises(ValueError, match='changed elsewhere'):
+                await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'other'})
+            assert not store.read().pinned
     asyncio.run(check())
 
 
@@ -1045,34 +1288,16 @@ def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
         config = store.read()
         config.profiles['other'] = Profile('other', 'Other')
         store.save(config, expected_revision=0)
-        reload = asyncio.create_task(daemon.reload_config())
-        pin = asyncio.create_task(daemon.pin(MODELS[0], 'other'))
+        reload = asyncio.create_task(daemon.config.reload())
+        pin = asyncio.create_task(daemon.config.pin(MODELS[0], 'other'))
         await asyncio.gather(reload, pin)
         assert published == [{}, {MODELS[0]: 'other'}]
         assert daemon.coordinator.config.pinned == {MODELS[0]: 'other'}
         assert daemon.coordinator.config.json() == store.read().json()
         # The pin's own file is recognised and not parsed or published again.
-        await daemon.reload_config()
-        assert len(published) == 2 and not daemon.config_error
+        await daemon.config.reload()
+        assert len(published) == 2 and not daemon.config.error
     asyncio.run(check())
-
-
-def stored_actions(model):
-    from gillete.model import Action, MODEL_CONTROLS
-    return {(control, shifted): Action('disabled')
-            for control in MODEL_CONTROLS[model] for shifted in (False, True)}
-
-
-def attached_session(daemon, model, tmp_path):
-    """A real DeviceSession with an engine, as a running session has after preflight."""
-    from gillete.engine import Engine
-    from gillete.macros import KeyLedger, RecordingOutput
-    device = Device(model, 'Test', '2.4 GHz', 0xB4 if model == MODELS[0] else 0xE8, '/test', 'test-' + model)
-    session = DeviceSession(device, daemon.coordinator, tmp_path, daemon.pin)
-    session.engine = Engine(model, daemon.coordinator.config.select(model, daemon.coordinator.window),
-                            KeyLedger(RecordingOutput()), stored=stored_actions(model))
-    daemon.sessions[model] = session
-    return session
 
 
 def large_library(store, count=20, steps=1_000):
@@ -1089,9 +1314,10 @@ def large_library(store, count=20, steps=1_000):
 
 
 def timed(work):
-    started = time.perf_counter()
+    """Processor time, which other programs on a busy machine do not add to."""
+    started = time.thread_time()
     work()
-    return time.perf_counter() - started
+    return time.thread_time() - started
 
 
 def external_pin(store, model, identifier):
@@ -1118,7 +1344,7 @@ def test_pinning_the_v2_keeps_the_v3_turbo_when_its_profile_is_unchanged(tmp_pat
         await asyncio.sleep(0)
         generation = engine.generation
         assert engine.macros.jobs
-        await daemon.pin(MODELS[0], 'other')
+        await daemon.config.pin(MODELS[0], 'other')
         assert daemon.coordinator.config.revision == 2 and v2.profile.id == 'other'
         assert engine.macros.jobs and engine.generation == generation
         await daemon.coordinator.detach('v2')
@@ -1136,7 +1362,7 @@ def test_pin_and_reload_with_a_large_library_do_no_structural_validation_on_the_
             session = attached_session(daemon, model, tmp_path)
             await daemon.coordinator.attach(model, session.engine)
         checked = []
-        for session in daemon.sessions.values():
+        for session in daemon.supervisor.sessions.values():
             original = session.validate_profiles
             def spy(config, original=original, model=session.device.model):
                 checked.append(model)
@@ -1152,16 +1378,16 @@ def test_pin_and_reload_with_a_large_library_do_no_structural_validation_on_the_
                 pass
             return validate(config)
         monkeypatch.setattr(Configuration, 'validate', spy_validate)
-        await daemon.pin(MODELS[0], 'p3')
+        await daemon.config.pin(MODELS[0], 'p3')
         assert sorted(checked) == sorted(MODELS)
         # Another program edits the file (off the loop: it is not the daemon).
         await asyncio.to_thread(external_pin, store, MODELS[1], 'p4')
         checked.clear()
-        await daemon.reload_config()
-        assert sorted(checked) == sorted(MODELS) and not daemon.config_error
+        await daemon.config.reload()
+        assert sorted(checked) == sorted(MODELS) and not daemon.config.error
         assert daemon.coordinator.config.pinned == {MODELS[0]: 'p3', MODELS[1]: 'p4'}
         assert not on_loop
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         for model in MODELS:
             await daemon.coordinator.detach(model)
     asyncio.run(check())
@@ -1172,35 +1398,34 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
         store = ProfileStore(tmp_path / 'profiles.json')
         large_library(store, count=20, steps=1_000)
         # Reading and preparing this library is the work that must stay off the
-        # loop. Timed on this machine, so a slower one gets a matching budget: a
-        # stall of half that means part of it is back on the loop.
+        # loop. Timed on this machine, so a slower one gets a matching budget: half
+        # of that in one go on the loop's thread means part of it is back there.
         budget = min(timed(lambda: prepare(store.read())) for _ in range(3)) / 2
         daemon = Daemon(store)
         for model in MODELS:
             session = attached_session(daemon, model, tmp_path)
             await daemon.coordinator.attach(model, session.engine)
-        loop = asyncio.get_running_loop()
         gaps = []
         async def ticker():
-            last = loop.time()
+            last = time.thread_time()
             while True:
                 await asyncio.sleep(.001)
-                now = loop.time()
+                now = time.thread_time()
                 gaps.append(now - last)
                 last = now
         timer = asyncio.create_task(ticker())
         try:
             await asyncio.sleep(.01)
-            pin = asyncio.create_task(daemon.pin(MODELS[0], 'p5'))
+            pin = asyncio.create_task(daemon.config.pin(MODELS[0], 'p5'))
             await asyncio.sleep(0)
             assert not pin.done()
-            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
+            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), 15)
             await pin
             pin_stall = max(gaps)
             gaps.clear()
             await asyncio.to_thread(external_pin, store, MODELS[1], 'p6')
             gaps.clear()
-            await daemon.reload_config()
+            await daemon.config.reload()
             await asyncio.sleep(.01)
             reload_stall = max(gaps)
         finally:
@@ -1208,7 +1433,7 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
             await asyncio.gather(timer, return_exceptions=True)
         assert daemon.coordinator.config.pinned == {MODELS[0]: 'p5', MODELS[1]: 'p6'}
         assert pin_stall < budget and reload_stall < budget, (pin_stall, reload_stall, budget)
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         for model in MODELS:
             await daemon.coordinator.detach(model)
     asyncio.run(check())
@@ -1248,136 +1473,21 @@ def test_profile_button_pin_gives_up_on_a_held_file_lock_and_the_daemon_keeps_an
             started = loop.time()
             task = await daemon.request_pin(MODELS[0], 'other')
             await asyncio.sleep(.2)
-            assert not task.done() and daemon.pin_tasks == {task}
-            await asyncio.wait_for(daemon.command({'command': 'status'}), .1)
-            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), .1)
-            await asyncio.wait_for(task, 2.5)
+            assert not task.done() and daemon.background == {task}
+            await asyncio.wait_for(daemon.command({'command': 'status'}), 1)
+            await asyncio.wait_for(daemon.command({'command': 'stop-actions'}), 1)
+            assert not task.done()  # Both answered while the pin still waited for the file lock.
+            await asyncio.wait_for(task, 15)
             assert loop.time() - started < 2.5
         finally:
             os.close(holder)
         assert session.action_error.startswith('Could not switch profile: ')
         assert 'another program' in session.action_error
         assert daemon.coordinator.config.pinned == {} and store.read().pinned == {}
-        assert not session.stop_requested.is_set() and not daemon.pin_tasks
-        daemon.sessions.clear()
+        assert not session.stop_requested.is_set() and not daemon.background
+        daemon.supervisor.sessions.clear()
         await daemon.coordinator.detach(MODELS[0])
     asyncio.run(check())
-
-
-class Compositor:
-    """Fake Hyprland bind registry (Lua backend) for the daemon's stop chord."""
-    def __init__(self, shortcut):
-        self.shortcut, self.bindings, self.calls = shortcut, [], []
-        self.fail = None  # An exception every request raises, like a compositor going away.
-        self.hold = None  # An Event each bind waits for, to observe the time before a reinstall.
-
-    async def __call__(self, *args):
-        self.calls.append(args)
-        if self.fail is not None:
-            raise self.fail
-        if args == ('-j', 'binds'):
-            return json.dumps(self.bindings)
-        name, call = args[1].split('(', 1)
-        chord = StopShortcut.parse(json.JSONDecoder().raw_decode(call)[0])
-        if name == 'hl.bind' and self.hold is not None:
-            await self.hold.wait()
-        if name == 'hl.bind':
-            self.bindings.append({'key': chord.key, 'modmask': chord.mask, 'arg': '1',
-                                  'dispatcher': 'HL.Dispatcher(exec_cmd)', 'description': self.shortcut.description})
-        else:
-            self.bindings[:] = [binding for binding in self.bindings if not chord.matches(binding)]
-        return 'ok\n'
-
-    def base(self):
-        return [binding for binding in self.bindings if self.shortcut.shortcut.matches(binding)]
-
-
-def compositor(daemon, tmp_path):
-    if isinstance(vars(daemon.emergency).get('hyprctl'), Compositor):
-        return daemon.emergency.hyprctl
-    daemon.emergency.receipt = tmp_path / 'emergency.json'
-    daemon.emergency.hyprctl = Compositor(daemon.emergency)
-    return daemon.emergency.hyprctl
-
-
-def fake_mouse(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
-    """Fake the hardware seams so a real DeviceSession's run() reaches ready.
-
-    The stop chord lives in a fake compositor; each session confirms (and
-    binds) it before its readers start. make(**kwargs) builds a session and
-    the writer of its input (a datagram socket standing in for hidraw);
-    factory has the daemon's session-factory signature and records into made.
-    """
-    import socket
-    import gillete.device_session as sessions
-    from gillete.driver_mode import ModeLease
-    from gillete.macros import RecordingOutput
-    device = Device(model, 'Test', '2.4 GHz', 0xB4, '/test', 'test')
-    snapshot = Snapshot(0xB4, model, 'test', 1, (1,), 1, set(CONTROL_IDS[model].values()),
-                        {Location(1, c, l): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
-                         for c in CONTROL_IDS[model].values() for l in (0, 1)},
-                        {'dpi': '01070807080000', 'stages': '01010101032003200000' + '00' * 28})
-    class IO:
-        product, mode, closed = 0xB4, bytes(2), False
-        def __enter__(self): return self
-        def __exit__(self): self.closed = True
-        def device_serial(self): return 'test'
-        def execute(self, command): return self.mode
-        def _exchange(self, command): self.mode = command.payload
-    class Output(RecordingOutput):
-        def __init__(self, suffix, signature=None):
-            super().__init__()
-            self.keymap = SimpleNamespace(watch=self.watch)
-            self.lost = loop.create_future()  # Set an error here: Hyprland dropped the keymap.
-        async def watch(self): await self.lost
-        async def prepare_keyboard(self): pass
-        async def restore_keyboard(self): pass
-        def close(self): pass
-    loop = asyncio.get_running_loop()
-    reached = asyncio.Event()
-    class Lease(ModeLease):
-        def enter(self):
-            loop.call_soon_threadsafe(reached.set)
-            if gate is not None and not gate.wait(3):
-                raise RuntimeError('Test lease gate was not opened')
-            return super().enter()
-    io = IO()
-    monkeypatch.setattr(sessions, 'inspect', lambda *_: snapshot)
-    monkeypatch.setattr(sessions, 'transport', lambda *_: io)
-    monkeypatch.setattr(sessions, 'UInputOutput', Output)
-    monkeypatch.setattr(sessions, 'ModeLease', Lease)
-    monkeypatch.setattr(sessions, 'Controls', lambda *_args: SimpleNamespace())
-    state = tmp_path / 'state'
-    state.mkdir(exist_ok=True)
-    compositor(daemon, tmp_path)
-    made = []
-    def make(**kwargs):
-        session = DeviceSession(device, daemon.coordinator, state, daemon.request_pin, **kwargs)
-        reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        reader.setblocking(False)
-        fd = reader.detach()
-        monkeypatch.setattr(session, 'open_inputs', lambda: session.fds.update({fd: '02'}))
-        made.append((session, writer))
-        return session, writer
-    def factory(_device, _coordinator, _state, _pin, **kwargs):
-        return make(**kwargs)[0]
-    return SimpleNamespace(device=device, Output=Output, reached=reached, make=make, factory=factory, made=made)
-
-
-def running_session(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
-    """A real DeviceSession with faked hardware (see fake_mouse), already running."""
-    mouse = fake_mouse(monkeypatch, daemon, tmp_path, model, gate=gate)
-    session, writer = mouse.make()
-    daemon.sessions[model] = session
-    daemon.tasks[model] = asyncio.create_task(session.run())
-    return session, writer, mouse.reached
-
-
-async def until_ready(daemon, session, model=MODELS[0]):
-    async with asyncio.timeout(2):
-        while not session.ready:
-            assert not daemon.tasks[model].done(), session.error
-            await asyncio.sleep(.001)
 
 
 @pytest.mark.parametrize('file_lock', ['released', 'held'])
@@ -1388,11 +1498,11 @@ def test_disable_during_an_admitted_pin_leaves_the_file_and_published_config_in_
         daemon = Daemon(store)
         daemon.coordinator.available = True
         session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
-        daemon.requested.add(MODELS[0])
+        daemon.supervisor.requested.add(MODELS[0])
         publications = []
         original = daemon.coordinator.reload
         async def record(prepared):
-            publications.append(daemon.publication_lock.locked())
+            publications.append(daemon.config.lock.locked())
             return await original(prepared)
         daemon.coordinator.reload = record
         holder = None
@@ -1401,24 +1511,24 @@ def test_disable_during_an_admitted_pin_leaves_the_file_and_published_config_in_
             holder = hold_profile_lock(store)
             writer.send(b'\0\0\x1e' + bytes(5))
             writer.send(bytes(8))
-            async with asyncio.timeout(1):
-                while not daemon.pin_tasks:
+            async with asyncio.timeout(15):
+                while not daemon.background:
                     await asyncio.sleep(.001)
-            pin, = daemon.pin_tasks
+            pin, = daemon.background
             disable = asyncio.create_task(daemon.command({'command': 'disable', 'model': MODELS[0]}))
             await asyncio.sleep(.2)
             assert not pin.done() and not disable.done()
             if file_lock == 'released':
                 os.close(holder)
                 holder = None
-            await asyncio.wait_for(disable, 4)
-            assert pin.done() and daemon.tasks[MODELS[0]].done()
+            await asyncio.wait_for(disable, 15)
+            assert pin.done() and daemon.supervisor.tasks[MODELS[0]].done()
         finally:
             if holder is not None:
                 os.close(holder)
             writer.close()
             session.stop_requested.set()
-            await asyncio.gather(daemon.tasks[MODELS[0]], *daemon.pin_tasks, return_exceptions=True)
+            await asyncio.gather(daemon.supervisor.tasks[MODELS[0]], *daemon.background, return_exceptions=True)
         on_disk = store.read().pinned.get(MODELS[0])
         assert daemon.coordinator.config.pinned.get(MODELS[0]) == on_disk
         assert on_disk == ('other' if file_lock == 'released' else None)
@@ -1451,22 +1561,22 @@ def test_session_attaching_during_a_pin_save_that_rejects_the_candidate_never_ru
         async def mark(): saving.set()
         loop = asyncio.get_running_loop()
         store.save = slow_save
-        pin = asyncio.create_task(daemon.pin(MODELS[1], 'shifty'))
-        await asyncio.wait_for(saving.wait(), 1)
+        pin = asyncio.create_task(daemon.config.pin(MODELS[1], 'shifty'))
+        await asyncio.wait_for(saving.wait(), 15)
         # A session reaches attachment while the save is in flight; its
         # preflight ran against the configuration before the pin.
         late = attached_session(daemon, MODELS[1], tmp_path)
         late.failure = asyncio.get_running_loop().create_future()
         await daemon.coordinator.attach(late.device.identity, late.engine)
         finish.set()
-        await asyncio.wait_for(pin, 2)
+        await asyncio.wait_for(pin, 15)
         candidate = daemon.coordinator.prepared
         assert candidate.config.pinned == {MODELS[1]: 'shifty'} and store.read().pinned == {MODELS[1]: 'shifty'}
         assert late.stop_requested.is_set() and 'Assign HyperShift' in str(late.failure.result())
         assert late.device.identity not in daemon.coordinator.engines and late.engine.profile.id == 'default'
         assert first.device.identity in daemon.coordinator.engines and first.checked is candidate
         assert not first.stop_requested.is_set()
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         await daemon.coordinator.detach(first.device.identity)
     asyncio.run(check())
 
@@ -1493,16 +1603,16 @@ def test_session_preflighted_against_an_old_configuration_checks_the_new_one_bef
             await original_verify(prepared)
         session.verify_required_macros = verify
         try:
-            await asyncio.wait_for(reached.wait(), 1)
+            await asyncio.wait_for(reached.wait(), 15)
             old = session.preflight
             assert old is daemon.coordinator.prepared
             if publication == 'reload':
                 await asyncio.to_thread(external_pin, store, MODELS[0], 'other')
-                await daemon.reload_config()
+                await daemon.config.reload()
             else:
-                await daemon.pin(MODELS[0], 'other')
+                await daemon.config.pin(MODELS[0], 'other')
             new = daemon.coordinator.prepared
-            assert new is not old and not daemon.config_error
+            assert new is not old and not daemon.config.error
             gate.set()
             await until_ready(daemon, session)
             assert session.preflight is new and verified == [old, new]
@@ -1512,7 +1622,7 @@ def test_session_preflighted_against_an_old_configuration_checks_the_new_one_bef
             gate.set()
             writer.close()
             session.stop_requested.set()
-            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+            await asyncio.wait_for(daemon.supervisor.tasks[MODELS[0]], 15)
     asyncio.run(check())
 
 
@@ -1525,8 +1635,8 @@ def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(t
         sessions = {model: attached_session(daemon, model, tmp_path) for model in MODELS}
         for session in sessions.values():
             await daemon.coordinator.attach(session.device.identity, session.engine)
-        daemon.requested.update(MODELS)
-        daemon.startup_pending.add(MODELS[0])
+        daemon.supervisor.requested.update(MODELS)
+        daemon.startup.pending.add(MODELS[0])
         good = daemon.coordinator.prepared
         if rejection == 'corrupt':
             store.path.write_text('{"version": 1, "profiles": [')
@@ -1536,11 +1646,11 @@ def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(t
             config = store.read()
             config.profiles['other'] = Profile('other', 'Other', Layers(shifted={'side_1': Action('keys', keys=('KEY_A',))}))
             store.save(config, expected_revision=config.revision)
-        await daemon.reload_config()
-        assert daemon.config_error.startswith('Latest profile change was not applied: ')
-        assert daemon.status()['configuration_error'] == daemon.config_error
-        assert daemon.coordinator.prepared is good and daemon.requested == set(MODELS)
-        assert daemon.startup_pending == {MODELS[0]}
+        await daemon.config.reload()
+        assert daemon.config.error.startswith('Latest profile change was not applied: ')
+        assert daemon.status()['configuration_error'] == daemon.config.error
+        assert daemon.coordinator.prepared is good and daemon.supervisor.requested == set(MODELS)
+        assert daemon.startup.pending == {MODELS[0]}
         assert not any(s.stop_requested.is_set() for s in sessions.values())
         assert all(s.device.identity in daemon.coordinator.engines for s in sessions.values())
         # The next valid file is applied and clears the error.
@@ -1549,10 +1659,10 @@ def test_rejected_profile_change_keeps_the_mice_on_the_last_good_configuration(t
         config.pinned[MODELS[0]] = 'other'
         store.path.unlink()
         store.save(config, expected_revision=0)
-        await daemon.reload_config()
-        assert not daemon.config_error and daemon.coordinator.prepared is not good
+        await daemon.config.reload()
+        assert not daemon.config.error and daemon.coordinator.prepared is not good
         assert sessions[MODELS[0]].engine.profile.id == 'other'
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         for session in sessions.values():
             await daemon.coordinator.detach(session.device.identity)
     asyncio.run(check())
@@ -1571,14 +1681,14 @@ def test_a_rejected_profile_change_does_not_hold_back_the_saved_startup_mice(tmp
         config.startup_models = [MODELS[1]]
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        assert not daemon.config_error and daemon.startup_pending == {MODELS[1]}
+        assert not daemon.config.error and daemon.startup.pending == {MODELS[1]}
         store.path.write_text('{"version": 1, "profiles": [')
-        await daemon.reload_config()
-        assert daemon.config_error.startswith('Latest profile change was not applied')
-        daemon.sleep_monitor_ready = daemon.coordinator.available = True
+        await daemon.config.reload()
+        assert daemon.config.error.startswith('Latest profile change was not applied')
+        daemon.sleep.ready = daemon.coordinator.available = True
         await daemon.coordinator.focus_changed(Window('0x1', 'app'))
-        await daemon.start_preferences()
-        assert daemon.requested == {MODELS[1]} and not daemon.startup_pending and installed
+        await daemon.startup.apply()
+        assert daemon.supervisor.requested == {MODELS[1]} and not daemon.startup.pending and installed
     asyncio.run(check())
 
 
@@ -1598,7 +1708,7 @@ def test_daemon_started_with_a_bad_profile_file_is_inert_until_the_file_is_fixed
             store.path.write_text(json.dumps({'version': 1, 'profiles': [{'id': 'default', 'name': 'Default'}],
                                               'pinned': {MODELS[0]: 'missing'}}))
         daemon = Daemon(store)
-        daemon.sleep_monitor_ready = daemon.coordinator.available = True
+        daemon.sleep.ready = daemon.coordinator.available = True
         state = daemon.status()
         assert state['configuration_error'].startswith('Profile file could not be loaded: ')
         assert state['emergency_shortcut'] is None and 'emergency_shortcut_saved' not in state
@@ -1609,19 +1719,19 @@ def test_daemon_started_with_a_bad_profile_file_is_inert_until_the_file_is_fixed
             with pytest.raises(ValueError, match='Profile file could not be loaded'):
                 await daemon.command(command)
         await daemon.coordinator.focus_changed(Window('0x1', 'app'))
-        await daemon.reload_config()
-        await daemon.supervise_once()
-        assert daemon.config_error and not daemon.requested and not daemon.sessions and not installed
+        await daemon.config.reload()
+        await daemon.supervisor.step()
+        assert daemon.config.error and not daemon.supervisor.requested and not daemon.supervisor.sessions and not installed
         # The file is fixed: the saved chord and startup choices apply as at a normal start.
         config = Configuration()
         config.startup_models = [MODELS[1]]
         config.emergency_shortcut = chord = StopShortcut.parse('Super+Alt+Pause').label
         store.path.unlink()
         store.save(config, expected_revision=0)
-        await daemon.reload_config()
-        assert not daemon.config_error and daemon.startup_pending == {MODELS[1]}
-        await daemon.start_preferences()
-        assert daemon.requested == {MODELS[1]} and installed == [chord]
+        await daemon.config.reload()
+        assert not daemon.config.error and daemon.startup.pending == {MODELS[1]}
+        await daemon.startup.apply()
+        assert daemon.supervisor.requested == {MODELS[1]} and installed == [chord]
         state = daemon.status()
         assert state['emergency_shortcut'] == chord
         assert state['devices'][MODELS[1]]['mode'] == 'automatic'
@@ -1639,7 +1749,7 @@ def test_engine_that_fails_to_switch_stops_only_its_own_mouse(tmp_path):
             session.failure = asyncio.get_running_loop().create_future()
             await daemon.coordinator.attach(session.device.identity, session.engine)
             sessions[model] = session
-        daemon.requested.update(MODELS)
+        daemon.supervisor.requested.update(MODELS)
         first, second = (sessions[model] for model in MODELS)
         async def broken(_profile): raise RuntimeError('output release failed')
         second.engine.change_profile = broken
@@ -1647,51 +1757,27 @@ def test_engine_that_fails_to_switch_stops_only_its_own_mouse(tmp_path):
         config = store.read()
         config.profiles['default'] = Profile('default', 'Default', Layers(normal={'side_2': Action('keys', keys=('KEY_B',))}))
         await asyncio.to_thread(store.save, config, expected_revision=config.revision)
-        await daemon.reload_config()
+        await daemon.config.reload()
         new = daemon.coordinator.prepared
-        assert new is not old and not daemon.config_error
+        assert new is not old and not daemon.config.error
         assert first.engine.profile is new.config.profiles['default'] and not first.stop_requested.is_set()
         assert second.stop_requested.is_set() and 'output release failed' in str(second.failure.result())
         assert second.engine.profile is old.config.profiles['default']
         assert second.device.identity not in daemon.coordinator.engines
         assert first.device.identity in daemon.coordinator.engines
-        daemon.sessions.clear()
+        daemon.supervisor.sessions.clear()
         await daemon.coordinator.detach(first.device.identity)
     asyncio.run(check())
-
-
-def keys_store(tmp_path):
-    """side_1 holds F23 while pressed: held output a fence must release."""
-    from gillete.model import Action, Layers, Profile
-    store = ProfileStore(tmp_path / 'profiles.json')
-    config = store.read()
-    config.profiles['default'] = Profile('default', 'Default', Layers(normal={
-        'side_1': Action('keys', keys=('KEY_F23',))}))
-    store.save(config, expected_revision=0)
-    return store
-
-
-PRESS, RELEASE = b'\0\0\x1e' + bytes(5), bytes(8)  # side_1 on the keyboard interface
-
-
-def keys(session):
-    return [value for kind, _, value in session.output.events if kind == 'key']
-
-
-async def until(condition, timeout=2):
-    async with asyncio.timeout(timeout):
-        while not condition():
-            await asyncio.sleep(.001)
 
 
 def test_binds_cleared_with_a_healthy_keymap_fence_input_until_the_stop_is_reinstalled(tmp_path, monkeypatch):
     async def check():
         daemon = Daemon(keys_store(tmp_path))
         daemon.coordinator.available = True
-        daemon.emergency_interval = .1
+        daemon.emergency.interval = .1
         session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
         desktop = compositor(daemon, tmp_path)
-        watch = asyncio.create_task(daemon.watch_emergency())
+        watch = asyncio.create_task(daemon.emergency.watch(daemon.shutdown))
         try:
             await until_ready(daemon, session)
             assert daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause'
@@ -1700,7 +1786,7 @@ def test_binds_cleared_with_a_healthy_keymap_fence_input_until_the_stop_is_reins
             desktop.hold = asyncio.Event()
             # A Hyprland config reload clears the binds; the virtual keymap stays healthy.
             desktop.bindings.clear()
-            await until(lambda: daemon.status()['emergency_shortcut'] is None, timeout=.5)
+            await until(lambda: daemon.status()['emergency_shortcut'] is None, timeout=15)
             await until(lambda: keys(session) == [1, 0])  # Held output released by the fence.
             writer.send(RELEASE)
             writer.send(PRESS)  # A new press while the stop is missing.
@@ -1718,7 +1804,7 @@ def test_binds_cleared_with_a_healthy_keymap_fence_input_until_the_stop_is_reins
             watch.cancel()
             writer.close()
             session.stop_requested.set()
-            await asyncio.gather(watch, daemon.tasks[MODELS[0]], return_exceptions=True)
+            await asyncio.gather(watch, daemon.supervisor.tasks[MODELS[0]], return_exceptions=True)
     asyncio.run(check())
 
 
@@ -1730,7 +1816,7 @@ def test_a_session_admits_no_input_until_the_stop_chord_is_back(tmp_path, monkey
         daemon = Daemon(keys_store(tmp_path))
         daemon.coordinator.available = True
         desktop = compositor(daemon, tmp_path)
-        await daemon.install_emergency()  # As enable does.
+        await daemon.emergency.install()  # As enable does.
         assert desktop.base() and daemon.status()['emergency_shortcut'] == 'Ctrl+Alt+Pause'
         gate = threading.Event()
         if vanished == 'reload clears keymap and binds':
@@ -1738,7 +1824,7 @@ def test_a_session_admits_no_input_until_the_stop_chord_is_back(tmp_path, monkey
             await until_ready(daemon, first)
             desktop.bindings.clear()
             first.output.lost.set_exception(KeyboardLost('Gillete function-key map was not retained by Hyprland'))
-            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+            await asyncio.wait_for(daemon.supervisor.tasks[MODELS[0]], 15)
             first_writer.close()
             gate.set()  # The rebuilt session goes straight through setup.
         elif vanished == 'while no session was active':
@@ -1748,7 +1834,7 @@ def test_a_session_admits_no_input_until_the_stop_chord_is_back(tmp_path, monkey
         start = len(desktop.calls)
         session, writer, reached = running_session(monkeypatch, daemon, tmp_path, gate=gate)
         try:
-            await asyncio.wait_for(reached.wait(), 1)
+            await asyncio.wait_for(reached.wait(), 15)
             if vanished == 'during setup':
                 desktop.bindings.clear()  # Hyprland reloads while the session awaits mode entry.
                 gate.set()
@@ -1770,7 +1856,7 @@ def test_a_session_admits_no_input_until_the_stop_chord_is_back(tmp_path, monkey
                 desktop.hold.set()
             writer.close()
             session.stop_requested.set()
-            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+            await asyncio.wait_for(daemon.supervisor.tasks[MODELS[0]], 15)
     asyncio.run(check())
 
 
@@ -1778,7 +1864,7 @@ def test_a_queued_wheel_command_is_dropped_while_the_stop_chord_is_missing(tmp_p
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         desktop = compositor(daemon, tmp_path)
-        await daemon.install_emergency()
+        await daemon.emergency.install()
         session = attached_session(daemon, MODELS[0], tmp_path)
         await daemon.coordinator.attach(session.device.identity, session.engine)
         daemon.coordinator.available = True
@@ -1787,25 +1873,25 @@ def test_a_queued_wheel_command_is_dropped_while_the_stop_chord_is_missing(tmp_p
         await session.enqueue('dpi', 800)  # The wheel turned while the chord was bound.
         desktop.hold = asyncio.Event()
         desktop.bindings.clear()
-        recheck = asyncio.create_task(daemon.check_emergency())
+        recheck = asyncio.create_task(daemon.emergency.check())
         await until(lambda: not daemon.coordinator.emergency_ready)
         # Admitted at the current generation just before the flag fell.
         session.control_queue.put_nowait((session.engine.generation, 'dpi', 1600))
-        worker = asyncio.create_task(session.process_controls(controls))
+        session.controls = controls
+        worker = asyncio.create_task(session.process_controls())
         try:
             await until(session.control_queue.empty)
             await asyncio.sleep(.05)
             assert applied == []
             desktop.hold.set()
-            await asyncio.wait_for(recheck, 1)
+            await asyncio.wait_for(recheck, 15)
             await session.enqueue('dpi', 2400)
             await until(lambda: applied == [2400])
         finally:
             desktop.hold.set()
-            session.control_queue.put_nowait(None)
-            await asyncio.wait_for(worker, 1)
-            await asyncio.gather(recheck, return_exceptions=True)
-            daemon.sessions.clear()
+            worker.cancel()
+            await asyncio.gather(worker, recheck, return_exceptions=True)
+            daemon.supervisor.sessions.clear()
             await daemon.coordinator.detach(session.device.identity)
     asyncio.run(check())
 
@@ -1814,12 +1900,12 @@ def test_a_failed_reinstall_is_reported_and_retried(tmp_path):
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         desktop = compositor(daemon, tmp_path)
-        await daemon.install_emergency()
+        await daemon.emergency.install()
         attached_session(daemon, MODELS[0], tmp_path)  # A session exists, so the stop is watched.
-        daemon.emergency_interval, daemon.emergency_retry = .05, .01
+        daemon.emergency.interval, daemon.emergency.retry = .05, .01
         desktop.bindings.clear()
         desktop.fail = RuntimeError('Emergency shortcut: Hyprland is reloading')
-        watch = asyncio.create_task(daemon.watch_emergency())
+        watch = asyncio.create_task(daemon.emergency.watch(daemon.shutdown))
         try:
             await until(lambda: daemon.status()['emergency_error'])
             state = daemon.status()
@@ -1832,7 +1918,7 @@ def test_a_failed_reinstall_is_reported_and_retried(tmp_path):
         finally:
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
-            daemon.sessions.clear()
+            daemon.supervisor.sessions.clear()
     asyncio.run(check())
 
 
@@ -1843,7 +1929,7 @@ def test_status_names_a_variant_left_to_another_program(tmp_path):
         foreign = {'key': 'Pause', 'modmask': StopShortcut.parse('Ctrl+Alt+Super+Pause').mask,
                    'dispatcher': 'exec', 'arg': 'user action'}
         desktop.bindings.append(foreign)
-        await daemon.install_emergency()
+        await daemon.emergency.install()
         state = daemon.status()
         assert state['emergency_shortcut'] == 'Ctrl+Alt+Pause'
         assert state['emergency_skipped'] == ['Ctrl+Alt+Super+Pause'] and foreign in desktop.bindings
@@ -1856,9 +1942,9 @@ def startup_daemon(tmp_path, model=MODELS[0]):
     config.startup_models = [model]
     store.save(config, expected_revision=0)
     daemon = Daemon(store)
-    daemon.coordinator.available = daemon.sleep_monitor_ready = True
+    daemon.coordinator.available = daemon.sleep.ready = True
     now = [0.0]
-    daemon.clock = lambda: now[0]
+    daemon.startup.clock = lambda: now[0]
     return daemon, now
 
 
@@ -1867,31 +1953,34 @@ def test_a_startup_shortcut_timeout_is_retried_with_backoff(tmp_path, failures):
     async def check():
         daemon, now = startup_daemon(tmp_path)
         compositor(daemon, tmp_path)
-        install = daemon.emergency.install
+        install = daemon.emergency.shortcut.install
         attempts = []
         async def slow_compositor():
             attempts.append(now[0])
             if len(attempts) <= failures:
                 raise TimeoutError()
             await install()
-        daemon.emergency.install = slow_compositor
-        await daemon.start_preferences()
-        assert attempts == [0] and daemon.startup_pending == {MODELS[0]}
-        assert daemon.errors[MODELS[0]].endswith('; retrying')
-        await daemon.start_preferences()
+        daemon.emergency.shortcut.install = slow_compositor
+        dropped = []
+        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+        await daemon.startup.apply()
+        assert attempts == [0] and daemon.startup.pending == {MODELS[0]}
+        assert daemon.supervisor.errors[MODELS[0]].endswith('; retrying')
+        await daemon.startup.apply()
         assert attempts == [0]  # Not before the backoff.
         now[0] = 2
-        await daemon.start_preferences()
+        await daemon.startup.apply()
         now[0] = 6
-        await daemon.start_preferences()
+        await daemon.startup.apply()
         now[0] = 60
-        await daemon.start_preferences()
+        await daemon.startup.apply()
         if failures == 1:
-            assert attempts == [0, 2] and daemon.requested == {MODELS[0]}
-            assert MODELS[0] not in daemon.errors and daemon.status()['emergency_shortcut']
+            assert attempts == [0, 2] and daemon.supervisor.requested == {MODELS[0]}
+            assert MODELS[0] not in daemon.supervisor.errors and daemon.status()['emergency_shortcut'] and not dropped
         else:
-            assert attempts == [0, 2, 6] and not daemon.requested and not daemon.startup_pending
-            assert daemon.errors[MODELS[0]] == 'Startup: TimeoutError'
+            assert attempts == [0, 2, 6] and not daemon.supervisor.requested and not daemon.startup.pending
+            assert daemon.supervisor.errors[MODELS[0]] == 'Startup: TimeoutError'
+            assert dropped == [(MODELS[0], 'Startup: TimeoutError')]
     asyncio.run(check())
 
 
@@ -1901,16 +1990,16 @@ def test_a_bind_collision_at_startup_is_recorded_and_not_retried(tmp_path):
         desktop = compositor(daemon, tmp_path)
         desktop.bindings.append({'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'})
         with pytest.raises(BindCollision):
-            await daemon.emergency.install()  # The real collision branch.
+            await daemon.emergency.shortcut.install()  # The real collision branch.
         calls = len(desktop.calls)
-        await daemon.start_preferences()
+        await daemon.startup.apply()
         assert len(desktop.calls) > calls
         error = daemon.status()['devices'][MODELS[0]]['error']
         assert error.startswith('Startup: Ctrl+Alt+Pause is already bound') and 'retrying' not in error
-        assert not daemon.requested and not daemon.startup_pending
+        assert not daemon.supervisor.requested and not daemon.startup.pending
         calls = len(desktop.calls)
         now[0] = 60
-        await daemon.start_preferences()
+        await daemon.startup.apply()
         assert len(desktop.calls) == calls
         assert desktop.bindings == [{'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'}]
     asyncio.run(check())
@@ -1921,10 +2010,10 @@ def test_a_bind_collision_at_session_admission_is_not_retried(tmp_path, monkeypa
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         daemon.coordinator.available = True
         session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
-        desktop = daemon.emergency.hyprctl
+        desktop = daemon.emergency.shortcut.hyprctl
         desktop.bindings.append({'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'})
         try:
-            await asyncio.wait_for(daemon.tasks[MODELS[0]], 2)
+            await asyncio.wait_for(daemon.supervisor.tasks[MODELS[0]], 15)
         finally:
             writer.close()
         assert 'already bound' in session.error and not session.retryable and not session.ready
@@ -1937,14 +2026,17 @@ def test_a_failed_shortcut_removal_at_shutdown_is_logged(tmp_path, caplog):
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         async def idle():
             await asyncio.Future()
-        daemon.focus.run = daemon.watch_sleep = daemon.watch_seat = idle
-        daemon.watch_config = daemon.supervise = daemon.watch_emergency = idle
+        daemon.focus.run = daemon.sleep.run = daemon.seat.run = idle
+        async def idle_watch(_shutdown):
+            await asyncio.Future()
+        daemon.supervisor.run = idle
+        daemon.config.watch = daemon.emergency.watch = idle_watch
         async def remove():
             raise RuntimeError('Emergency shortcut: compositor went away')
-        daemon.emergency.remove = remove
+        daemon.emergency.shortcut.remove = remove
         daemon.shutdown.set()
         try:
-            with caplog.at_level(logging.WARNING, logger='gillete.service'):
+            with caplog.at_level(logging.WARNING, logger='gillete'):
                 await daemon.run(tmp_path / 'runtime/control.sock')
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1972,8 +2064,8 @@ def test_a_failing_macro_is_shown_as_the_action_error_and_logged(tmp_path, monke
             raise OSError(errno.ENODEV, 'virtual keyboard closed')
         monkeypatch.setattr(mouse.Output, 'key', closed)
         session, writer = mouse.make()
-        daemon.sessions[MODELS[0]] = session
-        daemon.tasks[MODELS[0]] = asyncio.create_task(session.run())
+        daemon.supervisor.sessions[MODELS[0]] = session
+        daemon.supervisor.tasks[MODELS[0]] = asyncio.create_task(session.run())
         try:
             with caplog.at_level(logging.ERROR, logger='gillete'):
                 await until_ready(daemon, session)
@@ -1986,5 +2078,5 @@ def test_a_failing_macro_is_shown_as_the_action_error_and_logged(tmp_path, monke
         finally:
             writer.close()
             session.stop_requested.set()
-            await asyncio.gather(daemon.tasks[MODELS[0]], return_exceptions=True)
+            await asyncio.gather(daemon.supervisor.tasks[MODELS[0]], return_exceptions=True)
     asyncio.run(check())

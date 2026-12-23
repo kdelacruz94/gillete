@@ -31,7 +31,7 @@ def test_shifted_shared_action_precedes_inherited_device_normal_and_remove_revea
     del profile.common.shifted['side_1']
     current = view(profile, MODELS[0], 'side_1', True)
     assert current.action == key('B')
-    assert current.source == 'This mouse’s override · inherited from Normal'
+    assert current.source == 'This mouse’s override · inherited from Standard'
     assert editing_action(profile, MODELS[0], 'side_1', True, 'common') == key('A')
     assert editing_action(profile, MODELS[0], 'side_1', True, 'device') == key('B')
     assert explicit_action(profile, MODELS[0], 'side_1', True, 'device') is None
@@ -44,17 +44,17 @@ def test_stored_layers_unknowns_and_inherited_trigger_are_not_confused():
     assert 'not read' in view(profile, MODELS[0], 'side_1').source
     assert view(profile, MODELS[0], 'side_1', True, stored).description == 'Stored: B'
     assert 'HyperShift' in view(profile, MODELS[0], 'side_1', True, stored).source
-    assert 'inherited from Normal' not in view(profile, MODELS[0], 'side_1', True, stored).source
+    assert 'inherited from Standard' not in view(profile, MODELS[0], 'side_1', True, stored).source
     stored.pop(('side_1', True))
     assert view(profile, MODELS[0], 'side_1', True, stored).description == 'Stored action not decoded'
     stored['side_1', False] = Action('hypershift', playback='held')
     profile.common.shifted['side_1'] = key('C')
     current = view(profile, MODELS[0], 'side_1', True, stored)
     assert current.action.kind == 'hypershift' and current.description == 'Stored HyperShift trigger (hold)'
-    assert 'Mouse memory · Normal' in current.source and 'Normal trigger stays active' in current.source
+    assert 'Mouse memory · Standard' in current.source and 'Standard trigger stays active' in current.source
     profile.overrides[MODELS[0]] = Layers(normal={'side_1': Action('hypershift', playback='toggle')})
     current = view(profile, MODELS[0], 'side_1', True, stored)
-    assert current.action.playback == 'toggle' and current.source == 'This mouse’s override · Normal trigger stays active'
+    assert current.action.playback == 'toggle' and current.source == 'This mouse’s override · Standard trigger stays active'
     # Editing a shared shifted action is still possible when only the selected
     # mouse has an explicit normal trigger override.
     assert editing_action(profile, MODELS[0], 'side_1', True, 'common') == key('C')

@@ -10,7 +10,7 @@ Purpose: evidence for the Gillete redesign. This file reports what the vendors d
 - "Unverified" means I could not confirm the claim from a primary source or a review I could read.
 - "Seen in screenshot" means I read it off an official or review screenshot myself; the screenshot is listed under Images.
 - Some vendor sites refused automated fetching: Razer's support site (`mysupport.razer.com`, HTTP 401), TechPowerUp (HTTP 403), TweakTown (HTTP 403) and Corsair's help centre (`help.corsair.com`, HTTP 403). Where a claim about those pages came only from a search engine's summary of the page, it is marked "search summary only".
-- The two Razer master guides are Razer's own PDFs, already in the repo:
+- The two Razer master guides are Razer's own PDFs. They are not stored in this repository; the names below are the owner's copies:
   - Naga V3 Pro master guide (documents the "New Razer Synapse", which is Synapse 4): `docs/NAGAV3PRO-00000231-en.pdf`. Called **[V3 guide]** below.
   - Naga V2 HyperSpeed master guide (documents Synapse 3): `docs/NAGAV2HYPERSPEED-00000180-en.pdf`. Called **[V2 guide]** below.
   - I could not find a public download URL for either PDF; the files themselves are the evidence.

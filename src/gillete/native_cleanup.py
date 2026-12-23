@@ -13,8 +13,10 @@ import stat
 
 from . import native_profile_transaction as tx
 from . import native_history as history
-from .onboard import macro_references
+from . import mouse_state, native_state
+from .bindings import MACRO_FAMILIES, macro_references
 from .protocol import ProtocolError
+from .read_budget import ReadBudget
 
 
 KIND = 'native-managed-macro-cleanup'
@@ -22,7 +24,7 @@ PLAIN_RECEIPT = 'Save to Mouse receipt'
 
 
 def snapshot(io, stopped=lambda: False):
-    before = tx.probe.snapshot(tx.state.ReadBudget(io, stopped))
+    before = native_state.snapshot(ReadBudget(io, stopped))
     if before['firmware'] != '0101':
         raise ProtocolError('Managed native cleanup is validated only for V3 receiver firmware1.1')
     return before
@@ -31,7 +33,7 @@ def snapshot(io, stopped=lambda: False):
 def references(before, identifier):
     return [{key: entry[key] for key in ('bank', 'control', 'layer')}
             for entry in before['all_records']
-            if (raw := bytes.fromhex(entry['raw']))[3] in (3, 4, 5, 15)
+            if (raw := bytes.fromhex(entry['raw']))[3] in MACRO_FAMILIES
             and int.from_bytes(raw[5:7], 'big') == identifier]
 
 
@@ -99,7 +101,7 @@ def prepare(io, directory, *, stopped=lambda: False):
             row['undo'] += [{'path': entry['path'], 'profile': PLAIN_RECEIPT, 'mapping_dependency': True}
                             for entry in plain if identifier in entry['ids']]
         rows.append(row)
-    tx.state.guard(io, before)
+    mouse_state.guard(io, before)
     return {'version': 1, 'kind': KIND, 'status': 'prepared-read-only',
             'before': before, 'catalog_before': inventory, 'history': receipts['stamp'], 'rows': rows}
 
@@ -110,7 +112,7 @@ def proposal(prepared, selected, *, acknowledge_undo=False):
             or prepared.get('version') != 1 or prepared.get('kind') != KIND
             or prepared.get('status') != 'prepared-read-only'):
         raise ProtocolError('A fresh read-only managed-library review is required')
-    tx.probe.validate_snapshot(prepared['before'])
+    native_state.validate_snapshot(prepared['before'])
     if isinstance(selected, (list, tuple)) and not selected:
         raise ProtocolError('Choose at least one unused managed macro')
     if (not isinstance(selected, (list, tuple)) or not selected or len(selected) > 128
@@ -135,7 +137,7 @@ def proposal(prepared, selected, *, acknowledge_undo=False):
 
 def current_matches(io, document, directory, remaining, *, stopped=lambda: False):
     current = snapshot(io, stopped)
-    if tx.probe.normalized(current) != tx.probe.normalized(document['before']):
+    if native_state.normalized(current) != native_state.normalized(document['before']):
         raise ProtocolError('Mouse mappings/settings changed; prepare a new storage review')
     receipts, _ = history.scan(directory, current, stopped=stopped)
     if receipts['stamp'] != document['history']:
@@ -160,7 +162,7 @@ def apply(io, prepared, selected, path, directory, *, acknowledge_undo=False,
     for key in ('catalog_before', 'history', 'rows'):
         if fresh[key] != prepared[key]:
             raise ProtocolError('Managed library changed after review; read it again')
-    if tx.probe.normalized(fresh['before']) != tx.probe.normalized(prepared['before']):
+    if native_state.normalized(fresh['before']) != native_state.normalized(prepared['before']):
         raise ProtocolError('Mouse state changed after storage review')
     tx.durable_json(path, document)  # Includes complete selected metadata/data backups.
     remaining = set(document['catalog_before']['ids'])
@@ -177,7 +179,7 @@ def apply(io, prepared, selected, path, directory, *, acknowledge_undo=False,
                     or tx.memory.read_name(io, identifier).hex() != raw['metadata']
                     or tx.memory.read_data(io, identifier, len(bytes.fromhex(raw['data']))).hex() != raw['data']):
                 raise ProtocolError('Managed macro changed before deletion')
-            tx.state.guard(io, document['before'])
+            mouse_state.guard(io, document['before'])
             if stopped(): raise InterruptedError('Managed macro cleanup stopped')
             document.update(status='deleting-managed-macro', deleting_id=identifier)
             tx.durable_json(path, document)

@@ -9,6 +9,7 @@ from .shortcuts import describe
 
 
 MODEL_NAMES = {MODELS[0]: 'Naga V2 HyperSpeed', MODELS[1]: 'Naga V3 Pro'}
+LAYER_NAMES = {False: 'Standard', True: 'HyperShift'}
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class MappingView:
         return '\n'.join(part for part in (self.description, self.source, self.notice) if part)
 
 
-def view(profile, model, control, shifted=False, stored=None, snapshot=None):
+def view(profile, model, control, shifted=False, stored=None, snapshot=None, profiles=None):
     """Use the engine's effective action, including inherited mouse triggers.
 
     A passthrough normal action delegates to the mouse's shifted assignment on
@@ -47,7 +48,7 @@ def view(profile, model, control, shifted=False, stored=None, snapshot=None):
     # A stored normal trigger can outrank an explicit shifted assignment.
     inherited_trigger = trigger and profile.resolve(model, control).kind == 'passthrough'
     if inherited_trigger or configured.kind == 'passthrough':
-        actual_layer = 'Normal' if trigger else 'HyperShift' if shifted else 'Normal'
+        actual_layer = LAYER_NAMES[shifted and not trigger]
         source = f'Mouse memory · {actual_layer}'
         if origin:
             source += f' · {origin}'
@@ -59,14 +60,14 @@ def view(profile, model, control, shifted=False, stored=None, snapshot=None):
         elif stored is None:
             description = 'Stored mouse assignment'
         else:
-            description = 'Stored: ' + describe(resolved)
+            description = 'Stored: ' + describe(resolved, profiles)
     else:
-        description = describe(resolved)
+        description = describe(resolved, profiles)
         source = origin
     if shifted and trigger:
-        source += ' · Normal trigger stays active'
+        source += f' · {LAYER_NAMES[False]} trigger stays active'
     elif shifted and layer == 'normal' and configured.kind != 'passthrough':
-        source += ' · inherited from Normal'
+        source += f' · inherited from {LAYER_NAMES[False]}'
     state = support(resolved, model, snapshot)
     return MappingView(resolved, description, source, state.text if state else '')
 

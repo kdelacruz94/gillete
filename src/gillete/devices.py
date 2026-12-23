@@ -29,12 +29,19 @@ class Device:
     usb_path: str
     serial: str
     interfaces: list[dict] = field(default_factory=list)
+    devnum: str = ""  # The kernel numbers every plug-in anew.
+    missing: tuple[str, ...] = ()  # The kinds of node that discovery did not find.
 
     @property
     def identity(self) -> str:
         # Port-scoped identity is explicitly weaker and unsuitable as sole proof
         # when restoring a permanent backup to a reconnected receiver.
         return f"{self.model}:{self.serial}" if self.serial else f"port:{self.usb_path}"
+
+    @property
+    def plugged(self) -> tuple[str, int, str, str]:
+        """This plug-in of the mouse; one into the same port later is another."""
+        return self.model, self.product_id, self.usb_path, self.devnum
 
     def json(self) -> dict:
         return {**asdict(self), "identity": self.identity,
@@ -57,7 +64,7 @@ def discover(sysfs: Path = Path("/sys"), dev_root: Path = Path("/dev")) -> list[
         if not serial or set(serial) <= {"0"}:
             serial = ""
         resolved = str(usb.resolve())
-        devices[resolved] = Device(model, name, transport, pid, resolved, serial)
+        devices[resolved] = Device(model, name, transport, pid, resolved, serial, devnum=read(usb / "devnum"))
     for category, pattern, device_dir in (("hidraw", "hidraw*", ""), ("input", "event*", "input")):
         for node in sorted((sysfs / "class" / category).glob(pattern)):
             real = (node / "device").resolve()
@@ -74,4 +81,6 @@ def discover(sysfs: Path = Path("/sys"), dev_root: Path = Path("/dev")) -> list[
                 "readable": os.access(path, os.R_OK), "writable": os.access(path, os.W_OK),
                 "driver": driver_link.resolve().name if driver_link is not None else None,
             })
+    for device in devices.values():
+        device.missing = tuple(kind for kind in ("hidraw", "input") if not any(node["kind"] == kind for node in device.interfaces))
     return list(devices.values())

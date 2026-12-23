@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from evdev import ecodes
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QPushButton
 
+from .gui_widgets import announce
 from .model import Action, ConfigurationError, Step, double_click, is_double_click
 from .shortcuts import friendly_key
 
@@ -234,6 +236,10 @@ _QT_KEYPAD_MAP = {
     Qt.Key.Key_Return: 'KEY_KPENTER',
 }
 
+# The keys that a keyboard layout gives another symbol, by the number Wayland and X11 send for their place.
+_PLACES = {ecodes.ecodes[name] + 8: name
+           for name in (*(key for key, _shifted in _TEXT_CHAR_MAP.values()), 'KEY_102ND', 'KEY_RO', 'KEY_YEN')}
+
 _MODIFIER_FLAGS = (
     (Qt.KeyboardModifier.ControlModifier, 'KEY_LEFTCTRL'),
     (Qt.KeyboardModifier.AltModifier, 'KEY_LEFTALT'),
@@ -243,7 +249,11 @@ _MODIFIER_FLAGS = (
 
 
 def qt_event_to_chord(event) -> tuple[str, ...] | None:
-    """Convert a QKeyEvent into a canonical tuple of Linux evdev key names, or None."""
+    """Convert a QKeyEvent into a canonical tuple of Linux evdev key names, or None.
+
+    A letter, digit or sign is named by its place on the keyboard: that is what is sent when the action
+    plays, and the desktop's layout makes the same symbol of it again.
+    """
     key = event.key()
     if key in _QT_MODIFIER_KEYS:
         return None
@@ -251,7 +261,7 @@ def qt_event_to_chord(event) -> tuple[str, ...] | None:
     if mods & Qt.KeyboardModifier.KeypadModifier and key in _QT_KEYPAD_MAP:
         mapped = _QT_KEYPAD_MAP[key]
     else:
-        mapped = _QT_KEY_MAP.get(key)
+        mapped = _PLACES.get(event.nativeScanCode()) or _QT_KEY_MAP.get(key)
     if mapped is None:
         return None
     chord = [name for flag, name in _MODIFIER_FLAGS if mods & flag]
@@ -268,9 +278,9 @@ class KeyCaptureButton(QPushButton):
     def __init__(self, parent=None):
         super().__init__('Capture…', parent)
         self.setCheckable(True)
-        self.setAutoDefault(False)
         self.setAccessibleName('Capture keyboard shortcut')
-        self.setToolTip('Click, then press any key or chord. Press Escape to cancel.')
+        self.setToolTip('Click, then press any key or chord. Press Escape to cancel. '
+                        'Keys are named by their place on a US keyboard.')
         self._pending_modifier: str | None = None
         self.toggled.connect(self._on_toggled)
 
@@ -279,6 +289,11 @@ class KeyCaptureButton(QPushButton):
         self.setText('Press a key…' if active else 'Capture…')
         if active:
             self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def finish(self, chord):
+        self.setChecked(False)
+        self.captured.emit(chord)
+        announce(self, f'Captured {chord}')  # It appears in another field.
 
     def cancel_capture(self):
         if self.isChecked():
@@ -300,12 +315,13 @@ class KeyCaptureButton(QPushButton):
         return super().event(event)
 
     def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            event.accept()  # Of a captured Enter, too: it must not press this button again.
+            return
         if not self.isChecked():
             super().keyPressEvent(event)
             return
         event.accept()
-        if event.isAutoRepeat():
-            return
         key = event.key()
         if key == Qt.Key.Key_Escape and not event.modifiers():
             self.cancel_capture()
@@ -316,8 +332,7 @@ class KeyCaptureButton(QPushButton):
         self._pending_modifier = None
         chord = qt_event_to_chord(event)
         if chord:
-            self.setChecked(False)
-            self.captured.emit('+'.join(friendly_key(k) for k in chord))
+            self.finish('+'.join(friendly_key(k) for k in chord))
 
     def keyReleaseEvent(self, event):
         if not self.isChecked():
@@ -329,8 +344,7 @@ class KeyCaptureButton(QPushButton):
         if self._pending_modifier and event.key() in _QT_MODIFIER_KEYS:
             key_name = self._pending_modifier
             self._pending_modifier = None
-            self.setChecked(False)
-            self.captured.emit(friendly_key(key_name))
+            self.finish(friendly_key(key_name))
 
     def focusOutEvent(self, event):
         self.cancel_capture()

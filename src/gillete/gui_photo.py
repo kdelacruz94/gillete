@@ -9,7 +9,8 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from .gui_a_style import ACCENT, ALT, FROM_MOUSE, HYPERSHIFT, MUTED, SURFACE2, TEXT, color
+from .gui_a_style import ACCENT, ALT, FROM_MOUSE, HYPERSHIFT, MUTED, SURFACE2, TEXT, color, scaled
+from .gui_widgets import plain
 from .model import MODELS
 from .photo_layout import NAMES, Options, layout, short_name
 
@@ -59,7 +60,7 @@ class PhotoStage(QWidget):
     def look(self, control) -> Look:
         lit = control == self.hover and control is not None
         selected = control == self.selected
-        alpha = 1 if lit or selected else 0.22 if self.hover else 0.6
+        alpha = 1 if lit or selected else 0.22 if self.hover else 0.72
         return Look(lit, selected, ACCENT if lit or selected else '#8b8f96', alpha, 2 if lit else 1,
                     'hover' if lit else 'selected' if selected else None)
 
@@ -111,7 +112,7 @@ class PhotoStage(QWidget):
             if control is not None:
                 text = ('Scroll mode: handled by the mouse, not remappable' if self.items[control].fixed
                         else self.labels[control].tooltip if control in self.labels else NAMES[control])
-                QToolTip.showText(event.globalPos(), text, self)
+                QToolTip.showText(event.globalPos(), plain(text), self)
             else:
                 QToolTip.hideText()
             return True
@@ -120,7 +121,7 @@ class PhotoStage(QWidget):
     # ---- painting ----------------------------------------------------------------------------
     def font_px(self, size, *, italic=False, weight=None):
         font = QFont(self.font())
-        font.setPixelSize(size)
+        font.setPixelSize(scaled(size))
         font.setItalic(italic)
         if weight is not None:
             font.setWeight(weight)

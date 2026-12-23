@@ -9,7 +9,7 @@ from copy import deepcopy
 from .compile_onboard import CONTROL_IDS
 from .hypershift import resolve_action
 from .model import Action, ConfigurationError, Layers, MODEL_CONTROLS, MODELS, Profile
-from .onboard import Location
+from .bindings import Location
 from .stored_actions import from_snapshot
 
 
@@ -63,7 +63,7 @@ class MouseProfileDraft:
             normal = self.actions.get((control, False))
             if (shifted and normal is not None and normal.kind == 'hypershift'
                     and (control, False) not in disabled):
-                raise ConfigurationError('The normal HyperShift trigger applies on both layers; change its normal assignment first')
+                raise ConfigurationError('The HyperShift trigger applies on both layers; change its Standard assignment first')
         layers = Layers()
         for control, shifted in self.rows:
             layer = layers.shifted if shifted else layers.normal

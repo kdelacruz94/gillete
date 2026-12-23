@@ -6,16 +6,13 @@ and older Gillete builds remain fully compatible.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import json
-import os
 from pathlib import Path
 from uuid import uuid4
 
 from .model import Action, ConfigurationError
-from .onboard import durable_json
+from .durable import encoded, file_lock, write_atomic
 from .profiles import read_capped_bytes
 
 FILE_NAME = 'macros.json'
@@ -23,6 +20,8 @@ VERSION = 1
 MAX_BYTES = 2 * 1024 * 1024
 MAX_MACROS = 500
 MAX_NAME_LEN = 256
+# The window waits this long for another program's save before it says so.
+LOCK_SECONDS = 2.0
 
 
 def library_path(profile_path: Path) -> Path:
@@ -63,14 +62,9 @@ class MacroLibrary:
     def __init__(self, path: Path):
         self.path = Path(path)
 
-    @contextmanager
     def _lock(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = self.path.with_name(self.path.name + '.lock')
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+        return file_lock(self.path.with_name(self.path.name + '.lock'), timeout=LOCK_SECONDS,
+                         busy='The macro library is being saved by another program; try again')
 
     def read(self) -> dict[str, NamedMacro]:
         try:
@@ -97,10 +91,10 @@ class MacroLibrary:
         if len(macros) > MAX_MACROS:
             raise ConfigurationError(f'Macro library limit is {MAX_MACROS} entries')
         payload = {'version': VERSION, 'macros': [entry.json() for entry in macros.values()]}
-        encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + '\n').encode()
-        if len(encoded) > MAX_BYTES:
+        data = encoded(payload)  # The bytes written: a file over the limit could not be read back.
+        if len(data) > MAX_BYTES:
             raise ConfigurationError('Macro library exceeds size limit')
-        durable_json(self.path, payload)
+        write_atomic(self.path, data)
 
     def add(self, name: str, action: Action) -> NamedMacro:
         with self._lock():

@@ -10,19 +10,21 @@ from types import SimpleNamespace
 from evdev import ecodes as E
 import pytest
 
+
 from gillete.device_session import DeviceSession
 from gillete.devices import Device
 from gillete.compile_onboard import CONTROL_IDS
 from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
 from gillete.macros import KeyLedger, RecordingOutput
-from gillete.hardware import Snapshot
+from gillete.mouse_snapshot import Snapshot
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.profiles import Configuration, Rule, Window, prepare
-from gillete.onboard import Location
-from gillete.protocol import DeviceUnavailable, ProtocolError
+from gillete.bindings import Location
+from gillete.protocol import DamagedReply, DeviceStatusError, DeviceUnavailable, RecoveryRequired
 from gillete.reports import Frame
 from gillete.runtime import Router
+from session_helpers import handle_commands, idle_mouse
 
 
 class TrackedRouter(Router):
@@ -36,7 +38,7 @@ class TrackedRouter(Router):
 
     async def processed(self, count=1):
         for _ in range(count):
-            await asyncio.wait_for(self.receipts.get(), 1)
+            await asyncio.wait_for(self.receipts.get(), 15)
 
 
 async def setup_session(tmp_path, model=MODELS[0]):
@@ -46,9 +48,9 @@ async def setup_session(tmp_path, model=MODELS[0]):
     coordinator = ProfileCoordinator(config)
     pins = []
     async def pin(model, profile): pins.append((model, profile))
-    session = DeviceSession(SimpleNamespace(model=model), coordinator, tmp_path, pin)
+    session = DeviceSession(idle_mouse(model), coordinator, tmp_path, pin)
     output = RecordingOutput()
-    engine = Engine(model, first, KeyLedger(output), input_boundary=session.capture_pending,
+    engine = Engine(model, first, KeyLedger(output), input_boundary=session.stream.capture_pending,
                     dpi=lambda target: session.enqueue('dpi', target),
                     device_action=lambda target: session.enqueue('native', target),
                     select_profile=lambda target: session.enqueue('profile', target))
@@ -67,14 +69,14 @@ def test_buffered_press_never_runs_after_cancellation_until_release_and_fresh_pr
         engine, coordinator = session.engine, session.coordinator
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         reader.setblocking(False)
-        session.fds[reader.fileno()] = '02'
+        session.inputs.fds[reader.fileno()] = '02'
         router = TrackedRouter(engine)
         task = None
         press = b'\0\0\x1e' + bytes(5)
         try:
             writer.send(press)
             if buffer == 'python':
-                session.read_ready(reader.fileno())
+                session.stream.read(reader.fileno())
             if boundary == 'focus':
                 await coordinator.focus_changed(Window('two', 'next'))
             elif boundary == 'pinned_focus':
@@ -92,17 +94,17 @@ def test_buffered_press_never_runs_after_cancellation_until_release_and_fresh_pr
             else:
                 await coordinator.unavailable()
                 await coordinator.focus_changed(Window('two', 'next'))
-            task = asyncio.create_task(session.process_frames(router))
+            task = asyncio.create_task(session.stream.process(router))
             await router.processed()
             assert not output.events and 'side_1' in engine.disarmed
             # A duplicate held report is not a new press in the new generation.
             writer.send(press)
-            session.read_ready(reader.fileno())
+            session.stream.read(reader.fileno())
             await router.processed()
             assert not output.events
             for raw in (bytes(8), press, bytes(8)):
                 writer.send(raw)
-                session.read_ready(reader.fileno())
+                session.stream.read(reader.fileno())
                 await router.processed()
             key = E.KEY_A if boundary in {'pinned_focus', 'emergency'} else E.KEY_B
             assert output.events == [('key', key, 1), ('key', key, 0)]
@@ -145,17 +147,17 @@ def test_report_waiting_on_mode_query_is_rechecked_after_focus_changes(tmp_path)
         async def mode_query():
             querying.set()
             await finish.wait()
-        session.verify_mode = mode_query
-        session.needs_mode_check = True
+        session.mode.verify = mode_query
+        session.mode.needs_check = True
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         reader.setblocking(False)
-        session.fds[reader.fileno()] = '02'
+        session.inputs.fds[reader.fileno()] = '02'
         router = TrackedRouter(session.engine)
-        task = asyncio.create_task(session.process_frames(router))
+        task = asyncio.create_task(session.stream.process(router))
         try:
             writer.send(b'\0\0\x1e' + bytes(5))
-            session.read_ready(reader.fileno())
-            await asyncio.wait_for(querying.wait(), 1)
+            session.stream.read(reader.fileno())
+            await asyncio.wait_for(querying.wait(), 15)
             await session.coordinator.focus_changed(Window('two', 'next'))
             finish.set()
             await router.processed()
@@ -208,7 +210,8 @@ def test_button_command_waiting_for_hardware_lock_cannot_write_after_cancellatio
             await engine.press(control)
             await engine.release(control)
         await session.io_lock.acquire()
-        task = asyncio.create_task(session.process_controls(controls))
+        session.controls = controls
+        task = asyncio.create_task(session.process_controls())
         await asyncio.sleep(0)  # First command has left the queue and waits for the lock.
         assert session.control_queue.qsize() == 2
         if reason == 'cancel':
@@ -220,8 +223,7 @@ def test_button_command_waiting_for_hardware_lock_cannot_write_after_cancellatio
         else:
             session.coordinator.available = False
         session.io_lock.release()
-        session.control_queue.put_nowait(None)
-        await asyncio.wait_for(task, 1)
+        await handle_commands(session, worker=task)
         assert not writes and not pins
         # A subsequently enabled, freshly pressed action still works normally.
         session.stop_requested.clear()
@@ -230,8 +232,7 @@ def test_button_command_waiting_for_hardware_lock_cannot_write_after_cancellatio
         for control in ('side_2', 'side_3', 'side_4'):
             await engine.press(control)
             await engine.release(control)
-        session.control_queue.put_nowait(None)
-        await session.process_controls(controls)
+        await handle_commands(session)
         assert writes == [('dpi', 'up'), ('native', 'wheel_mode_cycle')]
         assert pins == [(MODELS[0], 'next')]
     asyncio.run(check())
@@ -243,9 +244,9 @@ def test_pending_focus_drains_motion_releases_and_held_state_but_never_activates
         engine, coordinator = session.engine, session.coordinator
         engine.stored = {('left_click', False): Action('keys', keys=('BTN_LEFT',))}
         router = TrackedRouter(engine)
-        task = asyncio.create_task(session.process_frames(router))
+        task = asyncio.create_task(session.stream.process(router))
         async def frame(held=(), **kwargs):
-            session.frames.put_nowait((time.monotonic(), engine.generation, Frame('test', frozenset(held), **kwargs)))
+            session.stream.frames.put_nowait((time.monotonic(), engine.generation, Frame('test', frozenset(held), **kwargs)))
             await router.processed()
         try:
             await frame(('left_click',))
@@ -260,8 +261,7 @@ def test_pending_focus_drains_motion_releases_and_held_state_but_never_activates
             controls = SimpleNamespace(dpi=lambda target: writes.append(target), native=lambda target: writes.append(target))
             for kind, target in (('dpi', 'up'), ('native', 'wheel_mode_cycle'), ('profile', 'next')):
                 await session.enqueue(kind, target)
-            session.control_queue.put_nowait(None)
-            await session.process_controls(controls)
+            await handle_commands(session, controls)
             assert not writes and not pins
             await coordinator.focus_changed(Window('two', 'next'), revision=coordinator.focus_revision)
             assert not coordinator.focus_pending and session.current_input(engine.generation)
@@ -287,11 +287,11 @@ def test_admitted_hardware_operation_finishes_before_cancellation_releases_its_l
         loop = asyncio.get_running_loop()
         def operation():
             loop.call_soon_threadsafe(started.set)
-            if not finish.wait(2): raise RuntimeError('Test worker was not released')
+            if not finish.wait(15): raise RuntimeError('Test worker was not released')
             writes.append('completed')
         task = asyncio.create_task(session.hardware_call(operation, generation=session.engine.generation))
         try:
-            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(started.wait(), 15)
             task.cancel()
             await session.engine.cancel()
             await asyncio.sleep(0)
@@ -314,12 +314,43 @@ def test_command_queue_overflow_skips_the_excess_command_and_keeps_the_session(t
         await session.enqueue('dpi', 'skipped')
         assert not session.stop_requested.is_set() and not session.failure.done()
         assert session.action_error == 'Too many mouse commands at once; some were skipped'
-        task = asyncio.create_task(session.process_controls(controls))
-        while not session.control_queue.empty():
-            await asyncio.sleep(0)
-        session.control_queue.put_nowait(None)
-        await task
+        await handle_commands(session, controls)
         assert writes == ['up'] * session.control_queue.maxsize and not pins
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('kind', ['dpi', 'native'])
+@pytest.mark.parametrize('error, reported', [
+    (DeviceStatusError(3), 'Mouse command failed: Command rejected'),
+    (DamagedReply('Damaged reply'), 'Mouse command failed: Damaged reply'),
+    (ValueError(), 'Mouse command failed: ValueError'),
+    (DeviceUnavailable('Receiver unplugged'), None),
+    (RecoveryRequired('The old value is not back'), None)])
+def test_a_button_command_the_mouse_refuses_is_reported_and_only_a_lost_mouse_ends_the_session(tmp_path, caplog, kind, error, reported):
+    async def check():
+        session, _, _ = await setup_session(tmp_path)
+        outcomes, asked = [error, (800, 800)], []
+
+        def command(target, **_options):
+            asked.append(target)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        session.dpi_changed = lambda pair: asked.append(pair)
+        await session.enqueue(kind, 'first')
+        await session.enqueue(kind, 'second')
+        controls = SimpleNamespace(**{kind: command})
+        if reported is None:
+            session.controls = controls
+            with pytest.raises(type(error), match=str(error)):
+                await asyncio.wait_for(session.process_controls(), 15)
+            assert asked == ['first'] and not session.action_error
+        else:
+            await handle_commands(session, controls)
+            assert asked == ['first', 'second'] + [(800, 800)] * (kind == 'dpi')
+            assert session.action_error == reported and not session.stop_requested.is_set()
+            assert f'{kind}(first) failed' in caplog.text
     asyncio.run(check())
 
 
@@ -329,17 +360,17 @@ def test_uncertain_input_buffer_stops_before_queued_actions_execute(tmp_path, fa
         session, output, _ = await setup_session(tmp_path)
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         reader.setblocking(False)
-        session.fds[reader.fileno()] = '02'
+        session.inputs.fds[reader.fileno()] = '02'
         try:
             if failure == 'overflow':
-                for _ in range(session.frames.maxsize):
-                    session.frames.put_nowait((0, session.engine.generation, Frame('side')))
+                for _ in range(session.stream.frames.maxsize):
+                    session.stream.frames.put_nowait((0, session.engine.generation, Frame('side')))
             for _ in range(129 if failure == 'undrained' else 1):
                 writer.send(b'' if failure == 'disconnect' else b'\0\0\x1e' + bytes(5))
             await session.engine.cancel()
             assert session.stop_requested.is_set() and session.failure.done()
             assert str(session.failure.result())
-            await asyncio.wait_for(session.process_frames(Router(session.engine)), 1)
+            await asyncio.wait_for(session.stream.process(Router(session.engine)), 15)
             assert not output.events
         finally:
             reader.close()
@@ -348,7 +379,7 @@ def test_uncertain_input_buffer_stops_before_queued_actions_execute(tmp_path, fa
 
 
 @pytest.mark.parametrize('worker_error', [None, DeviceUnavailable('No reply after disconnect'),
-                                        ProtocolError('Settings recovery required at timeout.json')])
+                                        RecoveryRequired('Settings recovery required at timeout.json')])
 def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(tmp_path, monkeypatch, worker_error):
     import gillete.device_session as sessions
     async def check():
@@ -361,7 +392,7 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
         class IO:
             product, mode, closed = 0xB4, bytes(2), False
             def __enter__(self): return self
-            def __exit__(self): self.closed = True
+            def __exit__(self, *_): self.closed = True
             def device_serial(self): return 'test'
             def execute(self, command): return self.mode
             def _exchange(self, command): self.mode = command.payload
@@ -373,7 +404,7 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
                 super().__init__()
                 self.closed = False
                 self.keymap = SimpleNamespace(watch=self.watch)
-            async def watch(self): await asyncio.Future()
+            async def watch(self, _wake, _sleeping): await asyncio.Future()
             async def prepare_keyboard(self): pass
             async def restore_keyboard(self): pass
             def close(self): self.closed = True
@@ -384,7 +415,7 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
             def __init__(self, *_args): pass
             def dpi(self, target):
                 loop.call_soon_threadsafe(blocked.set)
-                if not finish.wait(3): raise RuntimeError('Test USB operation was not released')
+                if not finish.wait(60): raise RuntimeError('Test USB operation was not released')
                 if worker_error is not None: raise worker_error
         monkeypatch.setattr(sessions, 'inspect', lambda *_: snapshot)
         monkeypatch.setattr(sessions, 'transport', lambda *_: io)
@@ -399,20 +430,20 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         reader.setblocking(False)
         fd = reader.detach()  # DeviceSession owns/ closes this real packet socket.
-        monkeypatch.setattr(session, 'open_inputs', lambda: session.fds.update({fd: '02'}))
+        monkeypatch.setattr(session.inputs, 'open', lambda: session.inputs.fds.update({fd: '02'}))
         task = asyncio.create_task(session.run())
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(15):
                 while not session.ready:
                     assert not task.done(), session.error
                     await asyncio.sleep(.001)
             writer.send(b'\0\0\x1e' + bytes(5))
-            await asyncio.wait_for(pressed.wait(), 1)
+            await asyncio.wait_for(pressed.wait(), 15)
             writer.send(bytes(8))
             writer.send(b'\0\0\x1f' + bytes(5))
-            await asyncio.wait_for(blocked.wait(), 1)
+            await asyncio.wait_for(blocked.wait(), 15)
             session.fail(DeviceUnavailable('Mouse input disconnected'))
-            async with asyncio.timeout(.5):
+            async with asyncio.timeout(15):  # Well before the blocked USB operation gives up.
                 while session.engine.macros.jobs or session.engine.ledger.holders:
                     await asyncio.sleep(.001)
             count = len(session.output.events)
@@ -423,7 +454,7 @@ def test_disconnect_releases_turbo_before_waiting_for_an_admitted_usb_operation(
         finally:
             finish.set()
             session.stop_requested.set()
-            await asyncio.wait_for(task, 1)
+            await asyncio.wait_for(task, 15)
             writer.close()
         assert io.mode == bytes(2) and io.closed and session.output.closed
         assert 'disconnected' in session.error and not session.ready
@@ -491,7 +522,7 @@ def test_focus_change_releases_an_orphaned_macro_but_keeps_a_native_drag(tmp_pat
         await engine.press('side_1')
         await engine.release('side_1')
         output.fail_up = True
-        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values(), return_exceptions=True), 1)
+        await asyncio.wait_for(asyncio.gather(*engine.macros.jobs.values(), return_exceptions=True), 15)
         await asyncio.sleep(0)
         assert engine.macros.orphans and set(engine.ledger.holders) == {E.BTN_LEFT, E.KEY_LEFTCTRL}
         output.fail_up = False

@@ -2,8 +2,14 @@ import json
 
 import pytest
 
-from gillete.onboard import Location, Programmer
+from gillete.bindings import Location
+from gillete.journals import CHANGED_SINCE
+from gillete.onboard import Programmer
 from gillete.protocol import ProtocolError
+from gillete.mouse_snapshot import Snapshot
+from gillete import recovery
+from mouse_helpers import interrupted_fixture, write_journal
+from session_helpers import idle_mouse
 
 
 class Mouse:
@@ -59,6 +65,40 @@ def test_shifted_change_journals_normal_companion_and_restores_in_correct_order(
     assert [w.layer for w, _ in mouse.writes] == [1, 0]
 
 
+def interrupted(tmp_path, *buttons):
+    """A save whose rollback did not get through, either."""
+    mouse, p = make(tmp_path)
+    original, write = dict(mouse.values), mouse.write_binding
+
+    def lost(*args):
+        write(*args)
+        if len(mouse.writes) == len(buttons):
+            mouse.disconnected = True
+    mouse.write_binding = lost
+    with pytest.raises(ProtocolError, match='restore is required'):
+        p.apply({Location(1, button, 0): bytes(7) for button in buttons})
+    mouse.disconnected, mouse.write_binding = False, write
+    mouse.writes.clear()
+    return mouse, p, original
+
+
+def test_a_restore_keeps_a_button_that_was_assigned_again_after_the_interrupted_save(tmp_path):
+    mouse, p, original = interrupted(tmp_path, 0x40, 0x41)
+    again, newer = Location(1, 0x40, 0), bytes.fromhex('02020004000000')
+    mouse.values[again] = newer
+    result = p.restore()
+    assert result['status'] == 'restored-readback-verified' and result['changed_since'] == ['button 0x40']
+    assert mouse.values == {**original, again: newer} and {w.control for w, _ in mouse.writes} == {0x41}
+    p.restore()  # Chosen once more, it is an undo of the whole save.
+    assert mouse.values == original
+
+
+def test_a_restore_with_only_newer_buttons_writes_nothing_and_closes_the_journal(tmp_path):
+    mouse, p, _original = interrupted(tmp_path, 0x40)
+    mouse.values[Location(1, 0x40, 0)] = bytes.fromhex('02020004000000')
+    assert p.restore()['status'] == CHANGED_SINCE and not mouse.writes
+
+
 def test_acknowledgment_timeout_rolls_back_even_the_uncertain_write(tmp_path):
     mouse, p = make(tmp_path)
     original = dict(mouse.values)
@@ -67,6 +107,43 @@ def test_acknowledgment_timeout_rolls_back_even_the_uncertain_write(tmp_path):
         p.apply({Location(1, 0x40, 1): bytes(7)})
     assert mouse.values == original
     assert json.loads(p.path.read_text())["status"] == "rolled-back-readback-verified"
+
+
+@pytest.mark.parametrize('swapped', [True, False])
+def test_a_rollback_never_writes_to_another_mouse_or_one_in_driver_mode(tmp_path, swapped):
+    mouse, p = make(tmp_path)
+    write = mouse.write_binding
+
+    def lost(*args):
+        write(*args)
+        if swapped:
+            mouse.serial = 'another mouse'
+        else:
+            mouse.require_normal_mode = in_driver_mode
+        raise TimeoutError('SET reached device but acknowledgment was lost')
+
+    def in_driver_mode():
+        raise ProtocolError('Stored programming requires normal mode')
+    mouse.write_binding = lost
+    with pytest.raises(ProtocolError, match='restore is required'):
+        p.apply({Location(1, 0x40, 0): bytes(7)})
+    assert len(mouse.writes) == 1 and json.loads(p.path.read_text())['status'] == 'restore-required'
+
+
+@pytest.mark.parametrize('swapped', [True, False])
+def test_a_restore_from_the_journal_checks_the_mouse_before_it_writes(tmp_path, swapped):
+    mouse, p = make(tmp_path)
+    p.apply({Location(1, 0x40, 0): bytes(7)})
+    before = p.path.read_bytes(), len(mouse.writes)
+    if swapped:
+        mouse.serial = 'another mouse'
+    else:
+        def in_driver_mode():
+            raise ProtocolError('Stored programming requires normal mode')
+        mouse.require_normal_mode = in_driver_mode
+    with pytest.raises(ProtocolError, match='does not match' if swapped else 'normal mode'):
+        p.restore()
+    assert (p.path.read_bytes(), len(mouse.writes)) == before
 
 
 def test_identity_and_existing_journal_prevent_writes(tmp_path):
@@ -139,6 +216,16 @@ def test_original_reply_flag_one_is_preserved_on_restore(tmp_path):
     assert {e["layer"] for e in entries} == {0, 1}
 
 
+def test_reply_flags_that_contradict_each_other_stop_the_write(tmp_path):
+    """What restoring such a binding would do is not known."""
+    mouse, p = make(tmp_path)
+    mouse.read_binding_record = lambda bank, control, layer: (
+        bytes((bank, control, 1 - layer)) + mouse.read_binding(bank, control, layer))
+    with pytest.raises(ProtocolError, match='Inconsistent reply flags'):
+        p.apply({Location(1, 0x40, 0): bytes(7)})
+    assert not mouse.writes and not p.path.exists()
+
+
 def test_journal_update_failure_still_rolls_back_hardware(tmp_path, monkeypatch):
     import gillete.onboard as onboard
     mouse, p = make(tmp_path)
@@ -164,7 +251,7 @@ MACRO_BODY = bytes.fromhex('017311500273')
 
 
 def macro_world():
-    from test_native_macro_probe import Mouse as MacroMouse
+    from macro_helpers import MacroMouse
     world = MacroMouse()
     world.macros[7] = {'data': bytearray(MACRO_BODY), 'metadata': bytearray(b'stored macro'.ljust(250, b'\0'))}
     world.functions[1, 0x4B, 0] = bytes.fromhex('03030007010000')  # side_12 plays macro 7.
@@ -202,7 +289,7 @@ def test_plain_save_and_restore_on_binding_hid_fingerprint_macros_through_the_ge
     device = Device(MODELS[1], 'Test Naga', '2.4 GHz', 0xE8, '/test', '')
     records = {Location(1, c, l): hid.read_binding_record(1, c, l)
                for c in CONTROL_IDS[MODELS[1]].values() for l in (0, 1)}
-    snapshot = hardware.Snapshot(0xE8, MODELS[1], world.serial, 1, (1,), 1, set(world.controls),
+    snapshot = Snapshot(0xE8, MODELS[1], world.serial, 1, (1,), 1, set(world.controls),
                                  records, {}, {'firmware': '0101'})
     original = dict(world.functions)
     profile = Profile('p', 'P', Layers(normal={'side_12': Action('keys', keys=('KEY_F24',))}))
@@ -217,18 +304,18 @@ def test_plain_save_and_restore_on_binding_hid_fingerprint_macros_through_the_ge
     with pytest.raises(ProtocolError, match='read-only'):
         hid.execute(request(0x88, (7).to_bytes(2, 'big') + bytes(4)))
     assert any(c.category == 6 and c.operation == 0x89 for c in world.reads)
-    hardware.restore(device, journal)
+    recovery.restore(device, journal)
     assert world.functions[1, 0x4B, 0] == original[1, 0x4B, 0]
     assert json.loads(journal.read_text())['status'] == 'restored-readback-verified'
     world.macros[7]['data'][-1] ^= 1
     writes = len(world.writes)
     with pytest.raises(ProtocolError, match='Macro 7 changed since this journal was written'):
-        hardware.restore(device, journal)
+        recovery.restore(device, journal)
     assert len(world.writes) == writes
 
 
 def test_older_plain_journal_referencing_a_macro_without_fingerprints_is_refused(tmp_path):
-    from gillete.onboard import durable_json
+    from gillete.durable import durable_json
     world = macro_world()
     path = tmp_path / 'older.json'
     Programmer(world, path, world.serial, set(world.controls)).apply({Location(1, 0x4B, 0): bytes.fromhex('02020073000000')})
@@ -260,7 +347,7 @@ def test_absent_macro_reference_must_still_be_absent_at_restore(tmp_path):
 
 
 def test_macro_references_and_v2_journals_without_a_macro_catalog(tmp_path):
-    from gillete.onboard import macro_references
+    from gillete.bindings import macro_references
     assert macro_references([bytes.fromhex('03030007010000'), bytes.fromhex('05020000000000'),
                              bytes.fromhex('03038000010000'), bytes.fromhex('0202001e000000')]) == {7}
     mouse, p = make(tmp_path)
@@ -272,15 +359,6 @@ def test_macro_references_and_v2_journals_without_a_macro_catalog(tmp_path):
 
 
 # Service journal retention and the interrupted-journal list (W-19).
-
-def write_journal(path, mtime=None, **fields):
-    import os
-    from gillete.onboard import durable_json
-    durable_json(path, {'version': 1, **fields})
-    if mtime is not None:
-        os.utime(path, ns=(mtime, mtime))
-    return path
-
 
 def test_pruning_keeps_ten_finished_service_receipts_every_gui_receipt_and_the_owned_lease(tmp_path):
     from gillete import journals
@@ -296,13 +374,12 @@ def test_pruning_keeps_ten_finished_service_receipts_every_gui_receipt_and_the_o
 
 def test_service_writers_mark_their_journals_before_the_first_write_and_gui_writers_do_not(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    from types import SimpleNamespace
     from gillete import hardware
     from gillete.device_controls import Controls
     from gillete.driver_mode import ModeLease
     from gillete.settings import SettingsDraft
-    from test_driver_mode import ModeDevice
-    from test_settings import Mouse as SettingsMouse, snapshot
+    from mouse_helpers import ModeDevice
+    from mouse_helpers import RegisterMouse as SettingsMouse, settings_state as snapshot
     device = ModeDevice()
     exchange = device._exchange
     def first_set_after_marker(command):
@@ -328,47 +405,8 @@ def test_service_writers_mark_their_journals_before_the_first_write_and_gui_writ
     inspected.bank, inspected.model = 1, 'naga_v2_hyperspeed'
     monkeypatch.setattr(hardware, 'transport', lambda _: nullcontext(mouse))
     saved = tmp_path / 'gui' / 'settings.json'
-    hardware.apply_settings(SimpleNamespace(model=inspected.model), inspected, SettingsDraft(polling=500), saved)
+    hardware.apply_settings(idle_mouse(inspected.model), inspected, SettingsDraft(polling=500), saved)
     assert 'owner' not in json.loads(saved.read_text())
-
-
-def interrupted_fixture(directory):
-    """Every managed layout at each persisted state; returns (owned lease, expected scan)."""
-    from gillete import journals
-    expected = {}
-    def add(name, listed, step=None, **fields):
-        path = directory / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_journal(path, **fields)
-        if listed:
-            expected[str(path)] = (fields.get('kind') or 'button-bindings', fields['status'], step)
-    for status, listed in (('prepared', True), ('driver-mode-active', True), ('normal-mode-restored', False)):
-        add(f'mode-{status}.json', listed, journals.MODE_STEP, kind='driver-mode', status=status,
-            product=0xE8, serial='unit', before='0000', owner='service')
-    owned = directory / 'mode-owned.json'
-    write_journal(owned, kind='driver-mode', status='driver-mode-active', product=0xE8, owner='service')
-    recover = 'gillete recover --product e8'
-    for status, listed in (('prepared', True), ('restore-required', True), ('recovery-required', True),
-                           ('applied-readback-verified', False), ('rolled-back-readback-verified', False),
-                           ('restored-readback-verified', False), ('slot-backup', False)):
-        add(f'20261205T000000Z-{status}.json', listed, recover, status=status, product=0xE8, serial='unit', entries=[])
-        for kind in ('device-settings', 'device-setting'):
-            if status != 'slot-backup':
-                add(f'{kind}-{status}.json', listed, recover, kind=kind, status=status, product=0xE8, serial='unit')
-    for status, listed in (('armed', True), ('allocating-3', True), ('uploading-3-events-72', True),
-                           ('saving-profile-bindings', True), ('deleting-owned-unreferenced-asset', True),
-                           ('recovery-required', True), ('saved-readback-verified', False),
-                           ('failed-restored', False), ('restored-readback-verified', False),
-                           ('affected-bindings-restored', False)):
-        add(f'native-{status}/profile.json', listed, journals.NATIVE_STEP, version=2,
-            kind='native-macro-profile-transaction', status=status)
-    for status, listed in (('armed', True), ('deleting-managed-macro', True), ('cleanup-incomplete', True),
-                           ('cleanup-readback-verified', False)):
-        add(f'native-cleanup-{status}/cleanup.json', listed, journals.CLEANUP_STEP,
-            kind='native-managed-macro-cleanup', status=status)
-    # Native children are covered by their parent, not listed on their own.
-    add('native-armed/profile-bindings.json', False, status='restore-required', product=0xE8, entries=[])
-    return owned, expected
 
 
 @pytest.mark.parametrize('child_status', ['restore-required', 'restored-readback-verified'])
@@ -402,7 +440,7 @@ def test_diagnostics_page_lists_interrupted_journals_without_the_service_owned_l
     QApplication.instance() or QApplication([])
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path))
     owned, expected = interrupted_fixture(tmp_path / 'gillete/onboard')
-    monkeypatch.setattr(gui_diagnostics, 'discover', lambda: [])
+    monkeypatch.setattr(gui_diagnostics, 'discover', list)
     panel = gui_diagnostics.DiagnosticsPanel()
     try:
         def listed():
@@ -429,9 +467,11 @@ def reply_flag_without_its_shifted_companion(document):
 JOURNAL_GUARDS = {
     'another product': (lambda d: d.update(product=0xE8), 'another device or format'),
     'another serial': (lambda d: d.update(serial='another-test-mouse'), 'another device or format'),
-    'another format': (lambda d: d.update(version=2), 'another device or format'),
+    'another format': (lambda d: d.update(version=2), 'Unsupported recovery journal'),
+    'a status that is not text': (lambda d: d.update(status=['prepared']), 'Unsupported recovery journal'),
     'oversized': (None, 'Oversized recovery journal'),
     'duplicate location': (lambda d: d['entries'].append(dict(d['entries'][0])), 'Duplicate recovery location'),
+    'reply flag': (lambda d: d['entries'][0].update(reply_flag_before=5), 'Invalid recovery metadata'),
     'missing normal companion': (drop(0), 'missing a normal-layer companion'),
     'missing reply companion': (reply_flag_without_its_shifted_companion, 'missing a reply-metadata companion'),
 }

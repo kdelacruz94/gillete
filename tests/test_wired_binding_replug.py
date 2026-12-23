@@ -4,9 +4,9 @@ import errno
 
 import pytest
 
-from gillete import wired_binding_replug as replug
-from gillete.hardware import read_journal
-from gillete.onboard import durable_json
+from gillete.lab import wired_binding_replug as replug
+from gillete.durable import read_journal
+from gillete.durable import durable_json
 from gillete.protocol import ProtocolError
 
 

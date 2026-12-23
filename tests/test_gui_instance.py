@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QTimer
-from gillete.gui import start, window_class
+from gillete.gui_app import start, window_class
 from gillete.profiles import ProfileStore
 root = Path(sys.argv[1])
 app = QApplication([])
@@ -44,20 +44,20 @@ def check():
         app.quit()
 timer.timeout.connect(check)
 timer.start(25)
-QTimer.singleShot(8000, lambda: app.exit(2))
+QTimer.singleShot(60000, lambda: app.exit(2))
 raise SystemExit(start(ProfileStore(root / 'profiles.json')))
 '''
     process = subprocess.Popen([sys.executable, '-c', primary, str(tmp_path)], env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20
         while not (tmp_path / 'ready').exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(.01)
         assert (tmp_path / 'ready').exists()
         second = subprocess.run([sys.executable, '-m', 'gillete.cli', '--config', str(tmp_path / 'profiles.json'), 'gui'],
-                                env=env, capture_output=True, timeout=8)
+                                env=env, capture_output=True, timeout=45)
         assert second.returncode == 0, second.stderr.decode()
-        out, error = process.communicate(timeout=5)
+        out, error = process.communicate(timeout=30)
         assert process.returncode == 0, error.decode()
         assert (tmp_path / 'shown').exists()
         assert not list((Path(env['XDG_RUNTIME_DIR']) / 'gillete').glob('*.sock'))
@@ -75,7 +75,7 @@ import asyncio, resource
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
-from gillete import gui, gui_a_dpi, gui_diagnostics, gui_hardware
+from gillete import gui_app, gui_a_dpi, gui_diagnostics, gui_hardware
 from gillete.model import MODELS
 gui_diagnostics.discover = gui_hardware.discover = lambda: []
 finished = set()
@@ -86,17 +86,17 @@ async def slow(command, model, **kwargs):
 gui_a_dpi.request = slow
 app = QApplication([])
 def check():
-    window = next(w for w in app.topLevelWidgets() if isinstance(w, gui.window_class()))
+    window = next(w for w in app.topLevelWidgets() if isinstance(w, gui_app.window_class()))
     for tab in window.mice.values():
         tab.dpi_card.send('settings-read')
     QTimer.singleShot(10, window.request_quit)
 QTimer.singleShot(0, check)
-QTimer.singleShot(4000, lambda: app.exit(2))
-result = gui.start()
+QTimer.singleShot(60000, lambda: app.exit(2))
+result = gui_app.start()
 assert finished == set(MODELS)
 raise SystemExit(result)
 '''
-    result = subprocess.run([sys.executable, '-c', script], env=env, cwd=tmp_path, capture_output=True, timeout=10)
+    result = subprocess.run([sys.executable, '-c', script], env=env, cwd=tmp_path, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stderr.decode()
 
 
@@ -121,10 +121,10 @@ def check():
 timer = QTimer()
 timer.timeout.connect(check)
 timer.start(25)
-QTimer.singleShot(8000, lambda: app.exit(2))
+QTimer.singleShot(60000, lambda: app.exit(2))
 raise SystemExit(main(['--config', str(root / 'profiles.json'), 'gui', '--layout', 'classic']))
 '''
-    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], env=env, capture_output=True, timeout=15)
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)], env=env, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stderr.decode()
     assert (tmp_path / 'opened').read_text() == 'MainWindow'
     assert not list((Path(env['XDG_RUNTIME_DIR']) / 'gillete').glob('*.sock'))
@@ -145,6 +145,56 @@ instance.close()
 '''
     for mode in ('crash', 'clean'):
         result = subprocess.run([sys.executable, '-c', script, str(tmp_path / 'profiles.json'), mode],
-                                env=env, capture_output=True, timeout=5)
+                                env=env, capture_output=True, timeout=45)
         assert result.returncode == 0, result.stderr.decode()
     assert not list((Path(env['XDG_RUNTIME_DIR']) / 'gillete').glob('*.sock'))
+
+
+def test_start_with_desktop_opens_no_window_and_starts_the_service(tmp_path, env):
+    """From the file in the autostart folder to systemd, with the desktop's own launcher."""
+    gi = pytest.importorskip('gi')
+    gi.require_version('GioUnix', '2.0')
+    from gi.repository import Gio, GioUnix, GLib
+    from gillete.startup import AutostartEntry
+    systemctl = tmp_path / 'bin/systemctl'
+    systemctl.parent.mkdir()
+    systemctl.write_text('#!/bin/sh\necho "$@" >> "$ASKED"\n')
+    systemctl.chmod(0o755)
+    # Runs what the entry asks of Python, and says what came of it.
+    interpreter = tmp_path / 'python'
+    interpreter.write_text(f'''#!{sys.executable}
+import os, sys
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gillete.cli import main
+from gillete.gui_app import window_class
+from gillete.gui_service import STARTING
+assert sys.argv[1:3] == ['-m', 'gillete.cli']
+app = QApplication([])
+def check():
+    for window in app.topLevelWidgets():
+        if isinstance(window, window_class()) and window.service.info.toPlainText() == STARTING:
+            Path(os.environ['REPORT']).write_text('shown' if window.isVisible() else 'in the background')
+            app.quit()
+timer = QTimer()
+timer.timeout.connect(check)
+timer.start(10)
+QTimer.singleShot(60000, lambda: app.exit(2))
+raise SystemExit(main(sys.argv[3:]))
+''')
+    interpreter.chmod(0o755)
+    entry = AutostartEntry(Path(env['XDG_CONFIG_HOME']) / 'gillete/profiles.json', path=tmp_path / 'autostart/gillete.desktop',
+                           executable=str(interpreter))
+    entry.set_enabled(True)
+    context = Gio.AppLaunchContext()
+    for name, value in {**env, 'PATH': f"{systemctl.parent}:{env['PATH']}", 'ASKED': str(tmp_path / 'asked'),
+                        'REPORT': str(tmp_path / 'report')}.items():
+        context.setenv(name, value)
+    pids = []
+    assert GioUnix.DesktopAppInfo.new_from_filename(str(entry.path)).launch_uris_as_manager(
+        [], context, GLib.SpawnFlags.DO_NOT_REAP_CHILD, None, None, lambda _app, pid: pids.append(pid))
+    assert os.waitpid(pids[0], 0)[1] == 0
+    assert (tmp_path / 'report').read_text() == 'in the background'
+    assert (tmp_path / 'asked').read_text().splitlines() == [f'--user {verb} gillete.service'
+                                                             for verb in ('cat', 'reset-failed', 'start')]

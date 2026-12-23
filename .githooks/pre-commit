@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gillete pre-commit gate: the linter and the test suite CI runs.
+# Gillete pre-commit gate: the linter, the type check and the test suite CI runs.
 # Arm once per clone: git config core.hooksPath .githooks
 set -eu
 

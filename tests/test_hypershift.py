@@ -6,6 +6,7 @@ from evdev import ecodes as E
 from gillete.engine import Engine
 from gillete.hypershift import availability
 from gillete.macros import KeyLedger, RecordingOutput
+from gillete.mapping_labels import hypershift_line
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile, sequence
 from gillete.reports import Frame
 from gillete.runtime import Router
@@ -34,6 +35,32 @@ def test_missing_trigger_is_distinct_from_unread_or_unresolved_mouse_memory():
     assert availability(profile, MODELS[0], stored).issues
 
 
+def test_a_toggle_is_not_said_to_be_held():
+    hold, toggle = Action('hypershift', playback='held'), Action('hypershift', playback='toggle')
+    for normal, model, said in (
+            ({'side_12': hold}, 0, 'while Side 12 is held'),
+            ({'side_12': toggle}, 0, 'after Side 12 turned HyperShift on'),
+            ({'wheel_up': toggle, 'side_12': toggle}, 0, 'after Wheel up or Side 12 turned HyperShift on'),
+            ({'side_12': hold, 'dpi_up': toggle}, 0, 'while Side 12 is held or after DPI up turned HyperShift on'),
+            ({'ring_finger': hold}, 1, 'while Ring finger is held (unlock it first)')):
+        line = hypershift_line(Profile('p', 'P', Layers(normal=normal)), MODELS[model], saved_defaults(MODELS[model]))
+        assert line == 'Showing what buttons do ' + said
+
+
+def test_a_trigger_on_another_mouse_makes_the_layer_reachable_and_is_named():
+    profile = Profile('p', 'P', Layers(shifted={'side_1': Action('keys', keys=('KEY_F23',))}))
+    stored = saved_defaults(MODELS[0])
+    checked = availability(profile, MODELS[0], stored, shared=True)
+    assert not checked.issues and 'other mouse' in checked.message
+    assert hypershift_line(profile, MODELS[0], stored, shared=True).endswith('is active on the other mouse')
+    assert 'can’t be reached' in hypershift_line(profile, MODELS[0], stored)
+    # It excuses nothing else, and the mouse's own trigger is still the one that is named.
+    profile.common.normal.update(wheel_up=Action('hypershift', playback='held'), dpi_up=Action('hypershift', playback='held'))
+    checked = availability(profile, MODELS[0], stored, shared=True)
+    assert len(checked.issues) == 1 and 'each scroll event' in checked.issues[0]
+    assert checked.message.startswith('HyperShift trigger: DPI up')
+
+
 def test_shared_profiles_respect_model_specific_controls_and_trigger_overrides():
     profile = Profile('p', 'P', Layers(normal={'ring_finger': Action('hypershift', playback='held')},
                                       shifted={'side_1': Action('keys', keys=('KEY_1',))}))
@@ -52,8 +79,8 @@ def test_wheel_pulses_refuse_held_macros_and_turbo_on_either_layer_and_respect_o
     profile.common.shifted['wheel_down'] = Action('turbo', keys=('KEY_B',), playback='held')
     issues = availability(profile, MODELS[0]).issues
     assert len(issues) == 2
-    assert 'Wheel Up' in issues[0] and 'macro' in issues[0]
-    assert 'Wheel Down' in issues[1] and 'turbo' in issues[1]
+    assert 'Wheel up' in issues[0] and 'macro' in issues[0]
+    assert 'Wheel down' in issues[1] and 'turbo' in issues[1]
     profile.overrides[MODELS[0]] = Layers(normal={'wheel_up': sequence(('KEY_C',))},
                                          shifted={'wheel_down': Action('turbo', keys=('KEY_D',), playback='toggle')})
     assert not availability(profile, MODELS[0]).issues

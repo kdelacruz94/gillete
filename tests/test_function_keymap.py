@@ -46,6 +46,7 @@ def test_real_library_removes_modified_f23_and_f24_aliases(format):
 @pytest.mark.parametrize('layout,variant,options', [
     ('us,de', ',nodeadkeys', 'caps:escape,compose:ralt'),
     ('us,ru', ',phonetic', 'grp:alt_shift_toggle'),
+    ('us,de,fr,ru', ',,,', ''),  # As many as the older format holds.
     ('us', 'dvorak', 'ctrl:swapcaps'),
 ])
 def test_layouts_options_regular_keys_media_keys_and_modifiers_are_preserved(layout, variant, options):

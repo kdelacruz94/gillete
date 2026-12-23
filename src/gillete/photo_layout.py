@@ -10,17 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .model import MODELS
+from .model import CONTROL_NAMES, MODELS
 
 V2, V3 = MODELS
 SCROLL_MODE = '_scroll'
 
-NAMES = {'left_click': 'Left click', 'right_click': 'Right click', 'wheel_click': 'Wheel click',
-         'wheel_up': 'Wheel up', 'wheel_down': 'Wheel down', 'wheel_tilt_left': 'Tilt left',
-         'wheel_tilt_right': 'Tilt right', 'dpi_up': 'DPI up', 'dpi_down': 'DPI down',
-         'ring_finger': 'Ring finger', 'top_front': 'Scroll mode', 'top_rear': 'AI Prompt',
-         'profile_button': 'Profile button', SCROLL_MODE: 'Scroll mode',
-         **{f'side_{i}': f'Side {i}' for i in range(1, 13)}}
+NAMES = {**CONTROL_NAMES, SCROLL_MODE: 'Scroll mode'}
 SHORT_MODEL = {V2: 'Naga V2', V3: 'Naga V3'}
 
 SIDE = tuple(f'side_{i}' for i in range(1, 13))
@@ -131,7 +126,7 @@ def layout(model, view, o: Options) -> Stage:
     lw, g, lh, tw, hot = o.lw, o.g, o.lh, o.tw, o.hot
     items = [Item(control, 'R' if o.all_right else side, lw + g + x / 100 * iw, y / 100 * ih)
              for control, (x, y, side) in HOT[model][view].items()]
-    by = lambda side: [it for it in items if it.side == side]  # noqa: E731
+    by = lambda side: [it for it in items if it.side == side]
     left, right = by('L'), by('R')
     above, below = (by('T'), by('B')) if lw else ([], [])
     need = max(len(left), len(right)) * lh if lw else 0

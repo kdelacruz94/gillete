@@ -7,37 +7,16 @@ import pytest
 from gillete import stored_native as native
 from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
-from gillete.hardware import load_snapshot, snapshot_document
+from gillete.mouse_snapshot import load_snapshot, snapshot_document
 from gillete.macros import KeyLedger, MacroRunner, RecordingOutput
 from gillete.model import Action, ConfigurationError, MODELS
 from gillete.native_macro import compile_macro
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.profile_from_mouse import MouseProfileDraft
 from gillete.profiles import Configuration, ProfileStore, Window
 from gillete.protocol import ProtocolError
 from gillete.stored_actions import from_snapshot
-from test_stored_native import setup
-
-
-# Exact keyboard event shapes used in the accepted combined native experiment:
-# Ctrl down;20; K down;40; K up;20; Ctrl up;80; M down;40; M up.
-CHORD = bytes.fromhex('01e01114010e1128020e111402e01150011011280210')
-# F24 down;40; F24 up;150. The delay belongs to every iteration, including last.
-COUNTED = bytes.fromhex('0173112802731196')
-ONCE = bytes.fromhex('017311280273')
-
-
-def combined():
-    mouse, snapshot = setup()
-    mouse.macros.clear()
-    for control, layer, identifier, count, body in (
-            (0x4B,0,7,1,CHORD), (0x4B,1,8,3,COUNTED),
-            (0x4A,0,9,1,ONCE), (0x4A,1,9,1,ONCE)):
-        mouse.macros[identifier] = {'data':bytearray(body),'metadata':bytearray(250)}
-        mouse.functions[1,control,layer] = bytes((3,3,0,identifier,count,0,0))
-        snapshot.records[Location(1,control,layer)] = mouse.read_binding_record(1,control,layer)
-    snapshot.native_macros = native.read(mouse,snapshot)
-    return mouse,snapshot
+from macro_helpers import CHORD, combined, COUNTED, ONCE
 
 
 def test_combined_shapes_read_shared_objects_and_copy_exact_actions_into_local_profiles(tmp_path):

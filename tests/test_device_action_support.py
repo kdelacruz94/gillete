@@ -14,17 +14,18 @@ from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.profiles import Configuration, ProfileStore, Rule
 from gillete.protocol import ProtocolError
 from gillete.service import Daemon
+from gillete.mouse_snapshot import Snapshot
 
 
 def snapshot(model=MODELS[1]):
     product = 0xB4 if model == MODELS[0] else 0xE8
     records = {Location(1, c, layer): bytes((1, c, 0)) + bytes.fromhex('00010000000000')
                for c in CONTROL_IDS[model].values() for layer in (0, 1)}
-    return hardware.Snapshot(product, model, 'test', 1, (1,), 1, set(CONTROL_IDS[model].values()), records,
+    return Snapshot(product, model, 'test', 1, (1,), 1, set(CONTROL_IDS[model].values()), records,
                              {'dpi': '01070807080000', 'stages': '01010101032003200000' + '00' * 28},
                              {'wheel_mode': '0100'} if model == MODELS[1] else {})
 
@@ -120,7 +121,7 @@ def test_invalid_device_actions_reject_startup_before_output_or_input_ownership(
         coordinator = ProfileCoordinator(config)
         coordinator.available = True
         session = DeviceSession(Device(model, 'Test', '2.4 GHz', before.product, '/test', 'test'), coordinator, tmp_path, None)
-        monkeypatch.setattr(session, 'open_inputs', forbidden)
+        monkeypatch.setattr(session.inputs, 'open', forbidden)
         await session.run()
         assert 'Device-action configuration needs attention' in session.error
         assert 'side_12' in session.error and not session.ready and not list(tmp_path.iterdir())
@@ -136,11 +137,11 @@ def test_inactive_invalid_action_can_be_saved_but_pin_and_enabled_rule_reject_it
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
         device = Device(MODELS[0], 'Test', '2.4 GHz', 0xB4, '/test', 'test')
-        session = DeviceSession(device, daemon.coordinator, tmp_path, daemon.pin)
+        session = DeviceSession(device, daemon.coordinator, tmp_path, daemon.config.pin)
         session.snapshot = snapshot(MODELS[0])
         session.engine = Engine(MODELS[0], config.profiles['default'], KeyLedger(RecordingOutput()), stored=stored(MODELS[0]))
-        daemon.sessions[MODELS[0]] = session
-        daemon.requested.add(MODELS[0])
+        daemon.supervisor.sessions[MODELS[0]] = session
+        daemon.supervisor.requested.add(MODELS[0])
         session.validate_profiles(config)
         original = store.path.read_bytes()
         with pytest.raises(ProtocolError, match='Naga V3 Pro'):
@@ -149,10 +150,10 @@ def test_inactive_invalid_action_can_be_saved_but_pin_and_enabled_rule_reject_it
         config = store.read()
         config.rules = [Rule('draft', app_class='future game')]
         store.save(config, expected_revision=config.revision)
-        await daemon.reload_config()
+        await daemon.config.reload()
         # A rejected change keeps the mouse on its last good configuration.
-        assert 'Device-action configuration' in daemon.config_error and not session.stop_requested.is_set()
-        assert daemon.requested == {MODELS[0]} and session.engine.profile.id == 'default'
+        assert 'Device-action configuration' in daemon.config.error and not session.stop_requested.is_set()
+        assert daemon.supervisor.requested == {MODELS[0]} and session.engine.profile.id == 'default'
     asyncio.run(check())
 
 

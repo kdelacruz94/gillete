@@ -75,7 +75,7 @@ def runtime_dependencies(recipe):
 
 def pacman_version(name):
     result = subprocess.run(['pacman', '-Q', name], text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL, check=False)
     if result.returncode:
         return None
     return result.stdout.split()[1]
@@ -144,6 +144,23 @@ def write_build_stamp(checkout, pkgrel, commit):
         f'PKGREL = {pkgrel!r}\nCOMMIT = {commit!r}\n')
 
 
+def keep_other_release(destination, version, pkgrel, commit):
+    """Stop before a package of the same name from another commit is replaced: it may be what is installed,
+    and what a rollback needs."""
+    present = sorted(destination.glob(f'gillete-{version}-{pkgrel}-*.pkg.tar.*'))
+    if not present:
+        return
+    try:
+        built_from = json.loads((destination / 'build-manifest.json').read_text())
+        reason = 'was built from another commit' if built_from.get('pkgrel') == pkgrel else 'is not the one build-manifest.json describes'
+    except (OSError, ValueError):
+        built_from = {}
+        reason = 'is there without a readable build-manifest.json, so nothing says which commit it was built from'
+    if (built_from.get('commit'), built_from.get('pkgrel')) != (commit, pkgrel):
+        raise SystemExit(f'Refusing to build: {present[0]} {reason}. '
+                         'Raise pkgrel in PKGBUILD for a new release, or move that package away first.')
+
+
 def export_head(root, target):
     """Write the committed tree, and nothing else from the checkout, to target."""
     archive = subprocess.run(['git', '-C', str(root), 'archive', '--format=tar', 'HEAD'],
@@ -169,13 +186,11 @@ def main():
     runtime = installed_versions(runtime_dependencies(recipe))
     commit = git(root, 'rev-parse', 'HEAD').strip()
     environment = {**os.environ, 'SOURCE_DATE_EPOCH': git(root, 'log', '-1', '--format=%ct', 'HEAD').strip()}
-    built_at = datetime.datetime.now(datetime.timezone.utc)
+    built_at = datetime.datetime.now(datetime.UTC)
     destination = root / 'dist'
     destination.mkdir(exist_ok=True)
+    keep_other_release(destination, version, pkgrel, commit)
     manifest = destination / 'build-manifest.json'
-    # A build that stops part way leaves no manifest, so the package check
-    # cannot pass on a mix of old and new files.
-    manifest.unlink(missing_ok=True)
     artifacts = {}
     with TemporaryDirectory(prefix='gillete-arch-build-') as temporary:
         stage = Path(temporary)
@@ -192,11 +207,17 @@ def main():
         digest = sha256(archives[0])
         (stage / 'PKGBUILD').write_text(stage_recipe(recipe, digest, interpreter_version(), version))
         tools = build_tools(requirements, stage / 'build-tools')
-        subprocess.run(['makepkg', '--nodeps'], cwd=stage, check=True,
-                       env={**environment, 'PATH': f'{tools}{os.pathsep}{environment["PATH"]}'})
-        packages = list(stage.glob('gillete-*.pkg.tar.*'))
+        # Whatever makepkg.conf says, the package is built and put here, in one format and with no signature
+        # file beside it. A shared build folder may hold the sources of an earlier build, which makepkg would use.
+        subprocess.run(['makepkg', '--nodeps', '--nosign'], cwd=stage, check=True,
+                       env={**environment, 'PATH': f'{tools}{os.pathsep}{environment["PATH"]}',
+                            'BUILDDIR': str(stage), 'PKGDEST': str(stage), 'PKGEXT': '.pkg.tar.zst'})
+        packages = list(stage.glob('gillete-*.pkg.tar.zst'))
         if not packages:
             raise RuntimeError('makepkg did not produce a package')
+        # Until here a build that fails leaves dist/ as it was. While the files are replaced
+        # there is no manifest, so the package check cannot pass on a mix of old and new ones.
+        manifest.unlink(missing_ok=True)
         for artifact in [*archives, *stage.glob('gillete-*.whl'), *packages]:
             target = destination / artifact.name
             shutil.copy2(artifact, target)

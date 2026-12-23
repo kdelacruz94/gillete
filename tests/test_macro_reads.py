@@ -1,18 +1,10 @@
 import pytest
 
 from gillete.hid import ReadOnlyHID
-from gillete.firmware_probe import FirmwareQueryHID
+from gillete.lab.firmware_probe import FirmwareQueryHID
 from gillete.macro_reads import catalog, request
-from gillete.protocol import Command, DeviceStatusError, ProtocolError, checksum
-
-
-def response(command, payload, status=2):
-    frame = bytearray(command.encode())
-    frame[0] = status
-    frame[5] = len(payload)
-    frame[8:8 + len(payload)] = payload
-    frame[88] = checksum(frame)
-    return bytes(frame)
+from gillete.protocol import Command, DeviceStatusError, ProtocolError
+from macro_helpers import response
 
 
 class CatalogDevice:

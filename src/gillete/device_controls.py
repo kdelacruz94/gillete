@@ -6,58 +6,83 @@ does not call them or write settings. Durable recovery covers uncertain writes.
 
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
 
-from .onboard import durable_json
 from .device_action_support import decode_wheel_mode
-from .journals import SERVICE, finished
-from .protocol import Command, DeviceUnavailable, ProtocolError
+from .hardware_extras import ExtrasTransaction
+from .journaled_write import DRIVER_MODE, NORMAL_MODE, JournaledWrite
+from .journals import new_journal, SERVICE
+from .power_controls import PowerTransaction
+from .protocol import Command, ProtocolError, unanswered
 from .settings import (POLLING, SPECS, SettingsPlan, SettingsTransaction, Stages, decode_dpi, decode_polling,
                        encode_dpi, plan as plan_settings, query, validate_pair)
+
+
+# Registers written one at a time by a button: (category, setter, getter, query).
+BUTTON_REGISTERS = {
+    'dpi_stages': (4, 0x06, 0x86, b'\1' + bytes(37)),  # Only in journals from early releases.
+    'wheel_mode': (2, 0x30, 0xB0, b'\1\0'),
+    'scroll_stage': (0x15, 0x00, 0x80, b'\1\0'),
+}
+
+
+def read_register(io, name: str) -> bytes:
+    category, _setter, getter, payload = BUTTON_REGISTERS[name]
+    command = Command(category, getter, payload)
+    return io._exchange(command) if name == 'scroll_stage' else io.execute(command)
+
+
+class ButtonSetting(JournaledWrite):
+    """One register, journaled with its raw command so recovery needs nothing else."""
+    kind, label, subject, specs = 'device-setting', 'Setting', 'button-driven', BUTTON_REGISTERS
+
+    def __init__(self, io, journal, serial, register, mode=NORMAL_MODE, owner=None):
+        super().__init__(io, journal, serial, mode, owner)
+        self.register = register
+
+    @classmethod
+    def recorded(cls, io, journal, serial, document):
+        """The transaction that wrote a device-setting journal."""
+        signature = (document.get('category'), document.get('setter'), document.get('getter'), document.get('query'))
+        for name, (category, setter, getter, payload) in BUTTON_REGISTERS.items():
+            if signature == (category, setter, getter, payload.hex()):
+                return cls(io, journal, serial, name)
+        raise ProtocolError('Unsupported device-setting recovery')
+
+    def get(self, name):
+        return read_register(self.io, name)
+
+    def validate(self, values):
+        value = values[self.register]
+        if self.register == 'dpi_stages':
+            Stages.decode(value, self.io.product)
+        elif self.io.product != 0xE8:
+            raise ProtocolError('Wheel controls are supported only on the V3')
+        elif self.register == 'wheel_mode':
+            decode_wheel_mode(value)
+        elif len(value) != 2 or not 1 <= value[1] <= 6:
+            raise ProtocolError('Invalid HyperScroll stage')
+
+    def body(self, before, after):
+        category, setter, getter, payload = BUTTON_REGISTERS[self.register]
+        return {'category': category, 'setter': setter, 'getter': getter, 'query': payload.hex(),
+                'before': before[self.register].hex(), 'after': after[self.register].hex()}
+
+    def journaled(self, document, which):
+        return {self.register: bytes.fromhex(document[which])}
 
 
 class Controls:
     def __init__(self, io, snapshot, state: Path):
         self.io, self.snapshot, self.state = io, snapshot, state
 
-    def read(self, category, operation, payload):
-        if (category, operation) == (0x15, 0x80):
-            return self.io._exchange(Command(category, operation, payload))
-        return self.io.execute(Command(category, operation, payload))
-
-    def write_checked(self, category, setter, getter, before, after, query):
+    def write_setting(self, register, before, after):
+        """Change one register for a button press, journaled like every other write."""
         if before == after:
             return
-        path = self.state / f'setting-{uuid4().hex}.json'
-        document = {'version': 1, 'kind': 'device-setting', 'product': self.io.product,
-                    'serial': self.snapshot.serial, 'category': category, 'setter': setter,
-                    'getter': getter, 'query': query.hex(), 'before': before.hex(), 'after': after.hex(),
-                    'status': 'prepared', 'owner': SERVICE}
-        durable_json(path, document)
-        try:
-            self.io._exchange(Command(category, setter, after))
-            if self.read(category, getter, query) != after:
-                raise ProtocolError('Device setting readback mismatch')
-            document['status'] = 'applied-readback-verified'
-            durable_json(path, document)
-            finished(path, document)
-        except BaseException:
-            # Include an uncertain SET in recovery even if its ACK was lost.
-            try:
-                if self.io.device_serial() != self.snapshot.serial:
-                    raise ProtocolError('Device identity changed before setting rollback')
-                self.io._exchange(Command(category, setter, before))
-                if self.read(category, getter, query) != before:
-                    raise ProtocolError('Setting rollback readback mismatch')
-            except BaseException as error:
-                raise ProtocolError(f'Setting recovery required: {path}') from error
-            try:
-                document['status'] = 'rolled-back-readback-verified'
-                durable_json(path, document)
-                finished(path, document)
-            except OSError:
-                pass  # The prepared journal already holds every original byte.
-            raise
+        path = new_journal(self.state, 'device-setting')
+        change = ButtonSetting(self.io, path, self.snapshot.serial, register, mode=DRIVER_MODE, owner=SERVICE)
+        with change.operation():
+            change.commit({register: before}, {register: after})
 
     def dpi(self, direction):
         """Step or cycle the DPI stage; returns the (x, y) DPI the mouse is now set to."""
@@ -114,23 +139,21 @@ class Controls:
 
     def apply_power(self, draft):
         """Apply journaled hardware power/lighting changes in driver mode."""
-        from .power_controls import PowerTransaction
-        path = self.state / f'power-{uuid4().hex}.json'
-        return PowerTransaction(self.io, path, self.snapshot.serial, mode=3, owner=SERVICE).apply(draft)
+        path = new_journal(self.state, 'device-power')
+        return PowerTransaction(self.io, path, self.snapshot.serial, mode=DRIVER_MODE, owner=SERVICE).apply(draft)
 
     def apply_extras(self, draft):
         """Apply journaled HyperScroll Pro and optical sensor changes in driver mode."""
-        from .hardware_extras import ExtrasTransaction
-        path = self.state / f'extras-{uuid4().hex}.json'
-        return ExtrasTransaction(self.io, path, self.snapshot.serial, mode=3, owner=SERVICE).apply(draft)
+        path = new_journal(self.state, 'device-extras')
+        return ExtrasTransaction(self.io, path, self.snapshot.serial, mode=DRIVER_MODE, owner=SERVICE).apply(draft)
 
     def require_writable(self):
         if self.io.product == 0xE7:
             raise ProtocolError('Wired DPI and polling writes still need hardware validation')
 
     def transaction(self, plan):
-        path = self.state / f'settings-{uuid4().hex}.json'
-        return SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=3,
+        path = new_journal(self.state, 'device-settings')
+        return SettingsTransaction(self.io, path, self.snapshot.serial, self.snapshot.active, mode=DRIVER_MODE,
                                    owner=SERVICE).apply(plan)
 
     def read_settings(self):
@@ -164,8 +187,7 @@ class Controls:
             raise ProtocolError('Multiple onboard-bank cycling is not integrated with the service yet')
         if target in ('scroll_stage_up', 'scroll_stage_down'):
             self.require_writable()
-            query_stage = bytes((1, 0))
-            before = self.read(0x15, 0x80, query_stage)
+            before = read_register(self.io, 'scroll_stage')
             if len(before) != 2 or not 1 <= before[1] <= 6:
                 raise ProtocolError('Unrecognized HyperScroll active stage response')
             count = getattr(self, '_scroll_stage_count', None)
@@ -173,52 +195,19 @@ class Controls:
                 try:
                     info = self.io._exchange(Command(0x15, 0x87, bytes((before[0],)) + bytes(8)))
                     count = info[2] if len(info) >= 4 and 1 <= info[2] <= 6 else 6
-                except DeviceUnavailable:
-                    raise
-                except (OSError, ProtocolError):
+                except ProtocolError as error:
+                    if unanswered(error):
+                        raise  # It says nothing about the wheel. The next press asks again.
                     count = 6
                 self._scroll_stage_count = count
             limit = max(count, before[1])
             step = 1 if target == 'scroll_stage_up' else -1
             nxt = ((before[1] - 1 + step) % limit) + 1
-            self.write_checked(0x15, 0x00, 0x80, before, bytes((before[0], nxt)), query_stage)
+            self.write_setting('scroll_stage', before, bytes((before[0], nxt)))
             return
         if target != 'wheel_mode_cycle':
             raise ProtocolError('Unsupported native control')
         self.require_writable()
-        query = bytes((1, 0))
-        before = self.read(2, 0xB0, query)
+        before = read_register(self.io, 'wheel_mode')
         mode = decode_wheel_mode(before)
-        self.write_checked(2, 0x30, 0xB0, before, bytes((1, (mode + 1) % 3)), query)
-
-
-def restore_setting(io, path, document):
-    signature = (document.get('category'), document.get('setter'), document.get('getter'))
-    if signature not in {(4, 6, 0x86), (2, 0x30, 0xB0), (0x15, 0x00, 0x80)}:
-        raise ProtocolError('Unsupported device-setting recovery')
-    if document.get('serial') != io.device_serial() or document.get('product') != io.product:
-        raise ProtocolError('Setting journal belongs to another mouse')
-    try:
-        before, query = bytes.fromhex(document['before']), bytes.fromhex(document['query'])
-    except (KeyError, TypeError, ValueError) as error:
-        raise ProtocolError('Malformed device-setting recovery values') from error
-    if signature[0] == 4:
-        Stages.decode(before, io.product)
-        if query != b'\1' + bytes(37):
-            raise ProtocolError('Invalid DPI recovery table')
-    elif signature[0] == 0x15:
-        if io.product not in (0xE7, 0xE8) or query != b'\1\0' or len(before) != 2 or not 1 <= before[1] <= 6:
-            raise ProtocolError('Invalid HyperScroll stage recovery')
-    elif io.product not in (0xE7, 0xE8) or query != b'\1\0' or before not in (b'\1\0', b'\1\1', b'\1\2'):
-        raise ProtocolError('Invalid wheel-mode recovery')
-    category, setter, getter = signature
-    document['status'] = 'restore-required'
-    durable_json(path, document)
-    io._exchange(Command(category, setter, before))
-    readback = (io._exchange if (category, getter) == (0x15, 0x80) else io.execute)(Command(category, getter, query))
-    if readback != before:
-        raise ProtocolError('Setting restore readback mismatch')
-    document['status'] = 'restored-readback-verified'
-    durable_json(path, document)
-    finished(path, document)
-    return document
+        self.write_setting('wheel_mode', before, bytes((1, (mode + 1) % 3)))

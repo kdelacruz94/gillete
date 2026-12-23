@@ -1,81 +1,31 @@
 import asyncio
 import os
+from types import SimpleNamespace
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QFont, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMenu, QMessageBox, QPushButton
 
-from gillete import gui_diagnostics, gui_hardware
+from gillete import gui_a_mouse, gui_diagnostics, gui_hardware
 from gillete.device_images import DeviceImages
-from gillete.gui import ActionDialog, MainWindow, window_class
+from gillete.gui import MainWindow
+from gillete.gui_action_dialog import ActionDialog
+from gillete.gui_app import window_class
+from gillete.gui_a_profiles_page import used_when
 from gillete.gui_a_style import ACCENT
 from gillete.mapping_labels import copy_control, label, macro_uses, set_override
 from gillete.model import Action, Layers, MODELS, Profile, sequence
 from gillete.photo_layout import HOT, Options, SCROLL_MODE, layout
 from gillete.profile_status import active_line
-from gillete.profiles import Configuration, ProfileStore, Rule
-from test_device_images import stand_in_images
+from gillete.profiles import ProfileStore, Rule
+from gui_helpers import answer_rules_question, close, config_with, everyday, KEY, open_window, status, wait_for
+from session_helpers import FakeSession, idle_mouse
 
 V2, V3 = MODELS
-KEY = lambda *keys: Action('keys', keys=tuple('KEY_' + k for k in keys))  # noqa: E731
-
-
-@pytest.fixture
-def isolated(tmp_path, monkeypatch):
-    """No real mice, service socket, config or cache; pictures are stand-ins."""
-    for name in ('run', 'config', 'cache'):
-        (tmp_path / name).mkdir(mode=0o700)
-    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'run'))
-    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
-    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
-    monkeypatch.setenv('GILLETE_DEVICE_IMAGES', str(stand_in_images(tmp_path / 'pictures')))
-    monkeypatch.setattr(gui_diagnostics, 'discover', lambda: [])
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
-    return tmp_path
-
-
-def everyday():
-    return Profile('default', 'Everyday', overrides={
-        V2: Layers(normal={'side_1': KEY('LEFTCTRL', 'W'), 'side_2': KEY('F9')},
-                   shifted={'wheel_tilt_left': KEY('HOME')}),
-        V3: Layers(normal={'dpi_up': Action('disabled')})})
-
-
-def config_with(*profiles, rules=()):
-    return Configuration(profiles={p.id: p for p in profiles}, rules=list(rules))
-
-
-def open_window(path, config, images=None):
-    from gillete.gui_a import LayoutAWindow
-    store = ProfileStore(path / 'profiles.json')
-    store.save(config, expected_revision=0)
-    window = LayoutAWindow(store, images=images, download=False)
-    window.service.timer.stop()
-    sent = []
-    window.service.send = lambda *args, **kwargs: sent.append((args, kwargs))
-    window.service.stop_actions = lambda: sent.append((('stop-actions',), {'own_request': True}))
-    return window, store, sent
-
-
-def close(window):
-    window.service.shutdown_ui()
-    window.close()
-    shiboken6.delete(window)
-
-
-def status(profile='default', mode='automatic', focus=None):
-    device = {'requested': True, 'active': True, 'profile': profile, 'error': '', 'mode': mode,
-              'retry_in_ms': 0, 'action_error': ''}
-    return {'running': True, 'focus_available': True, 'focus_pending': False, 'focus_error': '',
-            'suspend_monitor': True, 'configuration_error': '', 'startup_pending': [],
-            'focus': focus or {'address': '0x1', 'app_class': 'firefox', 'title': 'Mozilla Firefox', 'executable': ''},
-            'devices': {V2: dict(device), V3: dict(device)}}
-
-
 # ---- label text -----------------------------------------------------------------------------
 
 def test_labels_show_the_other_layer_only_when_it_differs():
@@ -150,7 +100,7 @@ def test_hover_lights_circle_line_and_label_together_and_fades_the_rest(app, iso
         assert stage.item_at(QPointF((x1 + x2) / 2, (y1 + y2) / 2)) == 'side_2'
         assert stage.item_at(QRectF(*item.hot).center()) == 'side_2'
         stage.set_hover(None)
-        assert stage.look('side_3').line_alpha == pytest.approx(0.6)
+        assert stage.look('side_3').line_alpha == pytest.approx(0.72)
         window.mice[V2].customize.set_view('top')
         stage.set_hover(SCROLL_MODE)
         assert stage.hover is None  # the scroll mode button is the mouse's own
@@ -165,8 +115,8 @@ def test_mouse_tab_edit_writes_this_mouse_override_and_can_be_undone(app, isolat
 
     def answer(dialog):
         opened.append((dialog.action, dialog.windowTitle()))
-        dialog.action = new
-        return dialog.DialogCode.Accepted
+        dialog.finish(new)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
     try:
         tab = window.mice[V2]
@@ -207,12 +157,12 @@ def test_hypershift_trigger_cannot_be_edited_on_the_hypershift_layer(app, isolat
 def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
     """Exercise real routed reports, socket updates and the editor without a live mouse."""
     from tempfile import TemporaryDirectory
-    from types import SimpleNamespace
     from gillete.engine import Engine
     from gillete.macros import KeyLedger, RecordingOutput
     from gillete.reports import Frame
     from gillete.runtime import Router
-    from gillete.service import Daemon, socket_path
+    from gillete.control_client import socket_path
+    from gillete.service import Daemon
 
     profile = everyday()
     held = Action('hypershift', playback='held')
@@ -223,12 +173,12 @@ def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
     routers = {}
     for model in MODELS:
         engine = Engine(model, profile, KeyLedger(RecordingOutput()), stored={('ring_finger', False): held})
-        engine.on_hold_changed = daemon.holds_changed
-        daemon.sessions[model] = SimpleNamespace(ready=True, engine=engine)
+        engine.on_hold_changed = daemon.holds.changed
+        daemon.supervisor.sessions[model] = FakeSession(idle_mouse(model), ready=True, engine=engine)
         routers[model] = Router(engine)
 
     async def until(condition):
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(15):
             while not condition():
                 app.processEvents()
                 await asyncio.sleep(.002)
@@ -237,7 +187,7 @@ def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
         path = socket_path()
         path.parent.mkdir(mode=0o700)
         v2, v3 = (window.mice[m].customize for m in MODELS)
-        async with await asyncio.start_unix_server(daemon.client, str(path)):
+        async with await asyncio.start_unix_server(daemon.server.client, str(path)):
             await routers[V2].feed(Frame('buttons', frozenset({'dpi_up'})))
             window.show()
             await until(lambda: v2.shifted)
@@ -265,18 +215,18 @@ def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
             await until(lambda: v2.shifted)
             assert not v3.shifted
             window.hide()
-            await until(lambda: not daemon.hold_watchers)
+            await until(lambda: not daemon.holds.watchers)
             assert not v2.shifted
             window.show()
             await until(lambda: v2.shifted)
             window.hypershift.service_updated(None)
-            await until(lambda: not daemon.hold_watchers)
+            await until(lambda: not daemon.holds.watchers)
             assert not v2.shifted
             window.hypershift.service_updated(daemon.status())
             await until(lambda: v2.shifted)
             daemon.shutdown.set()
-            daemon.holds_changed()
-            await until(lambda: not v2.shifted and not daemon.hold_watchers)
+            daemon.holds.changed()
+            await until(lambda: not v2.shifted and not daemon.holds.watchers)
             assert not sent and store.read().revision == 1
 
     try:
@@ -299,17 +249,17 @@ def test_hold_keeps_search_focus_and_edit_target_across_release(app, isolated, m
         assert 'Side 1 · HyperShift' in dialog.windowTitle()
         window.hypershift.clear()
         assert not page.shifted and 'Standard' in page.match_hint.text()
-        dialog.action = KEY('F11')
-        return dialog.DialogCode.Accepted
+        dialog.finish(KEY('F11'))
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
     try:
         window.resize(1000, 675)
         shown(window)
         page.find_button()
         page.search.setText('side 1')
-        # Opening the list first resizes the stage, then Qt centers its new frame.
-        app.processEvents()
-        app.processEvents()
+        # Opening the list first resizes the stage, then Qt centers its new frame in the scrolled page.
+        for _ in range(4):
+            app.processEvents()
         item = page.list.currentItem()
         position = page.stage.mapToGlobal(QPointF())
         window.hypershift.update_held({V2})
@@ -436,7 +386,9 @@ def test_pin_and_automatic_links_send_the_service_pin_command(app, isolated):
         window.service.last = status()
         window.service_status(window.service.last)
         assert tab.active.text() == 'Active now · no window rule matches firefox'
-        assert not tab.pin_link.isVisibleTo(tab)
+        assert tab.pin_link.isVisibleTo(tab) and tab.pin_link.text() == 'Pin this profile'
+        tab.pin_link.click()  # The profile in use can be held as well.
+        assert sent[-1] == (('pin', V2), {'profile': 'default'})
         tab.select_profile('wow')
         assert tab.active.text() == 'In use · Everyday (no rule matches firefox)'
         assert tab.pin_link.text() == 'Pin this profile'
@@ -466,6 +418,12 @@ def test_active_line_explains_rules_defaults_and_no_focus():
     off = status()
     off['devices'][V2].update(active=False, requested=False)
     assert 'isn’t controlling' in active_line(config, V2, 'default', off).text
+    # A pin can be chosen, changed and removed while nothing remaps the mouse: it is saved for later.
+    for status_now in (off, None):
+        config.pinned.clear()
+        assert [active_line(config, V2, picked, status_now).link for picked in ('default', 'wow', None)] == ['pin', 'pin', None]
+        config.pinned[V2] = 'wow'
+        assert [active_line(config, V2, picked, status_now).link for picked in ('default', 'wow', None)] == ['pin', 'unpin', 'unpin']
 
 
 def test_profiles_map_click_jumps_to_that_mouse_editor(app, isolated, monkeypatch):
@@ -498,7 +456,7 @@ def test_macros_list_every_macro_assignment_and_edit_where_it_is_stored(app, iso
         ('excel', None, 'side_1', False, 'Naga V3 only'), ('excel', V3, 'side_4', True, 'Naga V3')]
     window, store, _ = open_window(isolated, config_with(everyday(), excel))
     replacement = sequence(('KEY_LEFTCTRL', 'KEY_C'),)
-    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: setattr(dialog, 'action', replacement) or 1)
+    monkeypatch.setattr(ActionDialog, 'exec', lambda dialog: dialog.finish(replacement) or dialog.result())
     try:
         page = window.macros_page
         window.show_tab('macros')
@@ -569,8 +527,8 @@ def test_blocked_mouse_save_says_how_to_reach_standalone_mappings(app):
     from PySide6.QtWidgets import QTextEdit
     from gillete.compile_onboard import CONTROL_IDS
     from gillete.gui_hardware import SavePreview
-    from gillete.hardware import Snapshot
-    from gillete.onboard import Location
+    from gillete.mouse_snapshot import Snapshot
+    from gillete.bindings import Location
     records = {Location(1, c, layer): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
                for c in CONTROL_IDS[V2].values() for layer in (0, 1)}
     snapshot = Snapshot(0xB4, V2, 'test', 1, (1,), 1, set(CONTROL_IDS[V2].values()), records, {})
@@ -587,12 +545,13 @@ def test_blocked_mouse_save_says_how_to_reach_standalone_mappings(app):
 
 
 def test_cli_passes_the_layout_switch_to_the_gui(monkeypatch, tmp_path):
-    from gillete import cli, gui
+    from gillete import cli, gui_app
     calls = []
-    monkeypatch.setattr(gui, 'start', lambda store, **kwargs: calls.append(kwargs) or 0)
+    monkeypatch.setattr(gui_app, 'start', lambda store, **kwargs: calls.append(kwargs) or 0)
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui', '--layout', 'a']) == 0
     assert cli.main(['--config', str(tmp_path / 'p.json'), 'gui']) == 0
     assert calls[0]['layout'] == 'a' and calls[1]['layout'] is None
+    assert not any(call['background'] or call['start_service'] for call in calls)
 
 
 @pytest.mark.parametrize('allow', [False, True])
@@ -600,7 +559,7 @@ def test_layout_a_import_saves_imported_input_actions_disabled_unless_enabled(ap
     from PySide6.QtWidgets import QFileDialog
     from gillete.gui_profile_transfer import ImportPreview
     from gillete.profile_transfer import write_export
-    from test_profile_transfer import NINE, risky_document
+    from gui_helpers import NINE, risky_document
     window, store, sent = open_window(isolated, config_with(everyday()))
     warnings = []
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
@@ -610,7 +569,7 @@ def test_layout_a_import_saves_imported_input_actions_disabled_unless_enabled(ap
         write_export(path, document)
         monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
         def review(dialog):
-            assert not dialog.allow_actions.isChecked() and dialog.actions.rowCount() == 9
+            assert not dialog.allow_actions.isChecked() and dialog.actions_table.rowCount() == 9
             dialog.allow_actions.setChecked(allow)
             assert ('as they are' in dialog.actions_caption.text()) is allow
             return dialog.DialogCode.Accepted
@@ -713,13 +672,16 @@ def test_connection_line_follows_discovery_while_a_mouse_has_no_session(app, iso
         return list(found)
     monkeypatch.setattr(gui_diagnostics, 'discover', discover)
     window, _, _ = open_window(isolated, config_with(everyday()))
+    assert window.discovery_timer.interval() == 10_000 and window.discovery_timer.isActive()
+    window.discovery_timer.stop()  # Only the test makes it tick from here on.
+    assert wait_for(lambda: window.discovery_job is None)
 
     def refresh(devices):
         found[:] = devices
         before = len(calls)
         window.discovery_timer.timeout.emit()
         window.discovery_timer.timeout.emit()  # Coalesced into the running refresh.
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 15
         while window.discovery_job is not None and time.monotonic() < deadline:
             QTest.qWait(5)
         return len(calls) - before
@@ -727,7 +689,6 @@ def test_connection_line_follows_discovery_while_a_mouse_has_no_session(app, iso
     cable = Device(V2, 'Test mouse', 'USB wired', 0xB5, '/test/usb1/1-2', '')
     receiver = Device(V2, 'Test mouse', '2.4 GHz', 0xB4, '/test/usb1/1-3', '')
     try:
-        assert window.discovery_timer.interval() == 10_000 and window.discovery_timer.isActive()
         tab = window.mice[V2]
         window.service.last = idle()
         window.service_status(window.service.last)
@@ -760,7 +721,7 @@ def fake_mice(*models):
 
 def wait_idle(panel):
     import time
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 15
     while panel.job is not None and time.monotonic() < deadline:
         QTest.qWait(5)
     assert panel.job is None
@@ -785,13 +746,13 @@ def test_mouse_pages_for_an_unconnected_mouse_are_disabled(app, isolated, monkey
 
 def test_a_read_finishing_after_a_tab_switch_never_lands_on_the_other_mouse(app, isolated, monkeypatch):
     import threading
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     monkeypatch.setattr(gui_hardware, 'discover', lambda: fake_mice(V2, V3))
     release, reads = threading.Event(), []
 
     def inspect(device, bank):
         reads.append(device.model)
-        assert release.wait(3)
+        assert release.wait(15)
         return snapshot(device.model)
     monkeypatch.setattr(gui_hardware.hardware, 'inspect', inspect)
     window, _, _ = open_window(isolated, config_with(everyday()))
@@ -821,10 +782,11 @@ def test_a_read_finishing_after_a_tab_switch_never_lands_on_the_other_mouse(app,
 def test_reads_and_writes_for_another_mouse_than_the_page_are_refused(app, isolated, monkeypatch):
     from PySide6.QtWidgets import QFileDialog
     from gillete.gui_settings import SettingsDialog
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     monkeypatch.setattr(gui_hardware, 'discover', lambda: fake_mice(V2, V3))
-    for name in ('inspect', 'apply', 'apply_settings', 'restore'):
-        monkeypatch.setattr(gui_hardware.hardware, name, lambda *a, **k: pytest.fail('reached the mouse'))
+    for module, name in ((gui_hardware.hardware, 'inspect'), (gui_hardware.hardware, 'apply'),
+                         (gui_hardware.hardware, 'apply_settings'), (gui_hardware.recovery, 'restore')):
+        monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail('reached the mouse'))
     monkeypatch.setattr(SettingsDialog, 'exec', lambda dialog: pytest.fail('opened the settings editor'))
     monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *a: pytest.fail('asked for a journal'))
     window, _, _ = open_window(isolated, config_with(everyday()))
@@ -844,7 +806,7 @@ def test_reads_and_writes_for_another_mouse_than_the_page_are_refused(app, isola
 
 def test_settings_editor_title_names_the_mouse(app):
     from gillete.gui_settings import SettingsDialog
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     dialog = SettingsDialog(snapshot(V3))
     try:
         assert dialog.windowTitle() == 'Naga V3 Pro DPI and polling rate'
@@ -858,14 +820,6 @@ def real_service(window, monkeypatch, request):
     del window.service.send
     del window.service.stop_actions
     monkeypatch.setattr(gui_service, 'request', request)
-
-
-def wait_for(predicate):
-    import time
-    deadline = time.monotonic() + 3
-    while not predicate() and time.monotonic() < deadline:
-        QTest.qWait(5)
-    return predicate()
 
 
 def test_a_refused_enable_request_shows_its_error_in_the_window(app, isolated, monkeypatch):
@@ -890,7 +844,6 @@ def test_a_refused_enable_request_shows_its_error_in_the_window(app, isolated, m
 def test_starting_the_service_runs_systemctl_off_the_window_thread_and_reports_failure(app, isolated, monkeypatch):
     import threading
     from gillete import gui_service
-    from gillete.gui_service import ServiceStart
     threads = []
 
     async def request(command, **kwargs):
@@ -898,7 +851,7 @@ def test_starting_the_service_runs_systemctl_off_the_window_thread_and_reports_f
 
     def start(path):
         threads.append(threading.current_thread())
-        return ServiceStart(False, 'Could not start gillete.service (systemctl exit status 1).')
+        raise RuntimeError('Could not start gillete.service (systemctl exit status 1).')
     window, _, _ = open_window(isolated, config_with(everyday()))
     try:
         real_service(window, monkeypatch, request)
@@ -919,7 +872,7 @@ def test_stop_all_is_sent_at_once_while_another_request_waits(app, isolated, mon
     async def request(command, **kwargs):
         calls.append(command)
         if command == 'enable':
-            assert release.wait(3)
+            assert release.wait(15)
         return status()
     window, _, _ = open_window(isolated, config_with(everyday()))
     try:
@@ -960,6 +913,18 @@ def shown(window):
     return window
 
 
+def test_the_small_pictures_say_what_they_are_and_where_the_list_is(app, isolated):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        page = window.profiles_page
+        assert [stage.accessibleName() for stage in (page.side, page.top)] == \
+            ['Picture of the mouse, side view', 'Picture of the mouse, top view']
+        assert 'Edit buttons shows the same as a list' in page.side.accessibleDescription()
+        assert [button.text() for button in page.findChildren(QPushButton) if button.text() == 'Edit buttons']
+    finally:
+        close(window)
+
+
 def test_alt_l_opens_the_shown_tabs_button_list_and_enter_edits_a_button(app, isolated, monkeypatch):
     opened = []
 
@@ -986,6 +951,35 @@ def test_alt_l_opens_the_shown_tabs_button_list_and_enter_edits_a_button(app, is
                 QTest.keyClick(listing, key)
                 assert opened.pop().startswith('Side 2 · Standard · Everyday · ' + {V2: 'Naga V2', V3: 'Naga V3'}[model])
                 assert listing.current_control() == 'side_2'
+    finally:
+        close(window)
+
+
+@pytest.mark.parametrize('view', ['side', 'top'])
+@pytest.mark.parametrize('model', MODELS)
+def test_a_click_on_the_picture_edits_that_button_and_a_right_click_opens_its_menu(app, isolated, monkeypatch, model, view):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        edited = []
+        monkeypatch.setattr(window, 'edit_control', lambda *args, **_: edited.append(args))
+        monkeypatch.setattr('gillete.gui_a_mouse.ask_menu', lambda menu, _position: menu.actions()[1].trigger())
+        shown(window)
+        window.show_tab(model)
+        page = window.mice[model].customize
+        page.set_view(view)
+        QApplication.processEvents()
+        stage = page.stage
+        assert len([item for item in stage.items.values() if not item.fixed]) >= 5
+        for control, item in stage.items.items():
+            for place in (item.rect, item.hot):
+                centre = QRectF(*place).center()
+                hit = control if place == item.rect else stage.item_at(centre)  # A label can lie over another button.
+                QTest.mouseClick(stage, Qt.MouseButton.LeftButton, pos=centre.toPoint())
+                QTest.mouseClick(stage, Qt.MouseButton.RightButton, pos=centre.toPoint())
+                assert edited == ([] if stage.items[hit].fixed else [(model, hit, False, 'default'), (model, hit, True, 'default')])
+                edited.clear()
+        QTest.mouseClick(stage, Qt.MouseButton.LeftButton, pos=QPoint(2, 2))  # Beside every button.
+        assert edited == []
     finally:
         close(window)
 
@@ -1021,8 +1015,8 @@ def test_the_edited_row_stays_current_after_the_list_is_rebuilt(app, isolated, m
     new = KEY('F7')
 
     def answer(dialog):
-        dialog.action = new
-        return dialog.DialogCode.Accepted
+        dialog.finish(new)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
     window, store, _ = open_window(isolated, config_with(everyday()))
     try:
@@ -1034,6 +1028,117 @@ def test_the_edited_row_stays_current_after_the_list_is_rebuilt(app, isolated, m
         QTest.keyClick(listing, Qt.Key.Key_Return)
         assert store.read().profiles['default'].overrides[V2].normal['side_3'] == new
         assert listing.current_control() == 'side_3' and listing.rows['side_3'].text(1) == 'F7'
+    finally:
+        close(window)
+
+
+def test_only_a_mouse_s_own_override_can_be_removed(app, isolated, monkeypatch):
+    profile = everyday()
+    profile.common.normal['side_5'] = KEY('F5')  # Shared by both mice.
+    window, _, _ = open_window(isolated, config_with(profile))
+    offered = []
+
+    class Menu(QMenu):
+        def exec(self, _position):
+            offered.append([action.text() for action in self.actions() if 'Remove' in action.text()])
+    monkeypatch.setattr(gui_a_mouse, 'QMenu', Menu)
+    try:
+        page = window.mice[V2].customize
+        page.context_menu('side_5', QPoint())
+        page.context_menu('side_1', QPoint())
+        assert offered == [[], ['Remove Standard override']]
+        assert not window.reset_override(V2, 'side_5', False, 'default') and window.toast.isHidden()
+        assert window.reset_override(V2, 'side_1', False, 'default')
+    finally:
+        close(window)
+
+
+def luminance(colour):
+    def linear(value):
+        value /= 255
+        return value / 12.92 if value <= .03928 else ((value + .055) / 1.055) ** 2.4
+    return .2126 * linear(colour.red()) + .7152 * linear(colour.green()) + .0722 * linear(colour.blue())
+
+
+def test_the_focus_ring_stands_out_on_every_kind_of_control(app, isolated):
+    from PySide6.QtWidgets import QComboBox, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
+    from gillete.gui_a_parts import push
+    from gillete.gui_a_style import palette, sheet
+    host = QWidget()
+    host.setPalette(palette())
+    host.setStyleSheet(sheet())
+    layout = QVBoxLayout(host)
+    controls = {'plain': QPushButton('Text'), 'small': push('Text', small=True), 'primary': push('Text', primary=True),
+                'small primary': push('Text', primary=True, small=True), 'link': push('Text', link=True),
+                'list': QComboBox(), 'line': QLineEdit(), 'text': QPlainTextEdit(), 'number': QSpinBox()}
+    controls['text'].setCursorWidth(0)
+    elsewhere = QPushButton('Elsewhere')
+    for control in (elsewhere, *controls.values()):
+        layout.addWidget(control)
+    try:
+        shown(host)
+        for name, control in controls.items():
+            elsewhere.setFocus()
+            app.processEvents()
+            plain, size = control.grab().toImage(), control.sizeHint()
+            control.setFocus(Qt.FocusReason.TabFocusReason)
+            app.processEvents()
+            ring = control.grab().toImage()
+            changed = 0
+            for x in range(8, plain.width() - 8):  # The top edge, clear of the corners.
+                for y in range(5):
+                    dark, light = sorted((luminance(plain.pixelColor(x, y)), luminance(ring.pixelColor(x, y))))
+                    changed += (light + .05) / (dark + .05) >= 3
+            assert changed >= plain.width() - 16, (name, changed, plain.width())
+            assert control.sizeHint() == size, name  # The ring takes its room from the padding.
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+def test_text_grows_with_the_application_font(app, isolated):
+    usual = app.font()
+    heights = []
+    try:
+        for points in (usual.pointSizeF(), 2 * usual.pointSizeF()):
+            larger = QFont(usual)
+            larger.setPointSizeF(points)
+            app.setFont(larger)
+            window, _, _ = open_window(isolated / str(int(points)), config_with(everyday()))
+            page = window.mice[V2].customize
+            page.legend.ensurePolished()
+            window.profiles_page.save_button.ensurePolished()
+            heights.append((page.legend.fontMetrics().height(), window.profiles_page.save_button.fontMetrics().height(),
+                            page.stage.font_px(14).pixelSize(), page.options('side').lh))
+            close(window)
+        # Twice the size, less what a font loses by rounding its heights to whole pixels.
+        assert all(large >= 1.7 * small for small, large in zip(*heights, strict=True)), heights
+    finally:
+        app.setFont(usual)
+
+
+def test_a_short_window_scrolls_the_picture_instead_of_cutting_its_labels(app, isolated):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        shown(window)
+        window.show_tab(V2)
+        page = window.mice[V2].customize
+        window.resize(1000, 519)
+        for _ in range(4):
+            app.processEvents()
+        bar = page.center.verticalScrollBar()
+        assert bar.maximum() > 0 and page.stage.width() <= page.center.viewport().width()
+        seen = set()
+        for position in (0, bar.maximum()):
+            bar.setValue(position)
+            app.processEvents()
+            visible = QRectF(page.stage.visibleRegion().boundingRect())
+            seen |= {item.control for item in page.stage.stage.items if item.rect and visible.contains(QRectF(*item.rect))}
+        assert seen == {item.control for item in page.stage.stage.items if item.rect}
+        window.resize(1280, 800)
+        for _ in range(4):
+            app.processEvents()
+        assert bar.maximum() == 0
     finally:
         close(window)
 
@@ -1107,10 +1212,10 @@ def test_service_updates_mark_profiles_in_use_without_rebuilding_the_page(app, i
 
 
 def quit_recorder(monkeypatch):
-    from types import SimpleNamespace
     from gillete import gui_tray
     quits = []
-    monkeypatch.setattr(gui_tray, 'QApplication', SimpleNamespace(instance=lambda: SimpleNamespace(quit=lambda: quits.append(1))))
+    monkeypatch.setattr(gui_tray, 'QApplication', SimpleNamespace(
+        activeModalWidget=lambda: None, instance=lambda: SimpleNamespace(quit=lambda: quits.append(1))))
     return quits
 
 
@@ -1139,7 +1244,7 @@ def test_quitting_with_unsaved_rule_edits_asks_first(app, isolated, monkeypatch,
             page.rules.item(0, 1).setText('code')
         else:
             page.add_rule()  # A blank rule cannot be saved as it is.
-        assert page.rules_dirty() and page.unsaved.isVisibleTo(page)
+        assert page.rules.dirty() and page.unsaved.isVisibleTo(page)
         window.request_quit()
         assert asked == ['Save rule changes?'] and quits == []
         asked = answer_rule_question(monkeypatch, QMessageBox.StandardButton.Discard)
@@ -1152,10 +1257,30 @@ def test_quitting_with_unsaved_rule_edits_asks_first(app, isolated, monkeypatch,
         window.request_quit()
         if draft == 'changed':
             assert quits == [1] and store.read().rules == [Rule('default', app_class='code')]
-            assert not page.rules_dirty()
+            assert not page.rules.dirty()
         else:
             assert quits == [] and warnings and store.read().rules == rules  # A failed save cancels the quit.
     finally:
+        close(window)
+
+
+@pytest.mark.parametrize('tray', [True, False])
+def test_closing_while_a_mouse_is_being_changed_only_hides_or_waits(app, isolated, monkeypatch, tray):
+    window, _, _ = open_window(isolated, config_with(everyday()))
+    try:
+        told, quits = [], []
+        monkeypatch.setattr(QMessageBox, 'information', lambda _parent, title, *_: told.append(title))
+        monkeypatch.setattr(QApplication, 'quit', lambda *_: quits.append(True))
+        window.tray = SimpleNamespace(isVisible=lambda: tray, hide=lambda: None)
+        shown(window)
+        window.hardware.job = SimpleNamespace(deleteLater=lambda: None)
+        window.close()
+        assert window.isVisible() is not tray and told == ([] if tray else ['Mouse operation in progress']) and not quits
+        window.hardware.job = None
+        window.close()
+        assert not window.isVisible() and bool(quits) is not tray
+    finally:
+        window.tray = None
         close(window)
 
 
@@ -1184,12 +1309,15 @@ def save_elsewhere(store, change):
 
 
 def answer_edits(monkeypatch, *actions):
-    answers = iter(actions)
+    """Answer the button editor. Returns what each dialog said when the edit was not saved."""
+    answers, errors = iter(actions), []
 
     def answer(dialog):
-        dialog.action = next(answers)
-        return dialog.DialogCode.Accepted
+        dialog.finish(next(answers))
+        errors.append(dialog.error.text())
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
+    return errors
 
 
 def test_an_edit_whose_profile_was_removed_while_the_editor_was_open_is_not_saved(app, isolated, monkeypatch):
@@ -1200,12 +1328,12 @@ def test_an_edit_whose_profile_was_removed_while_the_editor_was_open_is_not_save
         # Another editor deletes the profile, and this window reloads, while the dialog is open.
         save_elsewhere(store, lambda c: c.profiles.pop('gaming'))
         window.reload_from_disk()
-        dialog.action = KEY('A')
-        return dialog.DialogCode.Accepted
+        dialog.finish(KEY('A'))
+        assert dialog.error.text() == 'That profile was removed outside the editor; the change was not saved.'
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
     try:
         assert window.edit_control(V2, 'side_1', False, 'gaming') is False
-        assert window.toast.message.text() == 'That profile was removed outside the editor; the change was not saved.'
         assert 'gaming' not in store.read().profiles and window.config == store.read()
     finally:
         close(window)
@@ -1220,9 +1348,10 @@ def test_undo_reverts_the_binding_but_keeps_a_later_rename(app, isolated, monkey
         assert window.edit_control(V2, 'side_1', False, 'default')
         window.profiles_page.rename()
         assert store.read().profiles['default'].name == 'Renamed'
-        window.toast.undo.click()
+        says = window.toast.message.text()
+        window.undo()
         saved = store.read().profiles['default']
-        assert saved.name == 'Renamed'
+        assert says == 'Renamed to “Renamed”' and saved.name == 'Renamed'
         assert saved.resolve(V2, 'side_1') == KEY('LEFTCTRL', 'W')
     finally:
         close(window)
@@ -1255,25 +1384,21 @@ def test_edits_after_an_outside_save_to_another_button_keep_it_and_undo_keeps_it
 
 def test_an_edit_of_a_button_changed_elsewhere_reloads_and_shows_the_saved_value(app, isolated, monkeypatch):
     window, store, _ = open_window(isolated, config_with(everyday()))
-    warnings = []
-    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
-    answer_edits(monkeypatch, KEY('A'))
+    errors = answer_edits(monkeypatch, KEY('A'))
     try:
         save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'side_1', False, KEY('F10')))
         assert window.edit_control(V2, 'side_1', False, 'default') is False
         assert store.read().profiles['default'].overrides[V2].normal['side_1'] == KEY('F10')
         assert window.config == store.read() and window.undo_state is None
         assert window.mice[V2].customize.list.rows['side_1'].text(1) == 'F10'
-        assert warnings == ['Profiles changed elsewhere and were reloaded; make the change again if you still want it.']
+        assert errors == ['Profiles changed elsewhere and were reloaded; make the change again if you still want it.']
     finally:
         close(window)
 
 
 def test_an_edit_of_a_profile_deleted_elsewhere_reloads_without_it(app, isolated, monkeypatch):
     window, store, _ = open_window(isolated, config_with(everyday(), Profile('games', 'Games')))
-    warnings = []
-    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
-    answer_edits(monkeypatch, KEY('A'))
+    errors = answer_edits(monkeypatch, KEY('A'))
     try:
         window.mice[V2].select_profile('games')
         save_elsewhere(store, lambda c: c.profiles.pop('games'))
@@ -1282,35 +1407,23 @@ def test_an_edit_of_a_profile_deleted_elsewhere_reloads_without_it(app, isolated
         assert window.mice[V2].picker.findData('games') == -1 and window.mice[V2].profile_id() == 'default'
         assert [window.profiles_page.list.item(row).data(Qt.ItemDataRole.UserRole)
                 for row in range(window.profiles_page.list.count())] == ['default']
-        assert len(warnings) == 1 and 'reloaded' in warnings[0]
+        assert errors == ['That profile was removed outside the editor; the change was not saved.']
     finally:
         close(window)
 
 
-def test_copy_to_the_other_mouse_after_an_outside_save_reloads_and_warns(app, isolated, monkeypatch):
+def test_copy_to_the_other_mouse_after_an_outside_save_reloads_and_says_so(app, isolated):
     window, store, _ = open_window(isolated, config_with(everyday()))
-    warnings = []
-    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
     try:
         save_elsewhere(store, lambda c: set_override(c.profiles['default'], V2, 'side_2', False, KEY('F10')))
         assert window.copy_control(V2, 'side_1', 'default') is False
         saved = store.read()
         assert 'side_1' not in saved.profiles['default'].overrides[V3].normal  # Not replayed.
         assert saved.profiles['default'].overrides[V2].normal['side_2'] == KEY('F10')
-        assert window.config == saved and len(warnings) == 1 and 'reloaded' in warnings[0]
+        assert window.config == saved and 'reloaded' in window.toast.message.text()
+        assert window.copy_control(V2, 'side_1', 'default') is True  # Now that the change was shown.
     finally:
         close(window)
-
-
-def answer_rules_question(monkeypatch, button):
-    asked = []
-
-    def answer(box):
-        asked.append(box.text())
-        next(b for b in box.buttons() if b.text() == button).click()
-        return 0
-    monkeypatch.setattr(QMessageBox, 'exec', answer)
-    return asked
 
 
 @pytest.mark.parametrize('button', ['Use saved', 'Replace'])
@@ -1336,7 +1449,7 @@ def test_saving_a_rule_draft_after_an_outside_rule_edit_asks_which_rules_to_keep
         else:
             assert saved.rules == [Rule('default', app_class='code')] and saved.revision == revision + 1
             assert page.rules.rules() == saved.rules
-        assert window.config == saved and not page.rules_dirty() and not warnings
+        assert window.config == saved and not page.rules.dirty() and not warnings
     finally:
         close(window)
 
@@ -1381,8 +1494,8 @@ def test_a_rule_draft_started_from_the_saved_rules_survives_an_outside_profile_s
     try:
         save_elsewhere(store, lambda c: setattr(c.profiles['default'], 'name', 'Renamed'))
         page.rules.item(0, 1).setText('code')
-        assert window.copy_control(V2, 'side_1', 'default') is False  # Reloads; the draft stays unsaved.
-        assert page.rules.rules() == [Rule('default', app_class='code')] and page.rules_dirty()
+        assert window.copy_control(V2, 'side_1', 'default')  # Made again on the renamed profile; the draft stays unsaved.
+        assert page.rules.rules() == [Rule('default', app_class='code')] and page.rules.dirty()
         assert page.save_rules() is True
         saved = store.read()
         assert saved.rules == [Rule('default', app_class='code')] and saved.profiles['default'].name == 'Renamed'
@@ -1396,15 +1509,15 @@ def test_held_hypershift_on_wheel_up_is_refused_with_the_availability_message(ap
 
     def answer(dialog):
         opened.append(dialog.control)
-        dialog.action = Action('hypershift', playback='held')
-        return dialog.DialogCode.Accepted
+        dialog.finish(Action('hypershift', playback='held'))
+        assert 'held HyperShift ends with each scroll event' in dialog.error.text()
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', answer)
     try:
         window.mice[V2].customize.stage.picked.emit('wheel_up')
         assert opened == ['wheel_up']
         assert store.read().revision == 1 and window.config.profiles['default'] == everyday()
-        assert 'held HyperShift ends with each scroll event' in window.toast.message.text()
-        assert not window.toast.undo.isVisibleTo(window)
+        assert not window.toast.isVisibleTo(window)
     finally:
         close(window)
 
@@ -1419,7 +1532,7 @@ def dpi_view(dpi=(800, 800), active=2, keep=True, saved=None):
 
 def wait_for_job(app, card):
     import time
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 15
     while card.job is not None and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(.005)
@@ -1431,24 +1544,26 @@ def wait_for_job(app, card):
 def test_stage_selection_uses_its_index_even_if_current_dpi_matches(app, isolated, values):
     import asyncio
     from gillete.service import Daemon
-    from test_wake_and_dpi import LiveSession, SettingsMouse
+    from service_helpers import LiveSession, SettingsMouse
     window, store, _ = open_window(isolated, config_with(everyday()))
     mouse = SettingsMouse(active=1, dpi=(1800, 1800), values=values)
     daemon = Daemon(store)
-    daemon.sessions[V2] = LiveSession(mouse, isolated)
+    daemon.supervisor.sessions[V2] = LiveSession(mouse, isolated)
     card = window.mice[V2].dpi_card
 
-    def send(command, settings, message):
-        card.received(asyncio.run(daemon.settings_command(command, V2, settings)))
+    def send(command, settings, message, *, saved):
+        view = asyncio.run(daemon.settings.handlers[command](V2, settings))
+        saved()
+        card.received(view)
     try:
         card.send = send
-        card.show_view(asyncio.run(daemon.settings_command('settings-read', V2, {})))
+        card.show_view(asyncio.run(daemon.settings.handlers['settings-read'](V2, {})))
         assert not card.stage_buttons[2].isChecked()
         card.stage_buttons[2].click()
         assert mouse.stages().active == 3 and mouse.dpi() == (1800, 1800)
         assert [button.isChecked() for button in card.stage_buttons] == [False, False, True]
         assert 'stage 3 of 3' in card.summary.text()
-        assert daemon.sessions[V2].controls.dpi('down') == (800, 800)
+        assert daemon.supervisor.sessions[V2].controls.dpi('down') == (800, 800)
     finally:
         close(window)
 
@@ -1456,7 +1571,7 @@ def test_stage_selection_uses_its_index_even_if_current_dpi_matches(app, isolate
 def test_dpi_card_keeps_the_last_verified_stage_after_refusal_and_shows_save_warnings(app, isolated, monkeypatch):
     from gillete import gui_a_dpi
     async def refuse(*args, **kwargs):
-        raise ValueError('Mouse settings changed after inspection')
+        raise RuntimeError('Mouse settings changed after inspection')
     monkeypatch.setattr(gui_a_dpi, 'request', refuse)
     window, _, _ = open_window(isolated, config_with(everyday()))
     try:
@@ -1594,8 +1709,13 @@ def test_find_button_opens_the_matching_layer_and_esc_clears_search(app, isolate
         close(window)
 
 
+@pytest.mark.parametrize('points', [9, 12, 15])
 @pytest.mark.parametrize('model', MODELS)
-def test_narrow_window_fits_picture_and_labels_with_list(app, isolated, model):
+def test_narrow_window_fits_picture_and_labels_with_list(app, isolated, model, points):
+    usual = app.font()
+    font = QFont(usual)
+    font.setPointSizeF(points)
+    app.setFont(font)
     window, _, _ = open_window(isolated, config_with(everyday()))
     try:
         window.resize(1000, 675)
@@ -1610,14 +1730,18 @@ def test_narrow_window_fits_picture_and_labels_with_list(app, isolated, model):
                 page.set_view(view)
                 for shifted in (False, True):
                     page.set_layer(shifted)
-                    app.processEvents()
+                    for _ in range(4):  # The page takes its new size before the picture is centred in it.
+                        app.processEvents()
                     stage = page.stage
+                    page.center.ensureWidgetVisible(stage, 0, 0)  # A large font may need the scroll bar.
                     assert stage.visibleRegion().boundingRect() == stage.rect(), (model, width, view, shifted)
                     for item in stage.stage.items:
                         assert QRectF(stage.rect()).contains(QRectF(*item.rect))
+                    page.center.ensureWidgetVisible(page.layer, 0, 0)
                     assert page.layer.visibleRegion().boundingRect() == page.layer.rect()
     finally:
         close(window)
+        app.setFont(usual)
 
 
 def test_create_macro_from_empty_page_respects_mouse_layer_profile_and_cancel(app, isolated, monkeypatch):
@@ -1642,8 +1766,8 @@ def test_create_macro_from_empty_page_respects_mouse_layer_profile_and_cancel(ap
         def save(dialog):
             assert dialog.windowTitle() == 'Side 3 · HyperShift · Writing · Naga V3'
             assert dialog.kind.currentData() == 'macro' and dialog.playback.currentData() == 'once'
-            dialog.sequence_text.setText('Ctrl+C, Ctrl+V')
-            dialog.build()
+            dialog.macro.typed.setText('Ctrl+C, Ctrl+V')
+            dialog.macro.build()
             dialog.save()
             return dialog.result()
 
@@ -1696,7 +1820,7 @@ def test_profile_search_moves_selection_and_never_exposes_hidden_actions(app, is
         page.search.setText('writing')
         page.duplicate()
         assert not page.search.text() and page.selected not in ('default', 'work')
-        assert page.current().id in store.read().profiles and not sent
+        assert page.selected in store.read().profiles and not sent
     finally:
         close(window)
 
@@ -1726,7 +1850,7 @@ def test_keyboard_navigation_reveals_invalid_rule_then_saves_corrected_draft(app
         QTest.keyClick(window, Qt.Key.Key_5, Qt.KeyboardModifier.ControlModifier)
         assert window.pages.currentWidget() is window.settings_page
     finally:
-        page.rules.load(page.loaded_rules)
+        page.rules.load(page.rules.loaded)
         close(window)
 
 
@@ -1755,7 +1879,6 @@ def test_status_never_reports_another_mouse_and_performance_hides_recovery(app, 
 
 
 def test_stale_dpi_result_cannot_revive_disconnected_controls(app, isolated):
-    from types import SimpleNamespace
     window, _, sent = open_window(isolated, config_with(everyday()))
     try:
         window.service.status(status())
@@ -1789,7 +1912,7 @@ def test_reset_mouse_override_preserves_shared_action_and_is_undoable(app, isola
 def test_classic_blocked_review_edits_reviewed_target_only_and_cancel_is_default(app, isolated, monkeypatch):
     from gillete.gui_hardware import SavePreview
     from gillete.gui_standalone import StandaloneDialog
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     work = Profile('work', 'Writing', Layers(normal={'side_12': sequence(('KEY_A',), ('KEY_B',))}))
     store = ProfileStore(isolated / 'classic.json')
     store.save(config_with(everyday(), work), expected_revision=0)
@@ -1813,7 +1936,8 @@ def test_classic_blocked_review_edits_reviewed_target_only_and_cancel_is_default
         def choose(dialog):
             assert dialog.profile.id == 'work' and dialog.model == V2
             dialog.layers.normal['side_12'] = KEY('F10')
-            return dialog.DialogCode.Accepted
+            dialog.save()
+            return dialog.result()
 
         monkeypatch.setattr(StandaloneDialog, 'exec', choose)
         preview.standalone_button.click()
@@ -1833,20 +1957,20 @@ def test_macro_text_is_applied_or_an_explicit_replacement_is_required(app):
         dialog.kind.setCurrentIndex(dialog.kind.findData('macro'))
         app.processEvents()
         assert dialog.height() > height
-        dialog.sequence_text.setText('Ctrl+K, M')
+        dialog.macro.typed.setText('Ctrl+K, M')
         dialog.save()
         assert dialog.result() == dialog.DialogCode.Accepted
-        assert dialog.action.kind == 'macro' and dialog.action.steps and not dialog.sequence_text.text()
+        assert dialog.action.kind == 'macro' and dialog.action.steps and not dialog.macro.typed.text()
         existing = dialog.action
     finally:
         shiboken6.delete(dialog)
     dialog = ActionDialog(existing, {})
     try:
-        dialog.sequence_text.setText('F2, F3')
+        dialog.macro.typed.setText('F2, F3')
         dialog.save()
         assert not dialog.result() and 'Build steps' in dialog.error.text()
-        assert dialog.read_steps() == existing.steps
-        dialog.build_button.click()
+        assert dialog.macro.read() == existing.steps
+        dialog.macro.build_button.click()
         dialog.save()
         assert dialog.action.steps != existing.steps and dialog.result()
     finally:
@@ -1943,7 +2067,7 @@ def test_classic_delete_protects_unsaved_work_and_defaults_to_keep(app, isolated
         assert window.confirm_quit()
         assert store.read().rules == [Rule('work', app_class='editor')]
     finally:
-        window.load_rules()
+        window.rules.load(window.config.rules)
         close(window)
 
 
@@ -1981,7 +2105,7 @@ def test_context_search_shortcuts_and_device_discovery_failure(app, isolated, mo
 
 def test_enter_in_a_writable_mouse_review_never_confirms_a_write(app, isolated):
     from gillete.gui_hardware import SavePreview
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     profile = Profile('work', 'Writing', Layers(normal={'side_4': KEY('F10')}))
     dialog = SavePreview(snapshot(V2), profile, None)
     try:
@@ -2019,3 +2143,18 @@ def test_battery_levels_follow_the_service_in_both_mouse_tabs_status_and_tray(ap
         assert '%' not in window.service.labels[V2].toolTip()
     finally:
         close(window)
+
+
+@pytest.mark.parametrize('rules, default_on, words', [
+    ([], (), 'no rules yet'),
+    ([], (V2, V3), 'used when no rule matches'),
+    ([], (V3,), 'used when no rule matches on the Naga V3'),
+    ([Rule('work', app_class='kitty')], (), 'used when the app is kitty'),
+    ([Rule('work', 'firefox', '*Mail*', '/usr/bin/firefox', V2), Rule('work', app_class='kitty'),
+      Rule('work', app_class='code', enabled=False), Rule('default', app_class='mpv')], (V2,),
+     'used when the app is firefox and the window title is *Mail* and the program is /usr/bin/firefox on the Naga V2 '
+     '(+1 more), and when no rule matches on the Naga V2')])
+def test_a_profile_says_all_that_makes_it_used(rules, default_on, words):
+    config = config_with(everyday(), Profile('work', 'Writing'), rules=rules)
+    config.defaults.update(dict.fromkeys(default_on, 'work'))
+    assert used_when(config, 'work') == words

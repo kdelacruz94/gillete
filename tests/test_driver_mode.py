@@ -5,33 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from gillete import guided_service, journals
+from gillete import journals
+from gillete.lab import guided_service
 from gillete.driver_mode import ModeLease, recover_leases
-from gillete.onboard import durable_json
+from gillete.durable import durable_json
 from gillete.protocol import ProtocolError
-
-
-class ModeDevice:
-    product = 0xE8
-
-    def __init__(self):
-        self.current = b'\0\0'
-        self.serial = 'test-mouse'
-        self.fail_ack = False
-        self.writes = []
-
-    def device_serial(self): return self.serial
-    def execute(self, command):
-        assert (command.category, command.operation) == (0, 0x84)
-        return self.current
-
-    def _exchange(self, command):
-        assert (command.category, command.operation) == (0, 4)
-        self.current = command.payload
-        self.writes.append(command.payload)
-        if self.fail_ack:
-            self.fail_ack = False
-            raise TimeoutError('Lost acknowledgment')
+from mouse_helpers import ModeDevice
 
 
 def test_temporary_mode_restores_after_interruption(tmp_path):

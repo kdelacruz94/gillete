@@ -4,6 +4,7 @@ import sys
 
 import pytest
 
+from gillete.durable import file_lock
 from gillete.model import ConfigurationError, MODELS
 from gillete.profiles import Configuration, ProfileStore
 from gillete.startup import AutostartEntry, desktop_argument
@@ -77,3 +78,40 @@ def test_desktop_exec_quoting_through_real_gio_launcher(tmp_path):
 def test_desktop_argument_rejects_invalid_paths(value):
     with pytest.raises(ValueError):
         desktop_argument(value)
+
+
+def test_a_linked_profile_file_starts_with_the_files_beside_the_link(tmp_path):
+    """Its macros and device settings are there, not in the dotfiles folder it points to."""
+    dotfiles, home = tmp_path / 'dotfiles', tmp_path / 'gillete'
+    dotfiles.mkdir()
+    home.mkdir()
+    (dotfiles / 'profiles.json').touch()
+    (home / 'profiles.json').symlink_to(dotfiles / 'profiles.json')
+    entry = AutostartEntry(home / 'profiles.json', path=tmp_path / 'entry.desktop')
+    assert str(home / 'profiles.json') in entry.contents.decode() and str(dotfiles) not in entry.contents.decode()
+    # A linked folder has the same files either way. Entries made so far name the real one.
+    linked = tmp_path / 'linked'
+    linked.symlink_to(home)
+    assert AutostartEntry(linked / 'profiles.json', path=tmp_path / 'entry.desktop').contents == entry.contents
+
+
+def test_a_linked_profile_file_has_one_lock(tmp_path):
+    link = tmp_path / 'link' / 'profiles.json'
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / 'profiles.json')
+    ProfileStore(link).save(Configuration(), expected_revision=0)
+    with file_lock(tmp_path / 'profiles.lock'):
+        for path in (link, tmp_path / 'profiles.json'):
+            with pytest.raises(TimeoutError, match='another program'):
+                ProfileStore(path).save(Configuration(), expected_revision=1, lock_timeout=0)
+    assert not (link.parent / 'profiles.lock').exists()
+
+
+@pytest.mark.parametrize('profile, python', [('a\tb', '/usr/bin/python'), ('a', '/opt/a=b/python')])
+def test_a_path_the_launcher_cannot_hold_is_refused_only_when_it_is_switched_on(tmp_path, profile, python):
+    entry = AutostartEntry(tmp_path / profile / 'profiles.json', path=tmp_path / 'autostart/entry.desktop', executable=python)
+    assert not entry.enabled()
+    entry.set_enabled(False)
+    with pytest.raises(ValueError, match='control characters|containing ='):
+        entry.set_enabled(True)
+    assert not entry.path.parent.exists()

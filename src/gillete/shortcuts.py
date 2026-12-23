@@ -69,12 +69,39 @@ def friendly_key(key: str) -> str:
     return key
 
 
+def macro_events(steps) -> list[str]:
+    """What a macro does, in order and in words: chords such as Alt+H, scrolling and pointer movement."""
+    events, held, chord = [], set(), []
+    for step in steps:
+        if step.kind == 'down':
+            held.add(key_code(step.key))
+            chord.append(friendly_key(step.key))
+        elif step.kind == 'up':
+            held.discard(key_code(step.key))
+            if not held and chord:
+                events.append('+'.join(chord))
+                chord = []
+        elif step.kind == 'relative':
+            name = {'REL_WHEEL': 'scroll up' if step.value > 0 else 'scroll down',
+                    'REL_HWHEEL': 'scroll right' if step.value > 0 else 'scroll left'}.get(step.axis, 'pointer movement')
+            if held and name not in chord:
+                chord.append(name)
+            elif not held and events[-1:] != [name]:
+                events.append(name)
+    return events
+
+
 PROFILE_TARGET_LABELS = {":next": "Next profile", ":prev": "Previous profile", ":automatic": "Automatic profiles"}
 DPI_TARGET_LABELS = {"up": "DPI up", "down": "DPI down", "cycle_up": "DPI cycle up",
                      "cycle_down": "DPI cycle down", "on_the_fly": "On-the-fly DPI"}
 
 
-def describe(action) -> str:
+def counted(number, thing):
+    return f'{number} {thing}' if number == 1 else f'{number} {thing}s'
+
+
+def describe(action, profiles=None) -> str:
+    """An action in words. profiles, by identifier, gives the name of one it switches to."""
     if action.kind == 'device':
         return {'wheel_mode_cycle': 'Cycle wheel mode',
                 'onboard_profile_cycle': 'Cycle onboard profile',
@@ -96,9 +123,8 @@ def describe(action) -> str:
     if action.kind == "macro":
         if is_double_click(action):
             return "Double click"
-        playback = (f'{action.count} time' + ('' if action.count == 1 else 's')
-                    if action.playback == 'count' else action.playback)
-        return f"Macro · {len(action.steps)} steps · {playback}"
+        playback = counted(action.count, 'time') if action.playback == 'count' else action.playback
+        return f"Macro · {counted(len(action.steps), 'step')} · {playback}"
     if action.kind == "hypershift":
         return f"HyperShift · {action.playback}"
     if action.kind == "launch":
@@ -106,5 +132,9 @@ def describe(action) -> str:
             return "Open " + url
         return "Launch " + (action.desktop_id.removesuffix('.desktop') or action.argv[0])
     if action.kind == "profile":
-        return PROFILE_TARGET_LABELS.get(action.target, "Profile: " + action.target)
+        if action.target in PROFILE_TARGET_LABELS:
+            return PROFILE_TARGET_LABELS[action.target]
+        if profiles is None:
+            return 'Switch profile'
+        return 'Profile: ' + (profiles[action.target].name if action.target in profiles else '(missing)')
     return {"passthrough": "Stored mouse assignment", "disabled": "Disabled"}.get(action.kind, action.kind)

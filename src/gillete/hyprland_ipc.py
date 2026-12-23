@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
+
+from .durable import runtime_directory
 
 MAX_REPLY_BYTES = 2 * 1024 * 1024
 
@@ -13,7 +14,7 @@ def command_socket(signature: str, runtime: Path | None = None) -> Path | None:
     """Return Hyprland's .socket.sock path for signature if valid and present."""
     if not signature or '/' in signature or signature in {'.', '..'}:
         return None
-    base = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    base = runtime or runtime_directory()
     path = base / 'hypr' / signature / '.socket.sock'
     return path if path.exists() else None
 
@@ -61,6 +62,8 @@ async def hyprctl(signature: str, *args: str, timeout: float = 3.0, error_prefix
         if sock is not None:
             try:
                 return await query_socket(sock, ipc, timeout=timeout)
+            except TimeoutError as error:
+                raise RuntimeError(f'{error_prefix}: Hyprland did not answer in {timeout:g} seconds') from error
             except OSError as error:
                 raise RuntimeError(f'{error_prefix}: {error}') from error
     process = await asyncio.create_subprocess_exec(
@@ -68,12 +71,14 @@ async def hyprctl(signature: str, *args: str, timeout: float = 3.0, error_prefix
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, error = await asyncio.wait_for(process.communicate(), timeout)
-    except BaseException:
+        out, problem = await asyncio.wait_for(process.communicate(), timeout)
+    except BaseException as error:
         if process.returncode is None:
             process.kill()
         await process.wait()
+        if isinstance(error, TimeoutError):
+            raise RuntimeError(f'{error_prefix}: Hyprland did not answer in {timeout:g} seconds') from error
         raise
     if process.returncode:
-        raise RuntimeError(f'{error_prefix}: ' + error.decode(errors='replace').strip())
+        raise RuntimeError(f'{error_prefix}: ' + problem.decode(errors='replace').strip())
     return out.decode()

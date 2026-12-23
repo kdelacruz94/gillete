@@ -8,7 +8,8 @@ from gillete.compile_onboard import CONTROL_IDS
 from gillete.devices import Device
 from gillete.hid import ReadOnlyHID
 from gillete.model import MODELS
-from gillete.onboard import Location, durable_json
+from gillete.bindings import Location
+from gillete.durable import durable_json
 from gillete.protocol import Command, ProtocolError
 
 
@@ -156,6 +157,20 @@ def test_identity_mode_active_mirror_and_metadata_changes_reject_persistence(tmp
     with pytest.raises(ProtocolError, match=match):
         check.power_cycle()
     assert not check.document['power_cycle_readback_verified']
+
+
+def test_a_mouse_that_enters_driver_mode_during_the_read_is_not_certified(tmp_path, monkeypatch):
+    """Its last bindings were then read while a service was taking it over."""
+    world, check = setup(tmp_path, monkeypatch)
+    last = 2 * 2 * len(world.controls)  # Two banks with two layers each.
+
+    def taken_over(world):
+        if len(world.reads) == last:
+            world.mode = b'\3\0'
+    world.on_read = taken_over
+    with pytest.raises(ProtocolError, match='normal mode'):
+        check.prepare()
+    assert len(world.reads) == last and check.phase == 'new'
 
 
 def test_journal_change_during_baseline_or_later_read_cannot_be_certified(tmp_path, monkeypatch):

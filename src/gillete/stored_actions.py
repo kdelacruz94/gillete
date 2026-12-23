@@ -8,7 +8,8 @@ raw bytes. They are never guessed or replaced with factory defaults.
 from .compile_onboard import CONTROL_IDS, MEDIA, MODIFIERS, MOUSE, SoftwareOnly, USAGES, encode_action
 from .hypershift import resolve_action
 from .model import Action, MODEL_CONTROLS, MODELS, distinct_keys
-from .onboard import Location
+from .bindings import Location
+from .stored_native import action as native_action
 
 
 def decode(function: bytes, model: str) -> Action | None:
@@ -51,7 +52,6 @@ def from_snapshot(snapshot):
             function = snapshot.baseline[Location(snapshot.bank, identifier, int(shifted))]
             action = decode(function, snapshot.model)
             if action is None:
-                from .stored_native import action as native_action
                 action = native_action(snapshot, function)
             if action is None:
                 unknown[control, shifted] = function

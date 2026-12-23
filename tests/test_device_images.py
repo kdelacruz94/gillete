@@ -13,24 +13,9 @@ from gillete import device_images
 from gillete.device_images import (FILES, MARKER, SOURCES, DeviceImages, HttpsRedirects, ImageError, download, process,
                                    VIEWS, trimmed)
 from gillete.model import MODELS
+from gui_helpers import stand_in_images
 
 V2, V3 = MODELS
-
-
-def stand_in_images(directory, marked=False):
-    """Plain pictures with the processed sizes; no Razer photos in tests.
-
-    marked adds the markers of crops this app made from the recorded downloads.
-    """
-    directory.mkdir(parents=True, exist_ok=True)
-    for key, name in FILES.items():
-        width, height = SOURCES[key].result
-        image = QImage(width, height, QImage.Format.Format_ARGB32)
-        image.fill(QColor('#444444'))
-        image.save(str(directory / name))
-        if marked:
-            (directory / (name + MARKER)).write_text(SOURCES[key].sha256 + '\n')
-    return directory
 
 
 def test_pictures_come_from_the_override_then_the_cache(tmp_path):
