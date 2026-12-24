@@ -5,18 +5,22 @@ hardware evidence is hard to repeat. Entries say what was true on their date and
 are not updated. For what is true now, read the [README](../README.md), the
 [architecture](architecture.md) and the [changelog](../CHANGELOG.md).
 
-## Current state (2026-12-22)
+## Current state (2026-12-23)
 
 - **Installed:** release 22, built from commit 66f9718 and running as the user
   unit `gillete.service`. `main` is one merge ahead (the logind sleep watcher and
-  type checking), which is not packaged yet.
-- **In work:** the fixes from the 2026-12-22 review, listed under "Unreleased" in
-  the changelog. The change to waking and the suspend lock have passed tests with
+  type checking).
+- **Packaged, not installed:** release 23, with that merge and the fixes from the
+  2026-12-22 review. The change to waking and the suspend lock have passed tests with
   simulated mice and a private message bus, not with the real mice.
-- **Still open on hardware:** a sleep and wake of each mouse with the new wake
-  path; a computer suspend with both mice taken over; the V2's DPI coming back
-  after a power cycle; repeating the wired V3 retention test; live acceptance of
-  managed macro cleanup.
+- **Seen on the real V3 with release 22 (2026-12-23):** its receiver dropped off USB
+  and came back within a second, the service was refused access to the new node
+  ("Permission denied") and gave the mouse up until it was enabled by hand. Release
+  23 waits for the access; a replug of the real receiver has not been tried with it.
+- **Still open on hardware:** a replug of each receiver; a sleep and wake of each
+  mouse with the new wake path; a computer suspend with both mice taken over; the
+  V2's DPI coming back after a power cycle; repeating the wired V3 retention test;
+  live acceptance of managed macro cleanup.
 - **Not built:** Bluetooth, onboard saving on the V3's cable, the 6-button plate,
   polling rates above 1000 Hz.
 - **Repository:** public on GitHub; work lands on `main` through pull requests.

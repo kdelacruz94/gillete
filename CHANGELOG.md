@@ -1,12 +1,12 @@
 # Changelog
 
 Releases are numbered by the Arch package release: `gillete --version` prints
-`0.1.0-22 (<commit>)` for release 22. Newest first.
+`0.1.0-23 (<commit>)` for release 23. Newest first.
 
-## Unreleased
+## Release 23 (2026-12-23)
 
-Nothing here has been tried on the real mice yet; release 22 is what they run. The
-changes to waking, suspending and reading a mouse need that most.
+Nothing here had been tried on the real mice when it was packaged. The changes to
+waking, suspending, replugging and reading a mouse need that most.
 
 ### Fixed
 
