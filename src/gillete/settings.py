@@ -188,12 +188,17 @@ class SettingsTransaction(JournaledWrite):
         newer = super().changed_since(before, after, current)
         if 'stages' in newer:
             return newer | {'dpi'}
-        if 'dpi' in newer and 'stages' in current:
-            # Between the two writes the mouse has the DPI of the table's active stage.
-            table = Stages.decode(current['stages'], self.io.product)
-            if decode_dpi(current['dpi'], self.io.product) == table.values[table.active - 1]:
-                newer.discard('dpi')
+        if 'dpi' in newer and 'stages' in current and self.dpi_of_the_table(current):
+            newer.discard('dpi')
         return newer
+
+    def overwritten(self, names, current, before):
+        return {'dpi'} if 'dpi' in names and current['stages'] == before['stages'] and self.dpi_of_the_table(current) else set()
+
+    def dpi_of_the_table(self, current):
+        """Between the two writes the mouse has the DPI of the table's active stage."""
+        table = Stages.decode(current['stages'], self.io.product)
+        return decode_dpi(current['dpi'], self.io.product) == table.values[table.active - 1]
 
     def matches_target(self, document):
         return document.get('active_profile') == self.active_profile

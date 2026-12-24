@@ -11,6 +11,8 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   not be read at the start of the service, for example because it was still being
   written, the next DPI change replaced it with the defaults. The file is now read again
   as soon as it is complete, and what was changed meanwhile is added to it.
+- **A DPI chosen after an interrupted change** was lost when restoring that change was
+  interrupted as well, at the moment between its two writes.
 
 ## Release 23 (2026-12-23)
 
