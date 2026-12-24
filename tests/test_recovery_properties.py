@@ -328,9 +328,10 @@ def sensitivity(scene, monkeypatch, tmp_path, request):
             original = cut_off(**settings)
             assert not attempt(Cut('killed', at))
             if mouse.state[STAGES] == original[STAGES]:
-                assert mouse.state[DPI] == dpi_raw(800, 800)
-                assert json.loads(path.read_text())['kept'] == {'dpi': dpi_raw(2400, 2400).hex()}
-                return original
+                break
+        assert mouse.state[DPI] == dpi_raw(800, 800)
+        assert json.loads(path.read_text())['kept'] == {'dpi': dpi_raw(2400, 2400).hex()}
+        return original
     return SimpleNamespace(mouse=mouse, path=path, cut_off=cut_off, restore=lambda: recovery.restore(device, path),
                            attempt=attempt, restore_cut_off_between_the_writes=restore_cut_off_between_the_writes)
 
