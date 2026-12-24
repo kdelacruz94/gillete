@@ -23,6 +23,7 @@ from gillete.photo_layout import HOT, Options, SCROLL_MODE, layout
 from gillete.profile_status import active_line
 from gillete.profiles import ProfileStore, Rule
 from gui_helpers import answer_rules_question, close, config_with, everyday, KEY, open_window, status, wait_for
+from narrowing import present
 from session_helpers import FakeSession, idle_mouse
 
 V2, V3 = MODELS
@@ -537,7 +538,7 @@ def test_blocked_mouse_save_says_how_to_reach_standalone_mappings(app):
     preview = SavePreview(snapshot, profile, None)
     try:
         assert not preview.save_button.isEnabled()
-        message = preview.findChild(QTextEdit).toPlainText()
+        message = present(preview.findChild(QTextEdit)).toPlainText()
         assert message.startswith('Save blocked') and 'Standalone mappings' in message
         assert 'Mouse memory' in message and 'Edit standalone mappings' in message
     finally:
@@ -1039,8 +1040,9 @@ def test_only_a_mouse_s_own_override_can_be_removed(app, isolated, monkeypatch):
     offered = []
 
     class Menu(QMenu):
-        def exec(self, _position):
-            offered.append([action.text() for action in self.actions() if 'Remove' in action.text()])
+        pass
+    monkeypatch.setattr(Menu, 'exec', lambda menu, _position: offered.append(
+        [action.text() for action in menu.actions() if 'Remove' in action.text()]))
     monkeypatch.setattr(gui_a_mouse, 'QMenu', Menu)
     try:
         page = window.mice[V2].customize
@@ -1923,13 +1925,13 @@ def test_classic_blocked_review_edits_reviewed_target_only_and_cancel_is_default
         window.profile.setCurrentIndex(window.profile.findData('default'))
         preview = SavePreview(snapshot(V2), work, window.hardware)
         assert not preview.save_button.isEnabled()
-        buttons = preview.findChild(QDialogButtonBox)
+        buttons = present(preview.findChild(QDialogButtonBox))
         assert buttons.button(buttons.StandardButton.Cancel).isDefault()
         assert not preview.save_button.autoDefault()
         assert preview.change_filter.isChecked()
         assert any(preview.table.isRowHidden(i) for i in range(preview.table.rowCount()))
         for row in range(preview.table.rowCount()):
-            assert preview.table.isRowHidden(row) == preview.table.item(row, 4).text().endswith('(unchanged)')
+            assert preview.table.isRowHidden(row) == present(preview.table.item(row, 4)).text().endswith('(unchanged)')
         preview.change_filter.click()
         assert not any(preview.table.isRowHidden(i) for i in range(preview.table.rowCount()))
 
@@ -1940,7 +1942,7 @@ def test_classic_blocked_review_edits_reviewed_target_only_and_cancel_is_default
             return dialog.result()
 
         monkeypatch.setattr(StandaloneDialog, 'exec', choose)
-        preview.standalone_button.click()
+        present(preview.standalone_button).click()
         saved = store.read()
         assert saved.profiles['work'].standalone[V2].normal['side_12'] == KEY('F10')
         assert V3 not in saved.profiles['work'].standalone and not saved.profiles['default'].standalone
@@ -2062,7 +2064,7 @@ def test_classic_delete_protects_unsaved_work_and_defaults_to_keep(app, isolated
         window.delete()
         assert warnings == ['Profile is in use'] and len(answers) == 1
         assert not window.confirm_quit()
-        window.rules.item(0, 1).setText('editor')
+        present(window.rules.item(0, 1)).setText('editor')
         monkeypatch.setattr(QMessageBox, 'question', lambda *args: buttons.Save)
         assert window.confirm_quit()
         assert store.read().rules == [Rule('work', app_class='editor')]

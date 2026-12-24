@@ -90,8 +90,10 @@ def complete_report(model=MODELS[0]):
 
 class Child:
     def __init__(self, pid):
-        self.pid, self.returncode = pid, None
+        self.pid = pid
+        self.returncode: int | None = None
         self.terminated = False
+        self.title = self.nonce = ''  # What its command line named, once it was started.
     async def wait(self):
         if self.returncode is None:
             raise AssertionError('Mock child should already have stopped')

@@ -140,7 +140,7 @@ def test_public_firmware_reply_requires_four_byte_framing():
     raw = bytes.fromhex(FIXTURE['wired_firmware_reply'])
     assert routes.BOOTSTRAP['firmware'].decode(raw) == bytes.fromhex('01010000')
     with pytest.raises(ProtocolError): Command(0, 0x81, bytes(2)).decode(raw)
-    echo = bytearray(routes.BOOTSTRAP['firmware'].encode())
+    echo = routes.BOOTSTRAP['firmware'].encode()
     with pytest.raises(DeviceStatusError): routes.BOOTSTRAP['firmware'].decode(echo)
 
 

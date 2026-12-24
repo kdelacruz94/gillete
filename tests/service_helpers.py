@@ -7,6 +7,7 @@ import signal
 import socket
 import struct
 from types import SimpleNamespace
+from typing import Any
 
 from gillete.bindings import Location
 from gillete.compile_onboard import CONTROL_IDS
@@ -21,9 +22,15 @@ from gillete.protocol import DeviceStatusError, DeviceUnavailable
 from gillete.service import Daemon
 from gillete.settings import Stages
 from gillete.stop_shortcut import StopShortcut
+from narrowing import present
 from session_helpers import FakeSession, idle_mouse
 
 V2, V3 = MODELS
+
+
+def shortcut_of(daemon) -> Any:
+    """The service's stop shortcut, for a test to replace what it asks of the desktop."""
+    return present(daemon.emergency.shortcut)
 
 
 def quiet_service(store, monkeypatch):
@@ -37,7 +44,7 @@ def quiet_service(store, monkeypatch):
     async def nothing():
         pass
     daemon.focus.run = daemon.sleep.run = daemon.seat.run = idle
-    daemon.emergency.shortcut.install = daemon.emergency.shortcut.remove = nothing
+    shortcut_of(daemon).install = shortcut_of(daemon).remove = nothing
     monkeypatch.setattr('gillete.supervisor.discover', list)
     return daemon
 

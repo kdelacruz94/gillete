@@ -18,6 +18,7 @@ from gillete.profile_from_mouse import MouseProfileDraft
 from gillete.profiles import Configuration
 from gillete.protocol import Command, ProtocolError
 from gillete import recovery
+from gillete.settings import SettingsDraft
 
 
 def test_ordinary_snapshot_and_copy_are_read_only_without_enabling_onboard_transport(connected):
@@ -97,7 +98,7 @@ def test_wired_write_and_recovery_entry_points_fail_before_any_transport_open(co
     path=directory/'recovery.json'
     durable_json(path,{'version':1,'kind':kind})
     for call in (lambda:hardware.apply(device,snapshot,Profile('x','X'),path),
-                 lambda:hardware.apply_settings(device,snapshot,None,path),
+                 lambda:hardware.apply_settings(device,snapshot,SettingsDraft(),path),
                  lambda:recovery.restore(device,path)):
         with pytest.raises(ProtocolError,match='[Ww]ired'): call()
     assert len(mouse.commands)==count and not mouse.writes

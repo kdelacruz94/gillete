@@ -21,11 +21,20 @@ from session_helpers import FakeSession, idle_mouse
 V2, V3 = MODELS
 
 
+async def refused(_data):
+    raise AssertionError('Nobody asks this server for anything')
+
+
+def server(authorize=lambda _peer: None, command=refused, feed=None):
+    return ControlServer(authorize, command, feed or HoldFeed(list, asyncio.Event()))
+
+
 class Session(FakeSession):
     """A connected mouse that records what would be written to it."""
 
     def __init__(self, model):
-        super().__init__(idle_mouse(model), ready=True, written=[], polled=0, outcome='applied')
+        super().__init__(idle_mouse(model), ready=True)
+        self.written, self.polled, self.outcome = [], 0, 'applied'
 
     async def read_power(self):
         return {'idle_sleep_seconds': 300}
@@ -153,7 +162,7 @@ def test_an_unexpected_failure_is_logged_with_its_cause_and_an_expected_one_is_n
 
     async def check():
         path = tmp_path / 'control.sock'
-        async with await ControlServer(lambda _: None, command, None).start(path):
+        async with await server(command=command).start(path):
             for _ in range(2):
                 with pytest.raises(RuntimeError):
                     await request('status', path=path)
@@ -198,12 +207,12 @@ def test_the_editor_learns_that_a_change_it_could_not_read_back_is_on_the_mouse(
         async def command(_data):
             raise failures.pop(0)
         path = tmp_path / 'control.sock'
-        server = await ControlServer(lambda _data: None, command, None).start(path)
+        listening = await server(command=command).start(path)
         for kind, changed in ((control_client.ChangeSaved, True), (control_client.ChangeUnknown, True), (RuntimeError, False)):
             with pytest.raises(RuntimeError) as failed:
                 await control_client.request('power-apply', path=path)
             assert type(failed.value) is kind and control_client.may_have_changed(failed.value) is changed
-        server.close()
+        listening.close()
         with pytest.raises(control_client.ServiceNotRunning) as absent:
             await control_client.request('power-apply', path=path)
         assert not control_client.may_have_changed(absent.value)
@@ -225,10 +234,10 @@ def test_a_polling_rate_that_fails_after_the_power_change_says_what_was_saved(tm
 
 def test_only_the_owner_can_open_the_control_socket(tmp_path):
     async def check():
-        server = await ControlServer(None, None, None).start(tmp_path / 'control.sock')
+        listening = await server().start(tmp_path / 'control.sock')
         assert (tmp_path / 'control.sock').stat().st_mode & 0o777 == 0o600
-        server.close()
-        await server.wait_closed()
+        listening.close()
+        await listening.wait_closed()
     previous = os.umask(0)
     try:
         asyncio.run(check())
@@ -242,7 +251,7 @@ def test_a_viewer_that_stops_reading_does_not_keep_the_service_from_ending(tmp_p
     async def check():
         shutdown, held = asyncio.Event(), []
         feed = HoldFeed(lambda: list(held), shutdown)
-        server = await ControlServer(lambda _data: None, None, feed).start(tmp_path / 'control.sock')
+        listening = await server(feed=feed).start(tmp_path / 'control.sock')
         with socket.socket(socket.AF_UNIX) as viewer:
             viewer.connect(str(tmp_path / 'control.sock'))
             viewer.sendall(b'{"command": "watch-hypershift"}\n')
@@ -254,8 +263,8 @@ def test_a_viewer_that_stops_reading_does_not_keep_the_service_from_ending(tmp_p
                     feed.changed()
                     await asyncio.sleep(0)
                 shutdown.set()
-                server.close()
-                await server.wait_closed()
+                listening.close()
+                await listening.wait_closed()
     asyncio.run(check())
 
 

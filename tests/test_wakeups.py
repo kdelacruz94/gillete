@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from typing import Any
 
 import pytest
 
@@ -9,6 +10,7 @@ from gillete.keyboard_map import KeyboardLost, KeyboardMap
 from gillete.model import MODELS
 from gillete.service import Daemon
 from gillete.wakeups import woken
+from narrowing import present
 from service_helpers import Compositor, compositor, keys, keys_store, PRESS, RELEASE, running_session, until, until_ready
 from session_helpers import FakeSession
 
@@ -112,7 +114,7 @@ def test_each_mouse_gets_its_own_keymap_notice(tmp_path):
         daemon = Daemon(keys_store(tmp_path))
         for model in MODELS:
             daemon.supervisor.sessions[model] = FakeSession()
-        daemon.focus.on_keymap_event()
+        present(daemon.focus.on_keymap_event)()
         notices = [session.keymap_wake for session in daemon.supervisor.sessions.values()]
         assert notices[0] is not notices[1]
         assert [await woken(wake, .01) for wake in notices] == [True, True]
@@ -133,7 +135,8 @@ def test_a_stop_chord_that_could_not_be_confirmed_is_tried_again_soon(tmp_path, 
 
             async def verify(self):
                 return bool(working)
-        guard.shortcut, guard.retry = Shortcut(), .01
+        shortcut: Any = Shortcut()
+        guard.shortcut, guard.retry = shortcut, .01
         daemon.supervisor.sessions[MODELS[0]] = FakeSession(ready=True)
         watch = asyncio.create_task(guard.watch(daemon.shutdown))
         await asyncio.sleep(.02)
@@ -160,7 +163,7 @@ def test_no_press_is_taken_over_after_hyprland_was_lost_until_the_stop_chord_was
         watch = asyncio.create_task(daemon.emergency.watch(daemon.shutdown))
         try:
             await until_ready(daemon, session)
-            daemon.focus.on_lost()  # It crashed, and the one that is started next knows no chord.
+            present(daemon.focus.on_lost)()  # It crashed, and the one that is started next knows no chord.
             assert not daemon.coordinator.emergency_ready
             desktop.bindings.clear()
             desktop.hold = asyncio.Event()
@@ -184,10 +187,10 @@ def test_no_press_is_taken_over_after_hyprland_was_lost_until_the_stop_chord_was
 def test_a_lost_hyprland_does_not_shorten_the_pause_before_the_stop_chord_is_tried_again(tmp_path):
     daemon = Daemon(keys_store(tmp_path))
     daemon.coordinator.emergency_ready = True
-    daemon.focus.on_lost()
+    present(daemon.focus.on_lost)()
     assert daemon.emergency.wake.is_set() and not daemon.coordinator.emergency_ready
     daemon.emergency.wake.clear()
-    daemon.focus.on_lost()  # Once a second for as long as it is away.
+    present(daemon.focus.on_lost)()  # Once a second for as long as it is away.
     assert not daemon.emergency.wake.is_set()
 
 
@@ -203,7 +206,8 @@ def test_a_stop_chord_that_stays_away_is_not_asked_for_without_a_pause(tmp_path)
 
             async def verify(self):
                 return False
-        daemon.emergency.shortcut, daemon.emergency.retry = Shortcut(), .05
+        shortcut: Any = Shortcut()
+        daemon.emergency.shortcut, daemon.emergency.retry = shortcut, .05
         daemon.supervisor.sessions[MODELS[0]] = FakeSession(ready=True)
         watch = asyncio.create_task(daemon.emergency.watch(daemon.shutdown))
         await daemon.emergency.recheck()

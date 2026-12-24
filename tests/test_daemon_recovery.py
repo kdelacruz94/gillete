@@ -4,7 +4,9 @@ import asyncio
 import errno
 import logging
 from types import SimpleNamespace
+from typing import Any
 
+from evdev import ecodes
 import pytest
 
 from gillete import journals, service
@@ -15,7 +17,7 @@ from gillete.driver_mode import ModeLease
 from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
 from gillete.keyboard_map import KeyboardLost, KeyboardMap
-from gillete.macros import KeyLedger, ReleaseFailed
+from gillete.macros import KeyLedger, RecordingOutput, ReleaseFailed
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.durable import durable_json
 from gillete.profiles import Configuration, ProfileStore, Window
@@ -65,13 +67,6 @@ def test_retry_backoff_caps_and_deduplicates_logs(tmp_path, monkeypatch, caplog)
 
 
 def test_engine_owner_separates_normal_macro_and_hypershift_keys():
-    class FakeOutput:
-        def __init__(self):
-            self.events = []
-
-        def key(self, code, value):
-            self.events.append((code, value))
-
     async def check():
         profile = Profile(
             id='p',
@@ -86,8 +81,7 @@ def test_engine_owner_separates_normal_macro_and_hypershift_keys():
                 },
             ),
         )
-        out = FakeOutput()
-        engine = Engine(MODELS[1], profile, KeyLedger(out))
+        engine = Engine(MODELS[1], profile, KeyLedger(RecordingOutput()))
         await engine.press('side_1')
         await engine.release('side_1')
         await asyncio.sleep(0.02)
@@ -124,7 +118,7 @@ def test_focus_change_isolates_per_engine_release_failures():
                 pass
 
             async def cancel(self, **_kw):
-                raise ReleaseFailed('uinput broken')
+                raise ReleaseFailed([ecodes.KEY_A], OSError('uinput broken'))
 
         class GoodEngine:
             model = MODELS[1]
@@ -135,11 +129,14 @@ def test_focus_change_isolates_per_engine_release_failures():
             async def cancel(self, **_kw):
                 cancelled.append(True)
 
-        await coordinator.attach('bad', BadEngine())
-        await coordinator.attach('good', GoodEngine())
+        bad: Any = BadEngine()
+        good: Any = GoodEngine()
+        await coordinator.attach('bad', bad)
+        await coordinator.attach('good', good)
         await coordinator.focus_event(moved=True)
         assert cancelled == [True]
-        assert len(reported) == 1 and reported[0][0] == 'bad'
+        (identity, _reason, error), = reported
+        assert identity == 'bad' and error == 'Could not release KEY_A: uinput broken'
         cancelled.clear()
         reported.clear()
         assert await coordinator.focus_changed(Window('0x2', 'app'))

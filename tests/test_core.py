@@ -11,6 +11,7 @@ from gillete.macros import KeyLedger, MacroRunner, RecordingOutput, pause_after
 from gillete.model import Action, ConfigurationError, Layers, MODELS, Profile, Step, sequence
 from gillete.profiles import Configuration, ConflictError, ProfileStore, Rule, Window
 from gillete.recorder import Recorder
+from narrowing import present
 from session_helpers import FakeSession
 
 
@@ -389,7 +390,7 @@ async def orphaned_ctrl_macro(tmp_path):
     profile = Profile('default', 'Default', Layers(normal={'side_1': Action('macro', playback='once', steps=(
         Step('down', key='KEY_LEFTCTRL'), Step('wait', milliseconds=20), Step('up', key='KEY_LEFTCTRL')))}))
     daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
-    daemon.coordinator.config.profiles['default'] = profile
+    present(daemon.coordinator.config).profiles['default'] = profile
     output = FlakyOutput()
     engine = Engine(MODELS[0], profile, KeyLedger(output))
     await daemon.coordinator.attach('test', engine)

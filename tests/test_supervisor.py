@@ -62,7 +62,7 @@ def test_an_unplugged_mouse_is_looked_for_when_something_is_plugged_in(tmp_path,
         monkeypatch.setattr(supervisor_module, 'discover', lambda: sweeps.append(len(plugged)) or list(plugged))
         monkeypatch.setattr(supervisor_module, 'SUPERVISE_ACTIVE_SECONDS', .01)
         monkeypatch.setattr(supervisor.hotplug, 'start', lambda: True)
-        supervisor.hotplug.sock = SimpleNamespace(close=lambda: None, fileno=lambda: -1)
+        monkeypatch.setattr(supervisor.hotplug, 'sock', SimpleNamespace(close=lambda: None, fileno=lambda: -1))
         daemon.sleep.ready = daemon.coordinator.available = True
         started = []
         monkeypatch.setattr(supervisor, 'start', lambda model, device: started.append(device))
@@ -100,7 +100,7 @@ def test_a_mouse_that_becomes_ready_during_a_pass_is_seen_by_the_next_one_soon(t
             assert answer.wait(15)
             return [idle_mouse(V3)]
         monkeypatch.setattr(supervisor_module, 'discover', look)
-        supervisor.hotplug.sock = SimpleNamespace(close=lambda: None, fileno=lambda: -1)
+        monkeypatch.setattr(supervisor.hotplug, 'sock', SimpleNamespace(close=lambda: None, fileno=lambda: -1))
         supervisor.coordinator.available = True
         session = supervisor.sessions[V3] = FakeSession(idle_mouse(V3))
         supervisor.requested.add(V3)

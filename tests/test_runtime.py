@@ -12,6 +12,7 @@ from gillete.model import Action, Layers, MODELS, Profile
 from gillete.reports import Frame, decode
 from gillete.runtime import Router
 from gillete.stored_actions import decode as decode_stored
+from narrowing import present
 from session_helpers import idle_mouse
 
 
@@ -25,10 +26,10 @@ def test_cross_interface_shift_chord_and_wheel_have_balanced_outputs():
         sink = RecordingOutput()
         engine = Engine(MODELS[1], profile, KeyLedger(sink))
         router = Router(engine)
-        await router.feed(decode(MODELS[1], '01', b'\4\x59' + bytes(14)))
-        await router.feed(decode(MODELS[1], '02', b'\0\0\x1e' + bytes(5)))
-        await router.feed(decode(MODELS[1], '01', b'\4' + bytes(15)))
-        await router.feed(decode(MODELS[1], '02', bytes(8)))
+        await router.feed(present(decode(MODELS[1], '01', b'\4\x59' + bytes(14))))
+        await router.feed(present(decode(MODELS[1], '02', b'\0\0\x1e' + bytes(5))))
+        await router.feed(present(decode(MODELS[1], '01', b'\4' + bytes(15))))
+        await router.feed(present(decode(MODELS[1], '02', bytes(8))))
         await router.feed(Frame('00:pointer', motion=(('REL_X', 5),), pulses=(('wheel_down', 2),)))
         assert sink.events[:4] == [('key', ecodes.KEY_LEFTCTRL, 1), ('key', ecodes.KEY_K, 1),
                                   ('key', ecodes.KEY_K, 0), ('key', ecodes.KEY_LEFTCTRL, 0)]

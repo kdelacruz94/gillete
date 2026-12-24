@@ -11,6 +11,7 @@ from gillete.device_session import DeviceSession
 from gillete.model import MODELS
 from gillete.profiles import ProfileStore
 from gillete.service import Daemon
+from narrowing import present
 from service_helpers import fake_mouse
 from session_helpers import FakeSession, idle_mouse
 
@@ -51,7 +52,7 @@ def test_no_logging_call_formats_a_window_title_class_or_argv():
                     and node.func.attr in LOGGING_METHODS and isinstance(node.func.value, ast.Name)
                     and node.func.value.id in {'logger', 'logging', 'log'}):
                 calls += 1
-                text = ast.get_source_segment(source, node)
+                text = present(ast.get_source_segment(source, node))
                 if re.search(r'title|app_class|argv|window', text, re.IGNORECASE):
                     offenders.append(f'{path.name}:{node.lineno}: {text}')
     assert calls >= 10  # The daemon does log; the check is not vacuous.
