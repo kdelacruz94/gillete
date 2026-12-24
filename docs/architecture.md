@@ -250,6 +250,7 @@ one. What several of them use is in `tests/`:
 - `macro_helpers.py`: a mouse with macros saved on it.
 - `lab_helpers.py`: the hands-on checks' own stand-ins.
 - `gui_helpers.py`: opening an editor window, answering its questions, closing it.
+- `narrowing.py`: `present()`, for a value that may be None and in this test is not.
 - `fake_hardware.py`: the registers behind the settings cards.
 - `fake_logind.py`: a private message bus with a logind on it.
 
