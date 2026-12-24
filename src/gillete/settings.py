@@ -193,7 +193,15 @@ class SettingsTransaction(JournaledWrite):
         return newer
 
     def overwritten(self, names, current, before):
-        return {'dpi'} if 'dpi' in names and current['stages'] == before['stages'] and self.dpi_of_the_table(current) else set()
+        """The DPI, if putting the original table back may have replaced it. A restore that kept a newer table wrote none.
+
+        Picking exactly the DPI of the active stage after such a restore was cut off looks the same on the
+        mouse. The pick from before it comes back then, as docs/operations.md says.
+        """
+        if ('dpi' in names and 'stages' not in names and current['stages'] == before['stages']
+                and self.dpi_of_the_table(current)):
+            return {'dpi'}
+        return set()
 
     def dpi_of_the_table(self, current):
         """Between the two writes the mouse has the DPI of the table's active stage."""

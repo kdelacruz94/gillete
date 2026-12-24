@@ -307,19 +307,22 @@ def sensitivity(scene, monkeypatch, tmp_path, request):
     monkeypatch.setattr(recovery.hardware, 'transport', lambda _device: mouse)
     path, device = tmp_path / 'change.json', Device(model, 'Test', '2.4 GHz', product, '/test', 'test')
 
-    def cut_off():
+    def cut_off(dpi=800, polling=None):
         path.unlink(missing_ok=True)
         table = ((400, 400), (800, 800), (1800, 1800))
-        mouse.state |= {STAGES: stages_raw(2, table), DPI: dpi_raw(800, 800), POLLING: b'\1'}
+        mouse.state |= {STAGES: stages_raw(2, table), DPI: dpi_raw(dpi, dpi), POLLING: b'\1'}
         work = Sensitivity(SimpleNamespace(state={}), random.Random(0))
-        work.draft = SettingsDraft(dpi=(1800, 1800), active=3)
+        work.draft = SettingsDraft(dpi=(1800, 1800), active=3, polling=polling)
         original, change = dict(mouse.state), Cut('killed', 9)
         assert not scene.attempt(change, work.change, mouse, path)
         assert mouse.state[STAGES] == stages_raw(3, table) and scan_interrupted(tmp_path)
         mouse.state[DPI] = dpi_raw(2400, 2400)
         return original
+
+    def attempt(cut):
+        return scene.attempt(cut, recovery.restore, device, path)
     return SimpleNamespace(mouse=mouse, path=path, cut_off=cut_off, restore=lambda: recovery.restore(device, path),
-                           attempt=lambda cut: scene.attempt(cut, recovery.restore, device, path))
+                           attempt=attempt)
 
 
 @pytest.mark.parametrize('trouble', TROUBLES)
@@ -348,6 +351,23 @@ def test_the_last_pick_counts_when_there_were_two(sensitivity):
     assert journal['kept'] == {'dpi': dpi_raw(2400, 2400).hex()} and sensitivity.mouse.state[STAGES] != original[STAGES]
     sensitivity.mouse.state[DPI] = dpi_raw(1800, 1800)  # What the change had set, so not a pick to keep.
     assert sensitivity.restore()['changed_since'] == [] and sensitivity.mouse.state == original
+
+
+@pytest.mark.parametrize('trouble', TROUBLES)
+def test_the_dpi_of_a_table_that_the_user_gave_up_again_does_not_come_back(sensitivity, trouble):
+    kept_the_table = 0
+    for at in itertools.count(1):
+        original = sensitivity.cut_off(polling=125)
+        sensitivity.mouse.state |= {STAGES: stages_raw(1, ((5000, 5000), (6000, 6000))), DPI: dpi_raw(5000, 5000)}
+        cut = Cut(trouble, at)
+        if sensitivity.attempt(cut) and cut.steps < at:
+            break
+        kept_the_table += json.loads(sensitivity.path.read_text()).get('kept', {}).keys() == {'stages', 'dpi'}
+        sensitivity.mouse.state |= {STAGES: original[STAGES], DPI: original[DPI]}  # By hand, before the next restore.
+        if scan_interrupted(sensitivity.path.parent):
+            assert sensitivity.restore()['changed_since'] == [], at
+        assert sensitivity.mouse.state == original, at
+    assert kept_the_table
 
 
 def test_a_value_set_back_after_a_restore_was_cut_off_does_not_block_the_next_one(scene, monkeypatch, tmp_path):
