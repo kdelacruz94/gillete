@@ -2,10 +2,11 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHeaderView,
-                              QLabel, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout)
+                              QLabel, QTableWidgetItem, QTextEdit)
 
-from .gui_review import review_table, safe_default, size_dialog
+from .gui_review import review_table, safe_default, review_page
 from .native_cleanup import proposal
+from .gui_widgets import allow, Table
 
 
 class NativeLibraryReview(QDialog):
@@ -13,8 +14,7 @@ class NativeLibraryReview(QDialog):
         super().__init__(parent)
         self.prepared = prepared
         self.setWindowTitle('Native macro storage — review unused objects')
-        size_dialog(self, 1050, 660)
-        layout = QVBoxLayout(self)
+        layout, footer = review_page(self, 'Macro storage', 1050, 660)
         inventory = prepared['catalog_before']
         caption = QLabel(f'{inventory["count"]} native macro objects. '
                          f'{inventory["available_bytes"]} bytes already free; '
@@ -25,7 +25,7 @@ class NativeLibraryReview(QDialog):
                          'No formatting or defragmentation is performed.')
         caption.setWordWrap(True)
         layout.addWidget(caption)
-        self.table = table = QTableWidget(len(prepared['rows']), 5)
+        self.table = table = Table(len(prepared['rows']), 5)
         review_table(table, 'Native macro storage')
         table.setHorizontalHeaderLabels(['Delete', 'Macro', 'Use / ownership', 'Recovery records', 'Est. bytes'])
         table.setEditTriggers(table.EditTrigger.NoEditTriggers)
@@ -45,6 +45,7 @@ class NativeLibraryReview(QDialog):
             for column, value in enumerate(values, 1): table.setItem(index, column, QTableWidgetItem(value))
         layout.addWidget(table)
         self.details = QTextEdit()
+        self.details.setAccessibleName('Macro storage details')
         self.details.setReadOnly(True)
         layout.addWidget(self.details)
         note = QLabel('Deleting original macro data can prevent an older recovery record from restoring mappings '
@@ -57,13 +58,13 @@ class NativeLibraryReview(QDialog):
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        footer.addWidget(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.delete_button = buttons.addButton('Delete selected unused macros', QDialogButtonBox.ButtonRole.AcceptRole)
-        safe_default(buttons, self.delete_button)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer.addWidget(buttons)
+        safe_default(buttons, self.delete_button)
         self.previous_selection = None
         table.itemChanged.connect(self.refresh)
         self.acknowledge.toggled.connect(self.refresh)
@@ -93,9 +94,8 @@ class NativeLibraryReview(QDialog):
         self.acknowledge.setEnabled(bool(affected))
         try:
             document = proposal(self.prepared, sorted(selected), acknowledge_undo=self.acknowledge.isChecked())
-            self.status.setText(f'{len(document["selected"])} objects selected. A private receipt retains their exact bytes. '
-                                'Existing save records and Linux profiles are kept. Deleted objects are not automatically re-uploaded.')
-            self.delete_button.setEnabled(True)
+            allow(self.delete_button, self.status,
+                  f'{len(document["selected"])} objects selected. A private receipt retains their exact bytes. '
+                  'Existing save records and Linux profiles are kept. Deleted objects are not automatically re-uploaded.', True)
         except ValueError as error:
-            self.status.setText(str(error))
-            self.delete_button.setEnabled(False)
+            allow(self.delete_button, self.status, str(error), False)

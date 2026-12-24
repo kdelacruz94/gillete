@@ -9,7 +9,7 @@ not a generic HID input decoder; unsupported descriptor constructs are rejected.
 from .protocol import ProtocolError
 
 
-def report_sizes(descriptor: bytes) -> dict:
+def report_sizes(descriptor: bytes) -> dict:  # noqa: C901 - one flat state machine over the item types
     if not isinstance(descriptor, bytes) or not 1 <= len(descriptor) <= 4096:
         raise ProtocolError('HID descriptor must contain 1–4096 bytes')
     state = {'size': 0, 'count': 0, 'id': 0}

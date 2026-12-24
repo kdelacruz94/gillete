@@ -87,6 +87,15 @@ class KeyLedger:
             raise ReleaseFailed(sorted(set(failed)), cause)
 
 
+def pause_after(action: Action) -> int:
+    """Milliseconds between two rounds of a repeated action."""
+    if action.kind == 'turbo':
+        return action.interval_ms - action.press_ms
+    if action.interval_ms or any(step.kind == 'wait' and step.milliseconds for step in action.steps):
+        return action.interval_ms
+    return 1  # Without any wait it would flood the desktop with events and take a whole core.
+
+
 class MacroRunner:
     def __init__(self, ledger: KeyLedger):
         self.ledger = ledger
@@ -123,14 +132,16 @@ class MacroRunner:
     async def cancel(self, owner: str):
         task = self.jobs.pop(owner, None)
         if task is not None:
+            caller = asyncio.current_task()
+            requests = caller.cancelling() if caller else 0
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
-                if not task.done():
+                # The job's own end, unless the caller is being cancelled too.
+                if not task.done() or caller is not None and caller.cancelling() > requests:
                     raise
-            except Exception:
-                # The done callback records failures; still release this job's keys.
+            except Exception:  # noqa: S110 - _finished records it; still release this job's keys
                 pass
         try:
             self.ledger.release(owner)
@@ -174,7 +185,7 @@ class MacroRunner:
         await asyncio.sleep(0)
 
     async def _run(self, owner: str, action: Action):
-        completed = 0
+        completed, pause = 0, pause_after(action) / 1000
         try:
             while True:
                 if action.kind == "turbo":
@@ -190,8 +201,7 @@ class MacroRunner:
                 completed += 1
                 if action.playback == "once" or (action.playback == "count" and completed >= action.count):
                     break
-                delay = action.interval_ms - action.press_ms if action.kind == "turbo" else action.interval_ms
-                await asyncio.sleep(delay / 1000)
+                await asyncio.sleep(pause)
         finally:
             self.ledger.release(owner)
 

@@ -1,27 +1,32 @@
-# Current implementation state
+# Development log
 
-## Current state (2026-12-05)
+This is the dated record of tests, decisions and dead ends, kept because the
+hardware evidence is hard to repeat. Entries say what was true on their date and
+are not updated. For what is true now, read the [README](../README.md), the
+[architecture](architecture.md) and the [changelog](../CHANGELOG.md).
 
-- **Installed:** the Arch package `gillete` release 4 (pkgrel 4), built with
-  `tools/build_arch.py` from commit 9d02120 and installed with pacman. That
-  package runs at login, not this checkout's `.venv`. Releases 2 (2026-12-02),
-  3 (2026-12-03) and 4 (2026-12-05) followed the 2026-11-28 cutover.
-- **Login:** the XDG autostart entry written by **Start with desktop** opens the
-  tray and starts the service (`gui --background --start-service`). Release 4's
-  window starts the daemon as a detached process. Code after release 4 starts
-  the packaged user unit `gillete.service` instead when it is installed and the
-  default profile file is in use (README, "Install and run").
-- **Window:** layout A has been the default since release 4. The classic window
-  (`gillete gui --layout classic`) is the only place with **Standalone mappings…**.
-- **Repository:** public on GitHub (`origin`); work lands on `main`. Private
-  evidence stays ignored (`*.local.json`, `*.local.lock`, `*.local/`).
-- **Development leftovers on the owner's machine:** `~/.local/bin/gillete` still
-  links to this checkout's `.venv`, so a shell `gillete` can run the checkout
-  instead of `/usr/bin/gillete`, and `/etc/udev/rules.d/70-gillete.rules` is an
-  older copy of the packaged rule that overrides it. From the next release,
-  `gillete --version` and `gillete control status` name the build that is running.
-- **Software input** needs membership of the `input` group (README, "Software
-  input needs the input group").
+## Current state (2026-12-23)
+
+- **Installed:** release 22, built from commit 66f9718 and running as the user
+  unit `gillete.service`. `main` is one merge ahead (the logind sleep watcher and
+  type checking).
+- **Packaged, not installed:** release 23, with that merge and the fixes from the
+  2026-12-22 review. The change to waking and the suspend lock have passed tests with
+  simulated mice and a private message bus, not with the real mice.
+- **Seen on the real V3 with release 22 (2026-12-23):** its receiver dropped off USB
+  and came back within a second, the service was refused access to the new node
+  ("Permission denied") and gave the mouse up until it was enabled by hand. Release
+  23 waits for the access; a replug of the real receiver has not been tried with it.
+- **Still open on hardware:** a replug of each receiver; a sleep and wake of each
+  mouse with the new wake path; a computer suspend with both mice taken over; the
+  V2's DPI coming back after a power cycle; repeating the wired V3 retention test;
+  live acceptance of managed macro cleanup.
+- **Not built:** Bluetooth, onboard saving on the V3's cable, the 6-button plate,
+  polling rates above 1000 Hz.
+- **Repository:** public on GitHub; work lands on `main` through pull requests.
+  Private evidence stays ignored (`*.local.json`, `*.local.lock`, `*.local/`).
+
+## Log
 
 ### 2026-11-30 to 2026-12-05
 
@@ -186,10 +191,11 @@ was installed on the host.
 - Other apps already hold logind *delay* inhibitors (NetworkManager, UPower,
   noctalia, T3), so logind waits up to 5 s before sleeping. That covers
   Gillete's sub-second release in practice; Gillete takes no delay inhibitor of
-  its own (hardening follow-up).
+  its own (hardening follow-up). *Later: it takes one since 2026-12-22.*
 - Hardening follow-up: the watcher does not check the signal's sender, so any
   local process can send it a fake PrepareForSleep. The effect is limited to
-  releasing the mice until a `false` arrives.
+  releasing the mice until a `false` arrives. *Later: the sender is checked, over
+  binary D-Bus instead of `dbus-monitor`, since 2026-12-20.*
 
 Tomorrow's suspend test: stop `agent-awake`, confirm both mice active, suspend
 normally, wake, wait about 10 s, check V2 side1 = Ctrl+W and V3 side1 = 1 in a
@@ -585,7 +591,7 @@ asked to continue building. Do not treat elapsed time as readiness. When the use
 resumes hardware testing and wakes the mouse, run:
 
 ```sh
-.venv/bin/python -m gillete.settings_check prepare --product 00b4 --directory evidence/v2-settings-test1.local
+.venv/bin/python -m gillete.lab.settings_check prepare --product 00b4 --directory evidence/v2-settings-test1.local
 ```
 
 This only reads and prints exact proposed changes. Review those values with the
@@ -2846,7 +2852,7 @@ ordinary polling readback was01. The eight extra inventory IDs, unassigned
 banks, macro bodies and a raw flash image were not compared. This verifies the
 getter route only, not a setter, polling cadence, persistence or wired inputs.
 
-`gillete.wired_capture` now prepares an isolated180-second/4096-report driver-mode
+`gillete.lab.wired_capture` now prepares an isolated180-second/4096-report driver-mode
 proposal from that successful inspection. Preparation checks current sysfs
 metadata without sending HID requests. A real proposal exists at
 `evidence/v3-wired-capture-20261111-01.local`, with no run directory. No wired
@@ -2905,7 +2911,7 @@ with rebased times, public descriptors and provenance; private hardware identity
 device paths and saved assignments are excluded. This is physical wired input
 evidence, not software HyperShift/key delivery or standalone write acceptance.
 
-`gillete.wired_acceptance` implements the next isolated 50-tap software test.
+`gillete.lab.wired_acceptance` implements the next isolated 50-tap software test.
 The existing receiver controller/session/daemon accept an explicit adapter;
 their defaults and normal E7 configuration gate remain unchanged. The wired
 adapter requires successful capture/restoration proof, only the cable transport,

@@ -9,12 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .hypershift import availability
-from .mapping_view import MODEL_NAMES, view as mapping_view
-from .model import Action, Layers, MODEL_CONTROLS, MODELS, key_code
-from .photo_layout import NAMES, SHORT_MODEL
-from .shortcuts import PROFILE_TARGET_LABELS, describe
+from .mapping_view import LAYER_NAMES, MODEL_NAMES, view as mapping_view
+from .model import Action, CONTROL_NAMES, Layers, MODEL_CONTROLS, MODELS
+from .photo_layout import SHORT_MODEL
+from .shortcuts import counted, describe, macro_events
 
-LAYER_NAMES = {False: 'Standard', True: 'HyperShift'}
+LEFT_TO_MOUSE = 'Mouse setting'
 _POLISH = {'LeftClick': 'Left click', 'RightClick': 'Right click', 'MiddleClick': 'Middle click',
            'Pageup': 'Page up', 'Pagedown': 'Page down',
            'VolumeUp': 'Volume up', 'VolumeDown': 'Volume down', 'MicMute': 'Mic mute',
@@ -26,18 +26,13 @@ def action_text(action: Action | None, profiles=None) -> str:
     """The action in a few words; profile targets are shown by name."""
     if action is None:
         return 'Not decoded'
-    if action.kind == 'profile':
-        if action.target in PROFILE_TARGET_LABELS:
-            return PROFILE_TARGET_LABELS[action.target]
-        target = profiles.get(action.target) if profiles else None
-        return 'Profile: ' + (target.name if target else action.target)
     if action.kind == 'hypershift':
         return 'HyperShift (' + ('hold' if action.playback == 'held' else 'toggle') + ')'
     if action.kind == 'keys':
         return '+'.join(_POLISH.get(part, part) for part in describe(action).split('+'))
     if action.kind == 'passthrough':
-        return 'Mouse setting'
-    return describe(action)
+        return LEFT_TO_MOUSE
+    return describe(action, profiles)
 
 
 def from_mouse(assignment) -> bool:
@@ -52,7 +47,7 @@ def view_text(assignment, profiles=None) -> str:
     if description.startswith('Stored: '):
         return action_text(assignment.action, profiles)
     return {'Stored HyperShift trigger (hold)': 'HyperShift (hold)',
-            'Stored action not decoded': 'Not decoded'}.get(description, 'Mouse setting')
+            'Stored action not decoded': 'Not decoded'}.get(description, LEFT_TO_MOUSE)
 
 
 @dataclass(frozen=True)
@@ -68,26 +63,30 @@ class Label:
 
 
 def label(profile, model, control, shifted=False, stored=None, snapshot=None, profiles=None) -> Label:
-    current = mapping_view(profile, model, control, shifted, stored, snapshot)
-    other = mapping_view(profile, model, control, not shifted, stored, snapshot)
+    current = mapping_view(profile, model, control, shifted, stored, snapshot, profiles)
+    other = mapping_view(profile, model, control, not shifted, stored, snapshot, profiles)
     value, alt = view_text(current, profiles), view_text(other, profiles)
-    tooltip = '\n'.join((f'{NAMES[control]} · {LAYER_NAMES[shifted]}: {current.text}',
+    tooltip = '\n'.join((f'{CONTROL_NAMES[control]} · {LAYER_NAMES[shifted]}: {current.text}',
                          f'{LAYER_NAMES[not shifted]}: {other.text}'))
-    return Label(control, NAMES[control], value, from_mouse(current), '' if alt == value else alt,
-                 'Std' if shifted else 'HS', shifted and 'inherited from Normal' in current.source, tooltip)
+    return Label(control, CONTROL_NAMES[control], value, from_mouse(current), '' if alt == value else alt,
+                 'Std' if shifted else 'HS', shifted and f'inherited from {LAYER_NAMES[False]}' in current.source, tooltip)
 
 
-def hypershift_line(profile, model, stored=None) -> str:
+def hypershift_line(profile, model, stored=None, *, shared=False) -> str:
     """'Showing what buttons do while … is held', with the V3's lock reminder."""
     state = availability(profile, model, stored)
     if state.triggers:
-        names = ' or '.join(NAMES[t.control] for t in state.triggers)
+        held, toggles = (' or '.join(CONTROL_NAMES[t.control] for t in state.triggers if (t.playback == 'held') is hold)
+                         for hold in (True, False))
+        when = ' or '.join(filter(None, (held and f'while {held} is held', toggles and f'after {toggles} turned HyperShift on')))
         lock = model == MODELS[1] and any(t.control == 'ring_finger' for t in state.triggers)
     elif state.unknown:
-        names, lock = 'the HyperShift button set on the mouse', model == MODELS[1]
+        when, lock = 'while the HyperShift button set on the mouse is held', model == MODELS[1]
+    elif shared:
+        return 'Showing what buttons do while HyperShift is active on the other mouse'
     else:
         return 'No button is set to HyperShift on this mouse, so this layer can’t be reached'
-    return f'Showing what buttons do while {names} is held' + (' (unlock it first)' if lock else '')
+    return f'Showing what buttons do {when}' + (' (unlock it first)' if lock else '')
 
 
 # ---- edits; each writes one mouse's override layer -------------------------------------------
@@ -95,7 +94,7 @@ def hypershift_line(profile, model, stored=None) -> str:
 def set_override(profile, model, control, shifted, action):
     """Assign (or with None remove) this mouse's own override for one layer."""
     if control not in MODEL_CONTROLS[model]:
-        raise ValueError(f'The {MODEL_NAMES[model]} has no {NAMES[control]}')
+        raise ValueError(f'The {MODEL_NAMES[model]} has no {CONTROL_NAMES[control]}')
     layers = profile.overrides.setdefault(model, Layers())
     target = layers.shifted if shifted else layers.normal
     if action is None:
@@ -106,17 +105,22 @@ def set_override(profile, model, control, shifted, action):
         profile.overrides.pop(model, None)
 
 
+def override(profile, model, control, shifted):
+    """This mouse's own assignment on one layer, or None when it has none."""
+    layers = profile.overrides.get(model, Layers())
+    return (layers.shifted if shifted else layers.normal).get(control)
+
+
 def explicit(profile, model, control, shifted):
     """The layer's own assignment (override, else shared), or None when it inherits."""
-    override = profile.overrides.get(model, Layers())
-    layer = 'shifted' if shifted else 'normal'
-    return getattr(override, layer).get(control, getattr(profile.common, layer).get(control))
+    own = override(profile, model, control, shifted)
+    return own if own is not None else (profile.common.shifted if shifted else profile.common.normal).get(control)
 
 
 def copy_control(profile, source, target, control):
     """Make the other mouse do what this one does with a control, on both layers."""
     if control not in MODEL_CONTROLS[target]:
-        raise ValueError(f'The {MODEL_NAMES[target]} has no {NAMES[control]}')
+        raise ValueError(f'The {MODEL_NAMES[target]} has no {CONTROL_NAMES[control]}')
     for shifted in (False, True):
         set_override(profile, target, control, shifted, None)
         wanted = explicit(profile, source, control, shifted)
@@ -138,6 +142,10 @@ class MacroUse:
     reaches: tuple = ()  # the mice it applies to (a shared macro can be hidden by an override)
 
     @property
+    def place(self):
+        return self.profile, self.model, self.control, self.shifted
+
+    @property
     def where(self):
         if self.model:
             return SHORT_MODEL[self.model]
@@ -147,22 +155,12 @@ class MacroUse:
 
 
 def macro_summary(action: Action) -> str:
-    """'13 steps · once · Alt+H, O, A' from the key presses."""
-    from .shortcuts import friendly_key
-    chords, held, chord = [], set(), []
-    for step in action.steps:
-        if step.kind == 'down':
-            held.add(key_code(step.key))
-            chord.append(friendly_key(step.key))
-        elif step.kind == 'up':
-            held.discard(key_code(step.key))
-            if not held and chord:
-                chords.append('+'.join(chord))
-                chord = []
-    keys = ', '.join(chords[:6]) + (', …' if len(chords) > 6 else '')
-    playback = (f'{action.count} times' if action.playback == 'count' else
+    """'13 steps · once · Alt+H, O, A' from what it does."""
+    events = macro_events(action.steps)
+    keys = ', '.join(events[:6]) + (', …' if len(events) > 6 else '')
+    playback = (counted(action.count, 'time') if action.playback == 'count' else
                 'while held' if action.playback == 'held' else action.playback)
-    return ' · '.join(part for part in (f'{len(action.steps)} steps', playback, keys) if part)
+    return ' · '.join(part for part in (counted(len(action.steps), 'step'), playback, keys) if part)
 
 
 def macro_uses(config) -> list[MacroUse]:
@@ -181,6 +179,12 @@ def macro_uses(config) -> list[MacroUse]:
                             and explicit(profile, m, control, shifted) is bindings[control])
                         result.append(MacroUse(profile.id, model, control, shifted, bindings[control], reaches))
     return result
+
+
+def get_at(profile, use: MacroUse):
+    """What is assigned now where a macro was found, or None."""
+    layers = profile.common if use.model is None else profile.overrides.get(use.model, Layers())
+    return (layers.shifted if use.shifted else layers.normal).get(use.control)
 
 
 def set_at(profile, use: MacroUse, action):

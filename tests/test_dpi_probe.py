@@ -1,91 +1,20 @@
+from contextlib import nullcontext
 import json
+from pathlib import Path
+import re
 import signal
 from types import SimpleNamespace
 
 import pytest
 
-from gillete import dpi_probe as probe
-from gillete import dpi_sensor_probe as sensor
-from gillete import dpi_replug_probe as replug
-from gillete import dpi_driver_probe as driverdpi
-from gillete.compile_onboard import CONTROL_IDS
+from gillete import mouse_state
+from gillete.lab import dpi_probe as probe
+from gillete.lab import dpi_sensor_probe as sensor
+from gillete.lab import dpi_replug_probe as replug
+from gillete.lab import dpi_driver_probe as driverdpi
 from gillete.devices import PRODUCTS
 from gillete.protocol import DeviceStatusError, DeviceUnavailable, ProtocolError
-from gillete.settings import SPECS, Stages
-
-
-class Mouse:
-    """Independent, aliased or unresponsive storage; never opens real hardware."""
-    def __init__(self, product=0xB4, *, alias=False):
-        self.product, self.alias = product, alias
-        self.serial, self.mode, self.firmware = 'dpi-test', bytes(2), b'\1\2'
-        self.assigned, self.active = ((1,) if product == 0xB4 else (1, 3)), 1
-        self.controls = tuple(CONTROL_IDS[PRODUCTS[product][0]].values())
-        self.values = {'stages': bytes.fromhex('0101020104b004b0aabb0203200320ccdd') + bytes(21),
-                       'dpi': bytes.fromhex('01070807080000'), 'polling': b'\1'}
-        self.zero = b'\0' + self.values['dpi'][1:]
-        self.writes, self.reads = [], []
-        self.binding_change, self.reply_flag = False, 0
-        self.fail_at, self.sleep_after_write, self.ignore_setters = set(), False, False
-        self.awake = True
-
-    def __enter__(self): return self
-    def __exit__(self, *_): pass
-    def device_serial(self):
-        if not self.awake: raise DeviceUnavailable('Mouse unavailable')
-        return self.serial
-    def require_normal_mode(self):
-        self.device_serial()
-        if self.mode != bytes(2): raise ProtocolError('Normal mode required')
-
-    def read_binding_record(self, bank, control, layer):
-        function = bytes.fromhex('05020000000000')  # Opaque old macro references stay raw.
-        if self.binding_change and bank == self.assigned[-1]:
-            function = bytes.fromhex('0202001e000000')
-        return bytes((bank, control, self.reply_flag)) + function
-
-    def execute(self, command):
-        self.device_serial()
-        self.reads.append(command)
-        pair, data = (command.category, command.operation), command.payload
-        if pair == (0, 0x84): return self.mode
-        if pair == (0, 0x81): return self.firmware
-        if pair == (5, 0x80): return bytes((len(self.assigned),))
-        if pair == (5, 0x81): return bytes((1 if self.product == 0xB4 else 5, *self.assigned))
-        if pair == (5, 0x84): return bytes((self.active,))
-        if pair == (2, 0x84): return bytes((len(self.controls), *self.controls))[:len(data)]
-        if pair == (2, 0x8C): return self.read_binding_record(*data[:3])
-        if pair == (4, 0x85):
-            assert data in (bytes(7), b'\1' + bytes(6))
-            return self.zero if data[0] == 0 else self.values['dpi']
-        for name, (category, _, getter, payload) in SPECS.items():
-            if pair == (category, getter):
-                assert data == payload
-                return self.values[name]
-        raise AssertionError('Unexpected query')
-
-    def _exchange(self, command):
-        self.device_serial()
-        self.writes.append(command)
-        pair, raw = (command.category, command.operation), command.payload
-        assert pair in {(4, 5), (4, 6), (0, 5)}, 'No mode, profile or binding setters allowed'
-        if not self.ignore_setters:
-            if pair == (4, 5):
-                assert len(raw) == 7 and raw[0] in (0, 1)
-                if raw[0] == 0: self.zero = raw
-                else: self.values['dpi'] = raw
-                if self.alias:
-                    self.zero, self.values['dpi'] = b'\0' + raw[1:], b'\1' + raw[1:]
-            elif pair == (4, 6):
-                self.values['stages'] = raw
-                stage = Stages.decode(raw, self.product)
-                self.values['dpi'] = b'\1' + b''.join(v.to_bytes(2, 'big') for v in stage.values[stage.active - 1]) + bytes(2)
-            else:
-                self.values['polling'] = raw
-        if self.sleep_after_write:
-            self.awake = False
-        if len(self.writes) in self.fail_at:
-            raise DeviceUnavailable('ACK lost after applying setter')
+from mouse_helpers import DpiMouse as Mouse
 
 
 @pytest.mark.parametrize('product', [0xB4, 0xE8])
@@ -103,7 +32,7 @@ def test_independent_roundtrip_preserves_every_bank_and_opaque_bytes_without_ena
     assert len(waits) == 20 and sum(waits) == pytest.approx(2)
     assert [c.payload for c in mouse.writes] == [bytes.fromhex(prepared['target']), bytes.fromhex(prepared['before']['selector_zero'])]
     assert all(c.payload[-2:] == b'\x12\x34' for c in mouse.writes)
-    assert probe.stable_state(probe.capture(mouse)) == probe.stable_state(prepared['before'])
+    assert mouse_state.stable_state(mouse_state.capture(mouse)) == mouse_state.stable_state(prepared['before'])
     assert prepared['status'] == 'prepared-read-only'
     assert json.loads((tmp_path / 'journal.json').read_text()) == result
     assert (tmp_path / 'journal.json').stat().st_mode & 0o777 == 0o600
@@ -117,7 +46,7 @@ def test_aliasing_saved_storage_fails_the_experiment_and_restores_original_saved
     assert 'changed saved-settings readback' in result['experiment_error']
     assert not result['selector_readback_independent'] and result['original_state_restored']
     assert [c.payload[0] for c in mouse.writes] == [0, 1]
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
 
 
 def test_ignored_candidate_is_not_claimed_successful_or_repeated(tmp_path):
@@ -196,7 +125,7 @@ def test_disconnect_then_wake_can_recover_original_bytes_from_disk(tmp_path, mon
     monkeypatch.setattr(probe, 'connected', lambda _: mouse)
     monkeypatch.setattr(probe, 'transport', lambda _: mouse)
     result = probe.recover(path)
-    assert result['original_state_restored'] and probe.capture(mouse) == prepared['before']
+    assert result['original_state_restored'] and mouse_state.capture(mouse) == prepared['before']
     assert len(mouse.writes) == 2
 
 
@@ -260,7 +189,7 @@ def test_coupled_stage_and_scalar_recovery_preserves_independent_original_dpi(tm
     result = probe.exercise(mouse, prepared, tmp_path / 'journal.json', hold_seconds=1, wait=alter)
     assert result['status'] == 'test-failed-restored'
     assert [(c.category, c.operation) for c in mouse.writes] == [(4, 5), (4, 6), (4, 5), (0, 5), (4, 5)]
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
 
 
 def test_failed_saved_restoration_is_not_blindly_repeated(tmp_path):
@@ -296,7 +225,7 @@ def test_cancellation_and_read_budget_never_skip_restoration(tmp_path, monkeypat
     else:
         result = probe.exercise(mouse, prepared, path, hold_seconds=1, stopped=lambda: stop, wait=wait)
         assert result['status'] == 'test-failed-restored' and len(mouse.writes) == 2
-        assert probe.capture(mouse) == prepared['before']
+        assert mouse_state.capture(mouse) == prepared['before']
 
 
 def test_journal_failure_before_write_prevents_mutation_and_after_write_still_restores(tmp_path, monkeypatch):
@@ -313,7 +242,7 @@ def test_journal_failure_before_write_prevents_mutation_and_after_write_still_re
     monkeypatch.setattr(probe, 'durable_json', fail_update)
     path = tmp_path / 'retained.json'
     with pytest.raises(OSError): probe.exercise(mouse, prepared, path, hold_seconds=0)
-    assert probe.capture(mouse) == prepared['before'] and len(mouse.writes) == 2
+    assert mouse_state.capture(mouse) == prepared['before'] and len(mouse.writes) == 2
     assert json.loads(path.read_text())['status'] == 'armed'
 
 
@@ -378,7 +307,7 @@ def test_prepared_target_stays_in_range_and_differs_from_both_getters(dpi):
     mouse = Mouse()
     mouse.zero = b'\0' + dpi.to_bytes(2, 'big') * 2 + b'\xaa\xbb'
     prepared = probe.prepare_document(mouse)
-    pair = probe.selector_zero(bytes.fromhex(prepared['target']), mouse.product)
+    pair = mouse_state.selector_zero(bytes.fromhex(prepared['target']), mouse.product)
     assert all(100 <= v <= 30000 and v not in (dpi, 1800) for v in pair)
     assert prepared['target'].endswith('aabb')
 
@@ -387,7 +316,7 @@ def test_prepared_target_stays_in_range_and_differs_from_both_getters(dpi):
 def test_sensor_observation_records_reported_cycle_and_restores_without_claiming_support(tmp_path, reset):
     mouse = Mouse(0xE8)
     prepared = probe.prepare_document(mouse, purpose=sensor.PURPOSE)
-    assert probe.selector_zero(bytes.fromhex(prepared['target']), mouse.product) == (900, 900)
+    assert mouse_state.selector_zero(bytes.fromhex(prepared['target']), mouse.product) == (900, 900)
     events = []
     def feedback():
         if reset:
@@ -397,7 +326,7 @@ def test_sensor_observation_records_reported_cycle_and_restores_without_claiming
     assert result['status'] == 'sensor-observation-restored' and events == ['ready']
     assert result['power_cycle_readback'] == ('original' if reset else 'candidate')
     assert result['user_report']['slower'] and not result['temporary_dpi_supported']
-    assert result['original_state_restored'] and probe.capture(mouse) == prepared['before']
+    assert result['original_state_restored'] and mouse_state.capture(mouse) == prepared['before']
     assert len(mouse.writes) == (1 if reset else 2)
     assert json.loads((tmp_path / 'journal.json').read_text()) == result
 
@@ -418,7 +347,7 @@ def test_sensor_observation_failures_restore_original_values(tmp_path, failure):
                              ready=lambda: None, stopped=lambda: failure == 'cancel' and bool(mouse.writes),
                              now=lambda: clock[0], wait=wait)
     assert result['status'] == 'test-failed-restored'
-    assert result['original_state_restored'] and probe.capture(mouse) == prepared['before']
+    assert result['original_state_restored'] and mouse_state.capture(mouse) == prepared['before']
     assert not result['temporary_dpi_supported']
 
 
@@ -433,7 +362,7 @@ def test_sensor_recovery_handles_interruption_while_waiting_for_user(tmp_path, m
     monkeypatch.setattr(probe, 'transport', lambda _: mouse)
     result = probe.recover(path)
     assert result['status'] == 'original-state-restored' and result['original_state_restored']
-    assert probe.capture(mouse) == document['before']
+    assert mouse_state.capture(mouse) == document['before']
 
 
 def test_sensor_target_and_mode_are_validated_before_any_write(tmp_path):
@@ -450,10 +379,10 @@ def test_sensor_target_and_mode_are_validated_before_any_write(tmp_path):
 def test_requested_sensor_dpi_uses_exact_prepared_lower_value_and_restores(tmp_path):
     mouse = Mouse(0xE8)
     prepared = probe.prepare_document(mouse, purpose=sensor.PURPOSE, requested_dpi=1200)
-    assert probe.selector_zero(bytes.fromhex(prepared['target']), mouse.product) == (1200, 1200)
+    assert mouse_state.selector_zero(bytes.fromhex(prepared['target']), mouse.product) == (1200, 1200)
     report = {'slower': True, 'power_cycled': True, 'speed_after_cycle': 'original'}
     result = sensor.exercise(mouse, prepared, tmp_path / 'journal.json', lambda: report)
-    assert result['original_state_restored'] and probe.capture(mouse) == prepared['before']
+    assert result['original_state_restored'] and mouse_state.capture(mouse) == prepared['before']
     assert mouse.writes[0].payload == bytes.fromhex(prepared['target'])
 
 
@@ -499,7 +428,7 @@ def test_receiver_replug_reopens_transport_observes_usb_boundary_and_restores(tm
     assert result['receiver_replug_readback'] == ('original' if reset else 'candidate')
     assert opened == closed == [1, 2, 3]
     assert result['original_state_restored'] and not result['temporary_dpi_supported']
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
     assert len(mouse.writes) == (1 if reset else 2)
 
 
@@ -529,7 +458,7 @@ def test_receiver_replug_failures_restore_without_replaying_candidate(tmp_path, 
     result = replug.exercise(prepared, tmp_path / 'journal.json', opening, observe, now=lambda: clock[0], wait=wait,
                              stopped=lambda: failure == 'cancel' and bool(mouse.writes))
     assert result['status'] == 'test-failed-restored'
-    assert result['original_state_restored'] and probe.capture(mouse) == prepared['before']
+    assert result['original_state_restored'] and mouse_state.capture(mouse) == prepared['before']
     assert sum(c.payload == bytes.fromhex(prepared['target']) for c in mouse.writes) == 1
 
 
@@ -553,7 +482,7 @@ def test_receiver_replug_unavailable_cleanup_retains_recoverable_journal(tmp_pat
     monkeypatch.setattr(probe, 'connected', lambda _: mouse)
     monkeypatch.setattr(probe, 'transport', lambda _: mouse)
     assert probe.recover(path)['original_state_restored']
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
 
 
 @pytest.mark.parametrize('transient', [DeviceStatusError(4), DeviceUnavailable('Radio is reconnecting')])
@@ -576,14 +505,14 @@ def test_receiver_replug_waits_for_radio_after_usb_enumeration_without_replaying
     assert result['status'] == 'receiver-replug-restored'
     assert result['receiver_replug_readback'] == 'candidate' and result['original_state_restored']
     assert sum(c.payload == bytes.fromhex(prepared['target']) for c in mouse.writes) == 1
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
 
 
 @pytest.mark.parametrize('status', [1, 4])
 def test_receiver_readiness_retries_actual_getter_failures(tmp_path, status):
     from contextlib import contextmanager
     mouse = Mouse(0xE8)
-    before = probe.capture(mouse)
+    before = mouse_state.capture(mouse)
     calls = [0]
     original = mouse.execute
     def execute(command):
@@ -605,7 +534,7 @@ def test_receiver_readiness_retries_actual_getter_failures(tmp_path, status):
 def test_receiver_readiness_does_not_retry_structural_failures(tmp_path, failure):
     from contextlib import contextmanager
     mouse = Mouse(0xE8)
-    before = probe.capture(mouse)
+    before = mouse_state.capture(mouse)
     calls = []
     @contextmanager
     def opening():
@@ -622,7 +551,7 @@ def test_receiver_readiness_does_not_retry_structural_failures(tmp_path, failure
 def test_receiver_readiness_never_retries_an_uncertain_setter_from_its_caller(tmp_path):
     from contextlib import contextmanager
     mouse = Mouse(0xE8)
-    before = probe.capture(mouse)
+    before = mouse_state.capture(mouse)
     calls = []
     @contextmanager
     def opening():
@@ -639,7 +568,7 @@ def test_receiver_readiness_never_retries_an_uncertain_setter_from_its_caller(tm
 def test_receiver_readiness_bounds_retries_even_when_clock_does_not_advance(tmp_path):
     from contextlib import contextmanager
     mouse = Mouse(0xE8)
-    before = probe.capture(mouse)
+    before = mouse_state.capture(mouse)
     calls = []
     @contextmanager
     def opening():
@@ -689,6 +618,26 @@ def driver_prepared(mouse):
     return document
 
 
+@pytest.mark.parametrize('check', [sensor, driverdpi])
+def test_what_the_user_noticed_can_be_reported_by_following_the_ready_line(tmp_path, monkeypatch, capsys, check):
+    mouse = ModeMouse()
+    monkeypatch.setattr(probe, 'connected', lambda _product: None)
+    monkeypatch.setattr(check, 'transport', lambda _device: nullcontext(mouse))
+    monkeypatch.setattr(driverdpi, 'socket_path', lambda: tmp_path / 'no-service')
+    read = probe.observation
+
+    def observation(directory):
+        assert read(directory) is None
+        path, answer = re.search(r'(/\S+/observation\.json)[^{]*(\{.*?\})', capsys.readouterr().out).groups()
+        Path(path).write_text(answer)
+        return read(directory)
+    monkeypatch.setattr(probe, 'observation', observation)
+    check.prepare(mouse.product, tmp_path / 'check', None)
+    document = check.run(tmp_path / 'check')
+    assert document['user_report'] == json.loads((tmp_path / 'check/run/observation.json').read_text())
+    assert not document.get('experiment_error') and document['original_state_restored']
+
+
 @pytest.mark.parametrize('usual', [True, False])
 def test_driver_dpi_observation_restores_mode_and_every_original_without_grabbing_input(tmp_path, usual):
     mouse = ModeMouse()
@@ -696,7 +645,7 @@ def test_driver_dpi_observation_restores_mode_and_every_original_without_grabbin
     ready = []
     def feedback():
         assert mouse.mode == b'\3\0'
-        assert probe.selector_zero(mouse.zero, mouse.product) == (1200, 1200)
+        assert mouse_state.selector_zero(mouse.zero, mouse.product) == (1200, 1200)
         return {'feels_usual': usual}
     result = driverdpi.exercise(mouse, prepared, tmp_path / 'journal.json', tmp_path / 'mode.json', feedback,
                                 ready=lambda: ready.append(True))
@@ -706,7 +655,7 @@ def test_driver_dpi_observation_restores_mode_and_every_original_without_grabbin
     assert result['driver_candidate']['settings'] == prepared['before']['settings']
     assert mouse.mode_writes == [b'\3\0', bytes(2)]
     assert [c.payload for c in mouse.writes] == [bytes.fromhex(prepared['target']), bytes.fromhex(prepared['before']['selector_zero'])]
-    assert probe.capture(mouse) == prepared['before']
+    assert mouse_state.capture(mouse) == prepared['before']
     assert json.loads((tmp_path / 'mode.json').read_text())['status'] == 'normal-mode-restored'
 
 
@@ -731,7 +680,7 @@ def test_driver_dpi_failures_attempt_mode_then_setting_restoration(tmp_path, fai
         assert result['status'] == 'recovery-required'  # Actual mode changed, but ACK remained uncertain.
     else:
         assert result['normal_mode_restored'] and result['original_state_restored']
-        assert probe.capture(mouse) == prepared['before']
+        assert mouse_state.capture(mouse) == prepared['before']
     assert mouse.mode == bytes(2) and not result['temporary_dpi_supported']
 
 
@@ -750,7 +699,7 @@ def test_driver_dpi_recover_restores_mode_before_settings_and_keeps_wait_journal
     monkeypatch.setattr(driverdpi, 'transport', lambda _: mouse)
     result = driverdpi.recover(tmp_path)
     assert result['normal_mode_restored'] and result['original_state_restored']
-    assert mouse.mode == bytes(2) and probe.capture(mouse) == prepared['before']
+    assert mouse.mode == bytes(2) and mouse_state.capture(mouse) == prepared['before']
 
 
 def test_driver_dpi_rejects_unrelated_or_already_used_preparation_before_ownership(tmp_path):
@@ -789,4 +738,4 @@ def test_driver_dpi_detects_saved_setting_drift_and_repairs_after_normal_mode(tm
     result = driverdpi.exercise(mouse, prepared, tmp_path / 'journal.json', tmp_path / 'mode.json', feedback)
     assert result['status'] == 'test-failed-restored'
     assert result['normal_mode_restored'] and result['original_state_restored']
-    assert mouse.mode == bytes(2) and probe.capture(mouse) == prepared['before']
+    assert mouse.mode == bytes(2) and mouse_state.capture(mouse) == prepared['before']

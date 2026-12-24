@@ -6,10 +6,10 @@ import pytest
 from gillete.compile_onboard import CONTROL_IDS, encode_action
 from gillete.hypershift import availability, resolve_action
 from gillete.model import Action, MODELS, Profile
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.profile_from_mouse import MouseProfileDraft
 from gillete.stored_actions import from_snapshot, unresolved
-from test_guided_service import snapshot
+from mouse_helpers import snapshot
 
 
 @pytest.mark.parametrize('model', MODELS)
@@ -55,7 +55,7 @@ def test_recognized_actions_can_be_explicitly_disabled_locally_without_altering_
     assert profile.resolve(source.model, 'profile_button').kind == 'disabled'
     assert profile.resolve(source.model, 'right_click', True).kind == 'disabled'
     assert source == before
-    with pytest.raises(ValueError, match='normal HyperShift trigger'):
+    with pytest.raises(ValueError, match='HyperShift trigger applies on both layers'):
         draft.profile('copied', 'Copied', disabled={('ring_finger', True)})
 
 

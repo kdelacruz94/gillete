@@ -1,10 +1,13 @@
 """Installed desktop applications, resolved by ID using the system registry."""
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 
 from .model import Action, ConfigurationError
 
@@ -62,6 +65,22 @@ def scope_runner():
     return None
 
 
+def activation_command(app):
+    """Activate a DBusActivatable application, or None for any other.
+
+    `gio launch` would do the same, but it can exit before its message has left
+    the process, and then nothing opens. This call waits for the application's
+    answer, so a failure is also seen and reported.
+    """
+    Gio, _ = desktop_api()
+    name = Path(app.get_filename()).name.removesuffix('.desktop')
+    if not app.get_boolean('DBusActivatable') or not Gio.dbus_is_name(name) or name.startswith(':'):
+        return None
+    path = '/' + name.replace('.', '/').replace('-', '_')
+    return ('/usr/bin/gdbus', 'call', '--session', '--dest', name, '--object-path', path,
+            '--method', 'org.freedesktop.Application.Activate', '@a{sv} {}')
+
+
 def launch_command(action):
     if action.kind != 'launch':
         raise ConfigurationError('Expected a program-launch action')
@@ -70,9 +89,9 @@ def launch_command(action):
         filename = app.get_filename()
         if not filename or not Path(filename).is_absolute():
             raise ConfigurationError('The installed application has no desktop file')
-        # GIO owns desktop Exec expansion, D-Bus activation, terminal launching and
-        # working-directory handling. We never parse an Exec line as a shell command.
-        command = ('/usr/bin/gio', 'launch', filename)
+        # GIO owns desktop Exec expansion, terminal launching and working-directory
+        # handling. We never parse an Exec line as a shell command.
+        command = activation_command(app) or ('/usr/bin/gio', 'launch', filename)
     else:
         command = action.argv
     # A transient scope of its own takes the program (and, for gio, the
@@ -94,3 +113,60 @@ def start_detached(argv):
     """
     return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, umask=0o022)
+
+
+STARTING_LIMIT = 8
+
+
+class Launcher:
+    """Starts the programs one mouse's buttons are mapped to, and reports the ones that fail."""
+
+    def __init__(self, report: Callable[[str], None]):
+        # Called with a problem, or with '' once a program started. Programs
+        # can outlive the session, so pass something that does not keep it alive.
+        self.report = report
+        self.running: set[asyncio.Future] = set()
+        self.starting: set[asyncio.Task] = set()
+
+    async def request(self, action):
+        """A button press: start the program without making any input wait for it.
+
+        Both mice share the lock a press is handled under, and finding and
+        starting a program can take as long as a stalled disk does.
+        """
+        if len(self.starting) >= STARTING_LIMIT:
+            self.report('Too many programs are being started at once; some were skipped')
+            return
+        task = asyncio.create_task(self.launch(action))
+        self.starting.add(task)
+        task.add_done_callback(self.starting.discard)
+
+    async def launch(self, action):
+        label = action.desktop_id or action.argv[0]
+        try:
+            process = await asyncio.to_thread(lambda: start_detached(launch_command(action)))
+        except Exception as error:  # Whatever went wrong, only this launch failed.
+            self.report(f'Cannot launch {label}: {error}')
+            return
+        self.report('')
+        loop = asyncio.get_running_loop()
+        exited = loop.create_future()
+        report = self.report
+
+        def finished(status):
+            exited.set_result(status)
+            if status:
+                report(f'{label} exited with status {status}')
+
+        def reap():
+            status = process.wait()
+            try:
+                loop.call_soon_threadsafe(finished, status)
+            except RuntimeError:
+                pass  # The daemon's loop closed first; the program outlived it.
+
+        # Reaped off the event loop: the program may run for as long as the
+        # desktop session does, and the daemon never waits for it to end.
+        threading.Thread(target=reap, name='launch reaper', daemon=True).start()
+        self.running.add(exited)
+        exited.add_done_callback(self.running.discard)

@@ -10,20 +10,23 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-from . import dpi_probe as state
 from . import macro_memory as memory
-from . import native_macro_probe as probe
-from .hardware import read_journal
+from . import mouse_state, native_state
+from .durable import read_journal
 from .macro_reads import MAX_ID, MAX_IDS, MAX_MACRO_BYTES, catalog
 from .model import Profile
-from .native_macro_plan import MacroAsset, MacroProfilePreview, _ids as macro_ids, preview_profile
+from .native_macro import MacroAsset
+from .native_macro_plan import MacroProfilePreview, _ids as macro_ids, preview_profile
 from . import native_macro_library as library
-from .onboard import Location, Programmer, durable_json as _durable_json, macro_references
+from .bindings import MACRO_FAMILIES, Location, macro_references
+from .durable import durable_json as _durable_json
+from .onboard import Programmer
 from .protocol import ProtocolError
+from .read_budget import ReadBudget
 
 
 KIND = 'native-macro-profile-transaction'
-MAX_JOURNAL_BYTES = 1024 * 1024  # Matches hardware.read_journal's bound.
+MAX_JOURNAL_BYTES = 1024 * 1024  # Matches read_journal's bound.
 
 
 class AssetMismatch(ProtocolError):
@@ -45,7 +48,7 @@ def require_recovery_space(document):
 
 def referenced_ids(before):
     return sorted({identifier for entry in before['all_records']
-                   if (raw := bytes.fromhex(entry['raw']))[3] in (3, 4, 5, 15)
+                   if (raw := bytes.fromhex(entry['raw']))[3] in MACRO_FAMILIES
                    and (identifier := int.from_bytes(raw[5:7], 'big')) <= 0x7FFF})
 
 
@@ -68,7 +71,7 @@ def dependencies(before, preview):
     old = originals(before)
     groups = {(w.bank, w.control) for w, target in preview.bindings.items() if old[w][3:] != target}
     return {int.from_bytes(raw[5:7], 'big') for w, raw in old.items()
-            if (w.bank, w.control) in groups and raw[3] in (3, 4, 5, 15) and int.from_bytes(raw[5:7], 'big')}
+            if (w.bank, w.control) in groups and raw[3] in MACRO_FAMILIES and int.from_bytes(raw[5:7], 'big')}
 
 
 def artifacts(preview):
@@ -78,7 +81,7 @@ def artifacts(preview):
 
 
 def prepare(io, profile):
-    before = probe.snapshot(state.ReadBudget(io))
+    before = native_state.snapshot(ReadBudget(io))
     inventory = catalog(io)
     preview = plan(profile, before, inventory)
     existing = library.capture(io, inventory['ids'], preview.assets, dependencies(before, preview))
@@ -104,7 +107,7 @@ def _kind(document):
         raise ValueError('Missing version-2 native library snapshot')
     if document['version'] == 1 and any(a.get('reused') for a in document['artifacts']['assets']):
         raise ValueError('Legacy native journal cannot claim reused assets')
-    probe.validate_snapshot(document['before'])
+    native_state.validate_snapshot(document['before'])
 
 
 def _complete_dependencies(document, preview):
@@ -277,7 +280,7 @@ def verify_asset(io, asset):
 def restore(io, document, path):
     preview = validate_recovery(document, path)
     document['original_state_restored'] = False
-    state.guard(io, document['before'])
+    mouse_state.guard(io, document['before'])
     inventory = catalog(io)
     old_ids = set(document['catalog_before']['ids'])
     owned = {a.identifier for a in preview.uploads}
@@ -297,8 +300,8 @@ def restore(io, document, path):
         ensure_recovery(recovery_path, expected)
         Programmer(io, recovery_path, document['before']['serial'],
                    set(document['before']['controls'])).restore(binding_dependencies(document))
-    current = probe.snapshot(state.ReadBudget(io))
-    if probe.normalized(current) != probe.normalized(document['before']):
+    current = native_state.snapshot(ReadBudget(io))
+    if native_state.normalized(current) != native_state.normalized(document['before']):
         raise ProtocolError('Protected state changed; no native objects deleted')
     inventory = catalog(io)
     if not old_ids <= set(inventory['ids']) or set(inventory['ids']) - old_ids - owned:
@@ -314,18 +317,62 @@ def restore(io, document, path):
             verify_asset(io, asset)
             document.update(status='deleting-owned-unreferenced-asset', deleting_id=asset.identifier)
             durable_json(path, document)
-            state.guard(io, document['before'])
+            mouse_state.guard(io, document['before'])
             io._exchange(memory.delete(asset.identifier))
         except (OSError, ValueError) as error:
             failures.append(str(error))
     document['catalog_after'] = catalog(io)
     if failures or set(document['catalog_after']['ids']) != old_ids:
         raise ProtocolError('Native profile recovery incomplete: ' + '; '.join(failures))
-    document['after'] = probe.snapshot(state.ReadBudget(io))
-    if probe.normalized(document['after']) != probe.normalized(document['before']):
+    document['after'] = native_state.snapshot(ReadBudget(io))
+    if native_state.normalized(document['after']) != native_state.normalized(document['before']):
         raise ProtocolError('Original profile state did not verify after cleanup')
     library.verify(io, document.get('library_before', []))
     document['original_state_restored'] = True
+
+
+def upload(io, assets, document, path, stopped):
+    """Store each macro in one attempt per chunk, journaling every step before it is sent."""
+    def send(command, phase):
+        if stopped(): raise InterruptedError('Native profile save cancelled')
+        mouse_state.guard(io, document['before'])
+        document['status'] = phase
+        durable_json(path, document)
+        io._exchange(command)
+    for asset in assets:
+        send(memory.allocate(asset.identifier, len(asset.data)), f'allocating-{asset.identifier}')
+        for raw, size, builder, name in ((asset.metadata, memory.NAME_CHUNK, memory.name_chunk, 'metadata'),
+                                         (asset.data, memory.CHUNK_SIZE, memory.memory_chunk, 'events')):
+            for offset in range(0, len(raw), size):
+                send(builder(asset.identifier, offset, raw[offset:offset + size]),
+                     f'uploading-{asset.identifier}-{name}-{offset}')
+        verify_asset(io, asset)
+
+
+def with_targets(snapshot, targets):
+    """The snapshot as it should read once these stored bindings, and their active copies, are written."""
+    expected = deepcopy(snapshot)
+    for field in ('records', 'all_records'):
+        for entry in expected[field]:
+            where = Location(1 if entry['bank'] == 0 else entry['bank'], entry['control'], entry['layer'])
+            if where in targets:
+                entry['raw'] = entry['raw'][:6] + targets[where].hex()
+    return expected
+
+
+def verify_saved(io, prepared, preview, stopped):
+    """Read back every binding and macro, and prove nothing else changed. Returns the new snapshot."""
+    for where, target in preview.bindings.items():
+        if io.read_binding(where.bank, where.control, where.layer) != target:
+            raise ProtocolError('Saved profile binding did not verify')
+        if io.read_binding(0, where.control, where.layer) != target:
+            raise ProtocolError('Active profile binding did not verify')
+    for asset in preview.assets: verify_asset(io, asset)
+    library.verify(io, prepared.get('library_before', []), stopped=stopped)
+    after = native_state.snapshot(ReadBudget(io))
+    if native_state.normalized(after) != native_state.normalized(with_targets(prepared['before'], preview.bindings)):
+        raise ProtocolError('Profile save changed unrelated protected state')
+    return after
 
 
 def apply(io, prepared, path, *, stopped=lambda: False):
@@ -341,7 +388,7 @@ def apply(io, prepared, path, *, stopped=lambda: False):
             or path.with_name('profile-bindings.json').exists()
             or path.with_name('profile-binding-recovery.json').exists()):
         raise ProtocolError('Fresh profile preparation/journal required')
-    if probe.normalized(probe.snapshot(state.ReadBudget(io, stopped))) != probe.normalized(prepared['before']):
+    if native_state.normalized(native_state.snapshot(ReadBudget(io, stopped))) != native_state.normalized(prepared['before']):
         raise ProtocolError('Mouse changed since profile preparation')
     if catalog(io) != prepared['catalog_before']:
         raise ProtocolError('Macro catalog changed since profile preparation')
@@ -351,47 +398,19 @@ def apply(io, prepared, path, *, stopped=lambda: False):
     durable_json(path, document)
     ensure_recovery(path.with_name('profile-binding-recovery.json'), recovery(document, preview))
     try:
-        def send(command, phase):
-            if stopped(): raise InterruptedError('Native profile save cancelled')
-            state.guard(io, document['before'])
-            document['status'] = phase
-            durable_json(path, document)
-            io._exchange(command)
-        for asset in preview.uploads:
-            send(memory.allocate(asset.identifier, len(asset.data)), f'allocating-{asset.identifier}')
-            for raw, size, builder, name in ((asset.metadata, memory.NAME_CHUNK, memory.name_chunk, 'metadata'),
-                                             (asset.data, memory.CHUNK_SIZE, memory.memory_chunk, 'events')):
-                for offset in range(0, len(raw), size):
-                    send(builder(asset.identifier, offset, raw[offset:offset + size]),
-                         f'uploading-{asset.identifier}-{name}-{offset}')
-            verify_asset(io, asset)
+        upload(io, preview.uploads, document, path, stopped)
         wanted = set(prepared['catalog_before']['ids']) | {a.identifier for a in preview.assets}
         if set(catalog(io)['ids']) != wanted:
             raise ProtocolError('Unexpected catalog after profile assets upload')
-        if probe.normalized(probe.snapshot(state.ReadBudget(io, stopped))) != probe.normalized(prepared['before']):
+        if native_state.normalized(native_state.snapshot(ReadBudget(io, stopped))) != native_state.normalized(prepared['before']):
             raise ProtocolError('Asset upload changed protected state')
         if stopped(): raise InterruptedError('Native profile save cancelled')
         document['status'] = 'saving-profile-bindings'
         durable_json(path, document)
         Programmer(io, path.with_name('profile-bindings.json'), prepared['before']['serial'],
                    set(prepared['before']['controls'])).apply(preview.bindings)
-        for where, target in preview.bindings.items():
-            if io.read_binding(where.bank, where.control, where.layer) != target:
-                raise ProtocolError('Saved profile binding did not verify')
-            if io.read_binding(0, where.control, where.layer) != target:
-                raise ProtocolError('Active profile binding did not verify')
-        for asset in preview.assets: verify_asset(io, asset)
-        library.verify(io, prepared.get('library_before', []), stopped=stopped)
-        after = probe.snapshot(state.ReadBudget(io))
-        expected = deepcopy(prepared['before'])
-        for field in ('records', 'all_records'):
-            for entry in expected[field]:
-                where = Location(1 if entry['bank'] == 0 else entry['bank'], entry['control'], entry['layer'])
-                if where in preview.bindings:
-                    entry['raw'] = entry['raw'][:6] + preview.bindings[where].hex()
-        if probe.normalized(after) != probe.normalized(expected):
-            raise ProtocolError('Profile save changed unrelated protected state')
-        document.update(status='saved-readback-verified', saved_state=after,
+        document.update(status='saved-readback-verified',
+                        saved_state=verify_saved(io, prepared, preview, stopped),
                         transport_health=dict(getattr(io, 'reply_health', {})))
         durable_json(path, document)
         return document
@@ -405,34 +424,4 @@ def apply(io, prepared, path, *, stopped=lambda: False):
         document['transport_health'] = dict(getattr(io, 'reply_health', {}))
         try: durable_json(path, document)
         except (OSError, ProtocolError): pass  # Initial originals/recovery are already durable.
-        raise
-
-
-def undo(io, path, *, preserve_unrelated=False):
-    """Recover/undo a saved or interrupted profile from its durable originals."""
-    document = read_journal(path)
-    validate_recovery(document, path)
-    if type(preserve_unrelated) is not bool:
-        raise ProtocolError('Undo scope must be an explicit boolean')
-    # The binding child can finish before native asset cleanup. Keep the
-    # parent discoverable throughout, including a process exit during either.
-    document['status'] = 'recovery-required'
-    durable_json(path, document)
-    try:
-        if preserve_unrelated:
-            from .native_profile_undo import restore_affected
-            restore_affected(io, document, path)
-        else:
-            restore(io, document, path)
-        document['status'] = ('restored-readback-verified' if document['original_state_restored'] else
-                              'affected-bindings-restored')
-        document.pop('recovery_error', None)
-        document['transport_health'] = dict(getattr(io, 'reply_health', {}))
-        durable_json(path, document)
-        return document
-    except BaseException as error:
-        document.update(status='recovery-required', recovery_error=str(error))
-        document['transport_health'] = dict(getattr(io, 'reply_health', {}))
-        try: durable_json(path, document)
-        except (OSError, ProtocolError): pass
         raise

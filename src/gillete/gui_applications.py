@@ -1,10 +1,11 @@
 """Pick a running application without requiring compositor identifiers."""
 
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox,
-                              QHeaderView, QLabel, QLineEdit, QTableWidget, QTableWidgetItem, QVBoxLayout)
+                              QHeaderView, QLabel, QLineEdit, QTableWidgetItem, QVBoxLayout)
 
 from .gui_review import review_table, size_dialog
 from .profiles import Rule, literal_pattern
+from .gui_widgets import Table
 
 
 class ApplicationPicker(QDialog):
@@ -23,7 +24,7 @@ class ApplicationPicker(QDialog):
         self.search.setAccessibleName('Search running windows')
         self.search.setClearButtonEnabled(True)
         layout.addWidget(self.search)
-        self.table = QTableWidget(len(self.windows), 3)
+        self.table = Table(len(self.windows), 3)
         review_table(self.table, 'Running windows')
         self.table.setHorizontalHeaderLabels(['Application', 'Window title', 'Executable'])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -46,7 +47,7 @@ class ApplicationPicker(QDialog):
                             else 'No selectable application windows are open.')
         layout.insertWidget(2, self.empty)
         self.search.textChanged.connect(self.filter_windows)
-        self.table.cellDoubleClicked.connect(lambda *_: self.choose.click())
+        self.table.cellActivated.connect(lambda *_: self.choose.click())
         self.filter_windows('')
 
     def filter_windows(self, query):

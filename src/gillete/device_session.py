@@ -1,182 +1,67 @@
-"""One explicitly enabled mouse: input ownership, mode lease and cleanup."""
+"""One explicitly enabled mouse: takes over its input, runs until stopped, and puts everything back.
+
+The parts it runs: mouse_inputs (the kernel nodes), input_stream (reports in
+order), mode_watch (awake and in driver mode), profile_polling, battery and
+device_controls (writes). session_errors says what each failure means.
+"""
 
 import asyncio
-from dataclasses import dataclass
 import errno
-import fcntl
+import inspect as introspection
 import logging
-import os
-import struct
-import subprocess
-import threading
 import time
-from uuid import uuid4
+from typing import Any
 import weakref
 
-from evdev import InputDevice, ecodes
-
 from . import battery
-from .applications import launch_command, start_detached
-from .device_controls import Controls
+from .applications import Launcher
+from .control_trace import ControlTrace
 from .device_action_support import issues as device_action_issues
+from .device_controls import Controls
 from .driver_mode import ModeLease, recover_leases
 from .engine import Engine
-from .hardware import inspect, profile_slots, transport
-from .hid import TransportBusy, device_io
+from .hardware import inspect, transport
+from .hardware_extras import read_extras
 from .hypershift import availability
-from .keyboard_map import KeyboardLost
+from .input_stream import InputStream
+from .journaled_write import by_itself
+from .journals import new_journal, SERVICE
 from .macros import KeyLedger
-from .model import MODELS
-from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, UnexpectedInput
+from .mode_watch import ModeWatch
+from .mouse_inputs import MouseInputs
+from .mouse_snapshot import profile_slots
+from .power_reads import read_power
 from .profile_activation import reachable_profiles
+from .profile_polling import ProfilePolling
 from .profiles import PreparedConfig
-from .reports import SIDE_PLATES, decode, decode_wired, notification_kind, side_plate_notice
+from .protocol import Command, DeviceUnavailable, ProtocolError, RecoveryRequired, unanswered, unreachable_error
+from .reports import SIDE_PLATES, decode
 from .runtime import Router, UInputOutput
+from .session_errors import SessionInterrupted, SessionOutcome, already_saved, describe, ends_session
 from .stored_actions import from_snapshot, unresolved
+from .stored_native import required_ids, verify as verify_native_macros
+from .wired_backend import Backend
 
 
 # Never log window titles, classes or launch argv.
 logger = logging.getLogger(__name__)
 
-# Input after a pause this long is checked against the mouse's mode even if no
-# link-down/link-up notice arrived. Receiver link notices handle actual sleeps
-# and off/on cycles immediately, so active reading pauses under 5 minutes need
-# no radio mode checks.
-IDLE_GAP_SECONDS = 300
-# An awake mouse answers that check in tens of milliseconds. Input waits this
-# long for the answer, so the first press after a pause is still translated.
-WAKE_PROBE_SECONDS = .3
-# A mouse waking from sleep sends input at once, but its receiver can answer
-# "timeout" for several seconds after that. Until the mode is confirmed, the
-# pointer keeps moving and new presses are held back; the check backs off up to
-# WAKE_RETRY_MAX_SECONDS for WAKE_GRACE_SECONDS before giving up.
-WAKE_RETRY_SECONDS = .25
-WAKE_RETRY_MAX_SECONDS = 2.0
-WAKE_GRACE_SECONDS = 15
-# Receiver link-down notices cancel held controls and macros at once with no
-# radio traffic. Only probe when a hold or macro stays active with no fresh
-# mouse input for this long.
-HELD_CHECK_SECONDS = 15
 # Receivers whose stored-binding read can be reused when the same mouse
 # reconnects (the wired V3 always reads afresh).
 CACHED_PRODUCTS = (0xB4, 0xE8)
-# Flash-safe per-profile polling rate hysteresis:
-# - Stepping UP (e.g., 125 -> 1000 Hz entering a game) settles briefly to filter
-#   transient focus flashes.
-# - Stepping DOWN (e.g., 1000 -> 125 Hz leaving a game) waits longer so quick
-#   alt-tabs never write to the mouse.
-# - Minimum write spacing caps total writes even under rapid rule changes.
-POLLING_STEP_UP_SECONDS = 1.5
-POLLING_STEP_DOWN_SECONDS = 15.0
-POLLING_MIN_WRITE_INTERVAL_SECONDS = 10.0
 
-
-@dataclass(frozen=True)
-class LinkEvent:
-    """In-order link transition queued from interface-01 receiver notifications."""
-    kind: str
-
-
-class SessionInterrupted(ProtocolError):
-    """A known normal-mode restart or lost desktop monitor needs a new session."""
-
-
-def key_name(code):
-    name = ecodes.KEY.get(code) or ecodes.BTN.get(code) or str(code)
-    return name[0] if isinstance(name, (list, tuple)) else name
-
-
-class ButtonsHeld(SessionInterrupted):
-    """A button was down when the session started; grabbing it would strand the press."""
-
-
-class ModeReset(SessionInterrupted):
-    """The mouse answered in normal mode: it was switched off and on. It is awake, so reconnect at once."""
-
-
-def held_buttons_error(held):
-    # Lost input events can leave a key down in the kernel with nothing
-    # pressed; only a fresh device node clears that.
-    names = ', '.join(key_name(code) for code in sorted(held))
-    return ButtonsHeld('Release all mouse buttons before enabling software remapping (held: ' + names
-                       + '). If nothing is pressed, unplug and replug the mouse or its receiver.')
-
-
-def unreachable_error(error):
-    """The mouse did not answer: asleep, switched off, out of range or busy."""
-    return isinstance(error, DeviceUnavailable) or isinstance(error, DeviceStatusError) and error.status in (1, 4)
-
-
-def retryable_session_error(error):
-    """Whether the failure that ended a session is retried. The whole policy:
-
-    Retried after 5 s (the mouse stays requested):
-      DeviceUnavailable               unplugged, asleep or out of range
-      SessionInterrupted              mode lost, focus monitoring lost, the
-                                      emergency stop not confirmed bound
-      UnexpectedInput                 a report outside the expected protocol
-      DeviceStatusError 1 or 4        the mouse was busy
-      reason 'keymap'                 KeyboardLost, a TimeoutError, or a failed
-                                      hyprctl call while preparing or watching
-                                      the virtual keymap, with the desktop
-                                      session active (see retry_reason). The
-                                      4th within 2 minutes drops the mouse.
-    Permanent (the mouse is dropped):
-      identity mismatch               ProtocolError: another mouse answered
-      unverified recovery             any cleanup step whose outcome is not
-                                      verified (cleanup_error vetoes a retry)
-      configuration error             ConfigurationError from the profiles
-      any other error                 other ProtocolErrors, and keymap errors
-                                      outside the keymap phases
-    A seat-sensitive failure while the desktop session is inactive is paused,
-    not dropped (the daemon's seat check).
-
-    Classify the outer failure only. A recovery/identity error must not become
-    retryable merely because a transport timeout appears in its cause chain.
-    """
-    return (isinstance(error, (DeviceUnavailable, SessionInterrupted, UnexpectedInput))
-            or isinstance(error, DeviceStatusError) and error.status in (1, 4))
-
-
-# KeyboardMap.hyprctl's own error prefix: a compositor call that failed.
-KEYMAP_HYPRCTL = 'Virtual keyboard setup: '
-
-
-def keymap_failure(error):
-    """A keymap failure Hyprland causes by itself, as on a config reload."""
-    return (isinstance(error, (KeyboardLost, TimeoutError))
-            or type(error) is RuntimeError and str(error).startswith(KEYMAP_HYPRCTL))
-
-
-def retry_reason(error, *, keymap_phase=False, seat_active=False):
-    """'retry', 'keymap' (retried, counted by the daemon) or '' (permanent)."""
-    if retryable_session_error(error):
-        return 'retry'
-    if keymap_phase and seat_active and keymap_failure(error):
-        return 'keymap'
-    return ''
-
-
-def seat_sensitive_error(error):
-    """A failure the desktop session going inactive can cause by itself.
-
-    The compositor drops the virtual keyboard and the user loses access to the
-    device nodes. Only the daemon can tell whether that happened, so this does
-    not make the error retryable on its own.
-    """
-    return (isinstance(error, KeyboardLost)
-            or isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM))
+SKIPPED = 'Too many mouse commands at once; some were skipped'
 
 
 def recover_device_mode(device, state, skip=()):
     """Mode recovery for a mouse with no live session, over the transport a
     session would open (the wired V3 uses its journal-bound SessionHID)."""
-    if getattr(device, 'product_id', None) == 0xE7:
-        from .wired_backend import Backend
-        opener = Backend(state).transport
-    else:
-        opener = transport
+    opener = Backend(state).transport if device.product_id == 0xE7 else transport
     return recover_leases(state, device.product_id, lambda: opener(device), skip)
+
+
+class StopRequested(Exception):
+    """The session was asked to stop while it was still being set up."""
 
 
 class _UnboundOutput:
@@ -189,309 +74,235 @@ class _UnboundOutput:
         raise RuntimeError('Virtual output is not ready')
 
 
-class DeviceSession:
+class DeviceSession(SessionOutcome):
     def __init__(self, device, coordinator, state, pin_profile, *, trace_controls=False, hardware=None,
                  seat_active=None):
+        super().__init__(seat_active)
         self.device, self.coordinator = device, coordinator
-        if hardware is None and getattr(device, 'product_id', None) == 0xE7:
-            from .wired_backend import Backend
+        if hardware is None and device.product_id == 0xE7:
             hardware = Backend(state)
         self.hardware = hardware
         self.state, self.pin_profile = state, pin_profile
         self.stop_requested = asyncio.Event()
+        self.failure: Any = None
         self.ready = False
-        self.error = ''
-        self.retryable = True
-        self.retry_reason = ''
-        self.seat_sensitive = False
-        # The daemon's seat predicate. Without one, a keymap failure is never
-        # attributed to Hyprland, so it is not retried.
-        self.seat_active = seat_active
-        # The error the keymap preparation or watch phase raised, if any.
-        self.keymap_error = None
+        self.attached = False
         self.quiet_retry_error = ''
         self.action_error = ''
-        self.engine = None
-        self.snapshot = None
-        self.frames = asyncio.Queue(maxsize=4096)
+        self.launch_error = ''
+        # Filled in by the setup steps, in this order; None until then.
+        self.snapshot: Any = None
+        self.engine: Any = None
+        self.output: Any = None
+        self.io: Any = None
+        self.lease: Any = None
+        self.controls: Any = None
+        self.inputs = MouseInputs(device)
+        self.mode = ModeWatch(self)
+        self.stream = InputStream(self, hardware.decode if hardware else decode)
+        self.polling = ProfilePolling(self)
+        self.launcher = Launcher(weakly(self.launch_reported))
+        self.input_trace = ControlTrace() if trace_controls else None
         self.control_queue = asyncio.Queue(maxsize=32)
         self.io_lock = asyncio.Lock()
+        self.late_errors: list[BaseException] = []
         self.battery = battery.Battery()
         self.battery_activity = asyncio.Event()
-        self.held_activity = asyncio.Event()
-        self.keymap_wake = None
         self.cached_inspection = False
-        self.fds, self.evdev = {}, []
-        self.output = self.io = self.lease = None
-        self.failure = None
-        self.launch_waiters = set()
-        self.needs_mode_check = False
-        self.sleeping = False
-        self.side_plate = '12-button'
-        self.last_input_at = 0.0
         # The PreparedConfig the full preflight (device checks and native
         # macro verification) ran against, and the last one the device check
         # accepted. Attachment and publication compare them by identity.
         self.preflight = None
         self.checked = None
-        # The mode check after an input gap, while it runs; see resync_mode.
-        self.resync = None
-        self.controls = None
-        self.retry_pace = 'backoff'
-        # Set by the daemon: its per-model cache of the last full read
-        # (model -> (USB path, Snapshot)), the DPI to put back when the
-        # session starts, and where to report a DPI a mapped button set.
-        self.snapshot_cache = None
-        self.dpi_target = None
-        self.dpi_changed = None
-        self.polling_target = None
-        self.sensitivity_target = None
-        self.external_shifted = None
-        self.on_hold_changed = None
-        self.on_shift_toggled = None
-        self.on_profile_notified = None
-        self.on_battery_recorded = None
-        self.current_polling = None
-        self.last_polling_write_at = 0.0
-        self.polling_changed = asyncio.Event()
         # Profile switches this session's buttons admitted; the daemon owns them.
         self.pins = set()
-        from .control_trace import ControlTrace
-        self.input_trace = ControlTrace() if trace_controls else None
+        # Set by the daemon: its per-model cache of the last full read
+        # (model -> (USB path, Snapshot)), its keymap event, what to apply to
+        # this mouse, and where to report what happens on it.
+        self.snapshot_cache: Any = None
+        self.polling_writes: dict[str, float] = {}
+        self.verified_macros: set[int] = set()
+        self.keymap_wake = asyncio.Event()  # Its own: a notice both mice shared would be taken by one.
+        self.dpi_target: Any = None
+        self.polling_target: Any = None
+        self.sensitivity_target: Any = None
+        self.external_shifted: Any = None
+        self.shares_hypershift: Any = None  # Whether another mouse can switch this one's layer.
+        self.dpi_changed: Any = None
+        self.on_battery_recorded: Any = None
+        self.on_hold_changed: Any = None
+        self.on_shift_toggled: Any = None
 
-    def inspect_mouse(self):
-        """The mouse's stored bindings and settings, read in full only when needed.
+    # State the rest of the service reads.
+
+    @property
+    def sleeping(self) -> bool:
+        return self.mode.sleeping
+
+    @property
+    def waking(self) -> bool:
+        return self.mode.waking
+
+    @property
+    def side_plate(self) -> str | None:
+        return self.stream.side_plate
+
+    @property
+    def busy(self) -> bool:
+        """Now is not the time for an optional query."""
+        return self.io_lock.locked() or self.waking or self.sleeping or not self.control_queue.empty()
+
+    # Setup, in order. Every step may be the last: a stop is honored between them.
+
+    def go_on(self):
+        if self.stop_requested.is_set():
+            raise StopRequested
+
+    def cached_read(self):
+        """The daemon's last full read, if this is still the mouse it describes.
 
         A reconnect of the same receiver mouse (same USB path and serial, same
-        selected onboard slot) reuses the daemon's last read: a few queries
-        instead of one per stored binding. Its bindings can only change through
-        a mouse-memory operation, which needs this mouse disabled first; enable
-        clears the cache, as do a replug and a suspend.
+        selected onboard slot) needs a few queries instead of one per stored
+        binding. Its bindings can only change through a mouse-memory operation,
+        which memory_access refuses until this mouse is disabled; enable clears the cache, as do a
+        replug and a suspend.
         """
+        path, snapshot = self.snapshot_cache.get(self.device.model, (None, None))
+        if snapshot is None or path != self.device.usb_path:
+            return None
+        try:
+            with transport(self.device) as io:
+                io.require_normal_mode()
+                if (io.device_serial() == snapshot.serial and snapshot.bank == snapshot.active
+                        and profile_slots(io) == (snapshot.assigned, snapshot.active)):
+                    return snapshot
+        except Exception as error:
+            if unreachable_error(error):
+                raise  # Still asleep: keep the read for when it answers.
+            # Anything unexpected: read the mouse in full, which reports a real
+            # problem the way it always has.
+            logger.debug('%s: cached read not reused: %s', self.device.model, error)
+        return None
+
+    def inspect_mouse(self):
+        """The mouse's stored bindings and settings, read in full only when needed."""
         cache, model = self.snapshot_cache, self.device.model
-        if (cache is not None and self.hardware is None
-                and getattr(self.device, 'product_id', None) in CACHED_PRODUCTS):
-            cached = cache.get(model)
-            if cached is not None and cached[0] == getattr(self.device, 'usb_path', None):
-                snapshot = cached[1]
-                try:
-                    with transport(self.device) as io:
-                        io.require_normal_mode()
-                        if (io.device_serial() == snapshot.serial and snapshot.bank == snapshot.active
-                                and profile_slots(io) == (snapshot.assigned, snapshot.active)):
-                            self.cached_inspection = True
-                            return snapshot
-                except Exception as error:
-                    if unreachable_error(error):
-                        raise  # Still asleep: keep the read for when it answers.
-                    # Anything unexpected: read the mouse in full, which
-                    # reports a real problem the way it always has.
-                    logger.debug('%s: cached read not reused: %s', model, error)
+        cacheable = cache is not None and self.hardware is None
+        if cacheable and self.device.product_id in CACHED_PRODUCTS:
+            snapshot = self.cached_read()
+            if snapshot is not None:
+                self.cached_inspection = True
+                return snapshot
             cache.pop(model, None)
         snapshot = (self.hardware.inspect if self.hardware else inspect)(self.device)
-        # Only a fresh inspection can seed this session. The binding cache
-        # above can outlive a battery change, even on the same USB route.
-        raw = getattr(snapshot, 'metadata', {}).get('battery')
-        if raw:
-            try:
-                pct = battery.percentage(bytes.fromhex(raw))
-                self.battery.record(pct, time.monotonic())
-                if self.on_battery_recorded is not None:
-                    self.on_battery_recorded(pct)
-            except ValueError:
-                pass
-        if cache is not None and self.hardware is None:
-            cache[model] = (getattr(self.device, 'usb_path', None), snapshot)
+        # A stop may mean a suspend, after which another system may have changed the mouse.
+        if cacheable and not snapshot.unread and not self.stop_requested.is_set():
+            cache[model] = (self.device.usb_path, snapshot)
         return snapshot
 
     def open_transport(self):
         return (self.hardware.transport if self.hardware else transport)(self.device)
 
-    def current_input(self, generation):
-        return (self.engine is not None and generation == self.engine.generation
-                and self.coordinator.available and not self.coordinator.focus_pending
-                and self.coordinator.emergency_ready and not self.stop_requested.is_set())
-
-    def macro_failed(self, owner, error):
-        """A macro or turbo job raised: show it in status and log it."""
-        self.action_error = 'Macro failed: ' + (str(error) or type(error).__name__)
-        logger.error('%s: macro on %s failed', self.device.model, owner.rsplit(':', 1)[-1],
-                     exc_info=(type(error), error, error.__traceback__))
-
-    def cleanup_error(self, label, error, *, allow_retry=False):
-        had_error = bool(self.error)
-        self.error = f'{self.error} {label}: {str(error) or type(error).__name__}'.strip()
-        seat_active = self.seat_active is not None and self.seat_active()
-        reason = retry_reason(error, keymap_phase=error is self.keymap_error, seat_active=seat_active) if allow_retry else ''
-        if reason:
-            if not self.retryable:
-                self.retry_reason = ''
-            elif reason == 'keymap' and not self.retry_reason:
-                self.retry_reason = 'keymap'
-        else:
-            self.retryable = False
-            self.retry_reason = ''
-        if allow_retry and seat_sensitive_error(error):
-            self.seat_sensitive = True if not had_error else self.seat_sensitive
-        else:
-            self.seat_sensitive = self.seat_sensitive and allow_retry and retryable_session_error(error)
-
-    async def hardware_call(self, fn, *args, generation=None):
-        async with self.io_lock:
-            # A button command may have waited behind a mode/readback query.
-            # Recheck after acquiring the hardware lock, before admitting a SET.
-            if generation is not None and not self.current_input(generation):
-                return
-            # Cancellation must not leave a worker touching a closed HID fd.
-            task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    async def read_mouse(self):
+        # Recovering a leftover lease first never leaves the mouse in
+        # driver mode with no session while a button is held.
+        await self.hardware_call(recover_leases, self.state, self.device.product_id, self.open_transport)
+        await self.hardware_call(self.inputs.check_released)
+        self.snapshot = await self.hardware_call(self.inspect_mouse)
+        # A cached read is as old as the last full one; the charge and the rate may have changed since.
+        self.polling.seed(None if self.cached_inspection else self.snapshot)
+        if not self.cached_inspection and (raw := self.snapshot.metadata.get('battery')):
             try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+                self.record_battery(battery.percentage(bytes.fromhex(raw)))
+            except ValueError:
+                logger.debug('%s: the inspection held no usable battery reading', self.device.model)
 
-    def fail(self, error):
-        self.stop_requested.set()
-        if self.failure is not None and not self.failure.done():
-            self.failure.set_result(error)
+    def build_engine(self):
+        stored, _ = from_snapshot(self.snapshot)
+        profile = self.coordinator.config.select(self.device.model, self.coordinator.window)
+        # The engine has a placeholder output until preflight passes.
+        self.engine = engine = Engine(
+            self.device.model, profile, KeyLedger(_UnboundOutput()), stored=stored, launch=self.launcher.request,
+            dpi=lambda target: self.enqueue('dpi', target),
+            device_action=lambda target: self.enqueue('native', target),
+            select_profile=lambda target: self.enqueue('profile', target),
+            input_boundary=self.stream.capture_pending,
+            profile_sensitivity=self.sensitivity_target, external_shifted=self.external_shifted)
+        engine.macros.on_error = self.macro_failed
+        engine.on_hold_changed = self.on_hold_changed
+        engine.on_profile_changed = self.notify_polling_change
+        engine.on_shift_toggled = self.on_shift_toggled
+        engine.on_held_activity = self.mode.held_activity.set
+        self.preflight = self.coordinator.prepared
+        self.validate_profiles(self.preflight)
+        if not self.coordinator.available:
+            raise SessionInterrupted('Hyprland focus monitoring is unavailable')
 
-    def read_ready(self, fd, *, limit=128):
-        if self.stop_requested.is_set():
-            return False
+    def open_output(self):  # Worker thread. Kept at once, so that clean_up closes it even after a cancel.
+        self.output = UInputOutput(f'{self.device.product_id:04x}', signature=self.coordinator.signature)
+
+    async def prepare_output(self):
+        # evdev sleeps while udev sets up the new node, which would freeze the other mouse here.
+        await self.hardware_call(self.open_output)
+        self.engine.ledger.output = self.output
         try:
-            for _ in range(limit):
-                with device_io():
-                    raw = os.read(fd, 4096)
-                if not raw:
-                    raise DeviceUnavailable('Mouse input disconnected')
-                decoder = self.hardware.decode if self.hardware else decode
-                interface = self.fds[fd]
-                if decoder in (decode, decode_wired):
-                    frame = decoder(self.device.model, interface, raw, side_plate=self.side_plate)
-                else:
-                    frame = decoder(self.device.model, interface, raw)
-                engine = self.engine
-                if frame is not None:
-                    assert engine is not None
-                    self.frames.put_nowait((time.monotonic(), engine.generation, frame))
-                else:
-                    if self.device.model == MODELS[1]:
-                        plate = side_plate_notice(interface, raw)
-                        if plate is not None:
-                            if self.side_plate != plate:
-                                logger.info('%s: detected side plate %s', self.device.model, plate)
-                            self.side_plate = plate
-                    notice = notification_kind(interface, raw)
-                    if notice == 'link_down':
-                        was_sleeping = self.sleeping
-                        self.sleeping = True
-                        self.needs_mode_check = True
-                        self.cancel_resync()
-                        if not was_sleeping:
-                            logger.info('%s: mouse asleep; session parked', self.device.model)
-                        assert engine is not None
-                        self.frames.put_nowait((time.monotonic(), engine.generation, LinkEvent('down')))
-                    elif notice == 'link_up':
-                        if self.sleeping:
-                            logger.debug('%s: mouse radio link up', self.device.model)
-                        self.sleeping = False
-                        self.needs_mode_check = True
-                    elif notice is None:
-                        self.needs_mode_check = True
-        except BlockingIOError:
-            return True
-        except asyncio.QueueFull:
-            self.fail(ProtocolError('Mouse input queue overflowed; remapping stopped'))
+            await self.output.prepare_keyboard()
         except Exception as error:
-            self.fail(error)
-        return False
+            self.keymap_error = error
+            raise
 
-    def capture_pending(self):
-        """Fence reports already queued in hidraw at a cancellation boundary.
+    async def take_over(self):
+        """From here on the mouse is in driver mode and its own input is grabbed."""
+        self.io = await self.hardware_call(self.open_transport)
+        await self.hardware_call(self.io.__enter__)
+        if await self.hardware_call(self.io.device_serial) != self.snapshot.serial:
+            raise ProtocolError('Mouse identity changed after inspection')
+        await self.verify_required_macros(self.preflight)
+        self.go_on()
+        await self.hardware_call(self.inputs.open)
+        self.lease = ModeLease(self.io, new_journal(self.state, 'driver-mode'), owner=SERVICE)
+        try:
+            await self.hardware_call(self.lease.enter)
+        except OSError as error:
+            if error.errno in (errno.ENOSPC, errno.EDQUOT) and not self.lease.owed:
+                raise SessionInterrupted('The disk is full. Without room for its recovery journal, '
+                                         'the mouse is not taken over') from error
+            raise
+        self.go_on()
+        self.controls = Controls(self.io, self.snapshot, self.state)
+        await self.restore_dpi()
 
-        Bounded reads avoid starving the desktop. If a buffer cannot be drained,
-        restart this session rather than accepting uncertain presses after a stop.
-        Ordinary reader callbacks may continue draining on the next loop tick.
-        """
-        if self.stop_requested.is_set():
-            return
-        for fd in self.fds:
-            if not self.read_ready(fd):
-                if not self.stop_requested.is_set():
-                    self.fail(SessionInterrupted('Could not drain mouse input at the cancellation boundary'))
-                break
+    async def confirm_stop(self):
+        if self.coordinator.confirm_emergency is not None:
+            await self.coordinator.confirm_emergency()
 
-    async def enqueue(self, kind, target):
-        engine = self.engine
-        if engine is None:
+    async def admit_input(self):
+        await self.attach()
+        # The real input-admission boundary: a Hyprland reload during the
+        # setup above clears every bind, so the stop chord is confirmed
+        # (and reinstalled if needed) before any press can be read.
+        await self.confirm_stop()
+        if self.failure.done():
+            raise self.failure.result()
+        self.go_on()
+        for fd in self.inputs.fds:
+            asyncio.get_running_loop().add_reader(fd, self.stream.read, fd)
+        await self.read_side_plate()
+        self.ready = True
+
+    async def read_side_plate(self):
+        """The V3's fitted plate; later changes arrive as notices."""
+        if self.device.product_id != 0xE8:
             return
         try:
-            self.control_queue.put_nowait((engine.generation, kind, target))
-        except asyncio.QueueFull:
-            # A fast wheel mapped to DPI or a profile outpaces the USB settings
-            # transactions. Skip the excess commands; the session stays up.
-            self.action_error = 'Too many mouse commands at once; some were skipped'
-
-    async def launch(self, action):
-        label = action.desktop_id or action.argv[0]
-        try:
-            process = await asyncio.to_thread(lambda: start_detached(launch_command(action)))
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            self.action_error = f'Cannot launch {label}: {error}'
+            raw = await self.hardware_call(self.io._exchange, Command(0, 0xB9, bytes(1)))
+        except (OSError, ProtocolError) as error:
+            if unanswered(error):
+                raise  # Not "no plate reading here": it is asked again with the next check or session.
+            logger.debug('%s: side plate not read: %s', self.device.model, error)
             return
-        self.action_error = ''
-        loop = asyncio.get_running_loop()
-        waiter = loop.create_future()
-        owner_ref = weakref.ref(self)
-
-        def finished(status):
-            waiter.set_result(status)
-            session = owner_ref()
-            if status and session is not None:
-                session.action_error = f'{label} exited with status {status}'
-
-        def reap():
-            status = process.wait()
-            try:
-                loop.call_soon_threadsafe(finished, status)
-            except RuntimeError:
-                pass  # The daemon's loop closed first; the program outlived it.
-
-        # Reaped off the event loop: the program may run for as long as the
-        # desktop session does, and the daemon never waits for it to end.
-        threading.Thread(target=reap, name='launch reaper', daemon=True).start()
-        self.launch_waiters.add(waiter)
-        waiter.add_done_callback(self.launch_waiters.discard)
-
-    def validate_profiles(self, config):
-        """Device-dependent checks; a PreparedConfig is not validated again."""
-        if self.engine is None:
-            return
-        profiles = reachable_profiles(config, self.device.model, self.engine.stored)
-        issues = []
-        for profile in profiles:
-            missing = unresolved(profile, self.device.model, self.engine.stored)
-            issues.extend(f"{profile.name}: {c} ({'HyperShift' if s else 'normal'})" for c, s in missing)
-        if issues:
-            raise ProtocolError('Stored firmware actions need explicit software mappings: ' + '; '.join(issues))
-        for profile in profiles:
-            issues.extend(f'{profile.name}: {issue}'
-                          for issue in availability(profile, self.device.model, self.engine.stored).issues)
-        if issues:
-            raise ProtocolError('Button or HyperShift configuration needs attention: ' + '; '.join(issues))
-        for profile in profiles:
-            issues.extend(f'{profile.name}: {issue}' for issue in
-                          device_action_issues(profile, self.device.model, self.engine.stored, self.snapshot))
-        if issues:
-            raise ProtocolError('Device-action configuration needs attention: ' + '; '.join(issues))
-        if isinstance(config, PreparedConfig):
-            self.checked = config
-
-    async def verify_required_macros(self, prepared):
-        from .stored_native import required_ids, verify as verify_native_macros
-        assert self.engine is not None
-        required = required_ids(self.snapshot, reachable_profiles(prepared, self.device.model, self.engine.stored))
-        await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+        if len(raw) == 1 and raw[0] in SIDE_PLATES:
+            self.stream.side_plate = SIDE_PLATES[raw[0]]
 
     async def attach(self):
         """Attach under the publication lock, after a preflight against the current configuration."""
@@ -504,636 +315,367 @@ class DeviceSession:
                 await self.verify_required_macros(prepared)
                 self.preflight = prepared
             await self.coordinator.attach(self.device.identity, self.engine)
+            self.attached = True
 
-    def recover_previous_mode(self):
-        recover_leases(self.state, self.device.product_id, self.open_transport)
+    def validate_profiles(self, config):
+        """Device-dependent checks; a PreparedConfig is not validated again."""
+        if self.engine is None:
+            return
+        model, stored = self.device.model, self.engine.stored
+        profiles = reachable_profiles(config, model, stored)
+        shared = self.shares_hypershift is not None and self.shares_hypershift()
 
-    def open_inputs(self):
-        for node in self.device.interfaces:
-            if node['kind'] == 'input':
-                with device_io():
-                    source = InputDevice(node['path'])
-                self.evdev.append(source)
-                if source.info.vendor != 0x1532 or source.info.product != self.device.product_id:
-                    raise ProtocolError('Input identity changed')
-                with device_io():
-                    held = source.active_keys()
-                if held:
-                    raise held_buttons_error(held)
+        def missing(profile):
+            return [f"{control} ({'HyperShift' if shifted else 'Standard'})"
+                    for control, shifted in unresolved(profile, model, stored)]
+        for problem, check in (
+                ('Stored firmware actions need explicit software mappings: ', missing),
+                ('Button or HyperShift configuration needs attention: ',
+                 lambda profile: availability(profile, model, stored, shared=shared).issues),
+                ('Device-action configuration needs attention: ',
+                 lambda profile: device_action_issues(profile, model, stored, self.snapshot))):
+            issues = [f'{profile.name}: {issue}' for profile in profiles for issue in check(profile)]
+            if issues and self.snapshot is not None and self.snapshot.unread:
+                # What looks missing may be there: the next session reads it again.
+                raise SessionInterrupted(f'Something the profiles need could not be read from the mouse: {self.snapshot.unread}')
+            if issues:
+                raise ProtocolError(problem + '; '.join(issues))
+        if isinstance(config, PreparedConfig):
+            self.checked = config
+
+    def needs_other_mouse(self):
+        """A profile in use whose HyperShift layer only a trigger on another mouse switches, or None."""
+        if self.engine is None:
+            return None
+        model, stored = self.device.model, self.engine.stored
+        return next((profile for profile in reachable_profiles(self.coordinator.prepared, model, stored)
+                     if availability(profile, model, stored).issues), None)
+
+    async def verify_required_macros(self, prepared):
+        """The stored macros these profiles play, unless checked before. A mouse gives them only in normal mode."""
+        required = required_ids(self.snapshot, reachable_profiles(prepared, self.device.model, self.engine.stored))
+        required -= self.verified_macros
+        if required and self.lease is not None:
+            raise SessionInterrupted('The profiles changed while the mouse was being taken over; reconnecting')
+        await self.hardware_call(verify_native_macros, self.io, self.snapshot, required)
+        self.verified_macros |= required
+
+    # Running.
+
+    async def hardware_call(self, fn, *args, generation=None):
+        """Run one blocking operation on the mouse in a worker thread; only one runs at a time.
+
+        A cancellation waits for the operation, however often it is repeated: a
+        worker left behind could still write to a mouse that was already given
+        back. It then always ends in CancelledError, so a loop that reports a
+        failed command and carries on cannot miss that it has to stop.
+        """
+        async with self.io_lock:
+            # A button command may have waited behind a mode/readback query.
+            # Recheck after acquiring the hardware lock, before admitting a SET.
+            if generation is not None and not self.current_input(generation):
+                return
+            worker = asyncio.create_task(asyncio.to_thread(fn, *args))
+            cancelled = None
+            while not worker.done():
                 try:
-                    with device_io():
-                        source.grab()
-                except OSError as error:
-                    if error.errno == errno.EBUSY:
-                        raise ProtocolError('Another application owns a mouse interface; suspend its remapping first') from error
-                    raise
-            elif node['kind'] == 'hidraw' and node['number'] in ('00', '01', '02'):
-                with device_io():
-                    fd = os.open(node['path'], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
-                self.fds[fd] = node['number']
-                info = bytearray(8)
-                with device_io():
-                    fcntl.ioctl(fd, 0x80084803, info, True)
-                if struct.unpack('IHH', info) != (3, 0x1532, self.device.product_id):
-                    raise ProtocolError('Raw input identity changed')
-        if len(self.fds) > 3 or len(set(self.fds.values())) != len(self.fds):
-            raise ProtocolError('Mouse input interfaces are ambiguous')
-        if set(self.fds.values()) != {'00', '01', '02'} or not self.evdev:
-            raise DeviceUnavailable('Mouse input interfaces are incomplete; waiting for enumeration')
+                    await asyncio.wait((worker,))
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            if cancelled is not None:
+                self.unclaimed(worker.exception())
+                raise cancelled
+            return worker.result()
 
-    def check_released(self):
-        """Before any radio exchange: a held button fails the start at once.
+    def unclaimed(self, error):
+        """What an operation raised after its caller was cancelled, so nobody else reports it."""
+        if error is None:
+            return
+        if self.stop_requested.is_set() and ends_session(error):
+            self.late_errors.append(error)  # For clean_up.
+        elif isinstance(error, RecoveryRequired):
+            self.fail(error)
+        else:  # A refused command, say. It takes nothing away from the next session.
+            logger.info('%s: a cancelled operation failed: %s', self.device.model, describe(error))
 
-        open_inputs checks again at the grab. Checking first keeps a retry that
-        waits for a release from re-reading the mouse and reinstalling the
-        virtual keyboard each time.
+    def fail(self, error):
+        """End the session. The first failure is reported; a later one counts only if a journal is still owed."""
+        if self.stop_requested.is_set() and isinstance(error, RecoveryRequired):
+            self.late_errors.append(error)  # For clean_up.
+        self.stop_requested.set()
+        if self.failure is not None and not self.failure.done():
+            self.failure.set_result(error)
+
+    def current_input(self, generation):
+        return (self.engine is not None and generation == self.engine.generation
+                and self.coordinator.available and not self.coordinator.focus_pending
+                and self.coordinator.emergency_ready and not self.stop_requested.is_set())
+
+    def macro_failed(self, owner, error):
+        """A macro or turbo job raised: show it in status and log it."""
+        self.action_error = 'Macro failed: ' + describe(error)
+        logger.error('%s: macro on %s failed', self.device.model, owner.rsplit(':', 1)[-1],
+                     exc_info=(type(error), error, error.__traceback__))
+
+    def launch_reported(self, problem):
+        """A program that started ('') clears what an earlier one reported, and nothing else."""
+        if problem or self.action_error == self.launch_error:
+            self.action_error = self.launch_error = problem
+
+    def record_battery(self, percent):
+        self.battery.record(percent, time.monotonic())
+        if percent is not None and self.on_battery_recorded is not None:
+            self.on_battery_recorded(percent)
+
+    def mouse_used(self, *, woke):
+        """Translated input arrived from an awake mouse in driver mode."""
+        self.battery_activity.set()
+        if woke:
+            self.polling.changed.set()
+
+    def mode_confirmed(self):
+        """The mouse answered in driver mode after a sleep or a long pause."""
+        self.polling.changed.set()
+        self.keymap_wake.set()
+
+    def resumable(self):
+        """Whether driver mode may be taken again without a new session.
+
+        Only for the receiver mice whose stored-binding read a reconnect would
+        reuse as well; anything else gets the full setup.
         """
-        for node in getattr(self.device, 'interfaces', None) or ():
-            if node['kind'] != 'input':
-                continue
-            with device_io():
-                source = InputDevice(node['path'])
-            try:
-                with device_io():
-                    held = source.active_keys()
-            finally:
-                source.close()
-            if held:
-                raise held_buttons_error(held)
+        return (self.hardware is None and self.lease is not None and not self.stop_requested.is_set()
+                and self.device.product_id in CACHED_PRODUCTS)
 
-    async def verify_mode(self):
-        assert self.io is not None
-        mode = await self.hardware_call(self.io.execute, Command(0, 0x84, bytes(2)))
-        if mode == b'\0\0':
-            raise ModeReset('Mouse returned to normal mode or restarted; reconnecting')
-        if mode != b'\3\0':
-            raise ProtocolError('Unexpected mouse mode; recovery requires attention')
+    def notify_polling_change(self, _profile_id=None):
+        """The active profile, or the rate chosen for it, changed."""
+        self.polling.changed.set()
 
-    async def resync_mode(self):
-        """Confirm driver mode after a sleep or long gap, waiting out a waking mouse.
+    async def enqueue(self, kind, target):
+        """A mapped button asks for something slow: done in order, off the input path."""
+        try:
+            self.control_queue.put_nowait((self.engine.generation, kind, target))
+        except asyncio.QueueFull:
+            # A fast wheel mapped to DPI or a profile outpaces the USB settings
+            # transactions. Skip the excess commands; the session stays up.
+            self.action_error = SKIPPED
 
-        Unreachable, busy and timeout replies are retried with progressive
-        backoff for up to WAKE_GRACE_SECONDS. Normal mode (the mouse was
-        switched off and on) and any other error end the session as before.
-        """
-        deadline = time.monotonic() + WAKE_GRACE_SECONDS
-        attempts = 0
+    async def process_controls(self):
         while True:
-            if self.sleeping:
-                return
-            attempts += 1
-            try:
-                await self.verify_mode()
-            except Exception as error:
-                if self.sleeping:
-                    return
-                if not unreachable_error(error) or time.monotonic() >= deadline:
-                    raise
-            else:
-                if attempts > 1:
-                    logger.info('%s: mouse answered again after waking (%d checks)', self.device.model, attempts)
-                if self.polling_target is not None:
-                    self.polling_changed.set()
-                if self.keymap_wake is not None:
-                    self.keymap_wake.set()
-                return
-            retry_delay = min(WAKE_RETRY_MAX_SECONDS, WAKE_RETRY_SECONDS * 2 ** min(attempts - 1, 3))
-            await asyncio.sleep(retry_delay)
-
-    def start_resync(self):
-        self.resync = task = asyncio.create_task(self.resync_mode())
-
-        def finished(task):
-            if not task.cancelled() and task.exception() is not None:
-                self.fail(task.exception())
-        task.add_done_callback(finished)
-
-    def cancel_resync(self):
-        if self.resync is not None and not self.resync.done():
-            self.resync.cancel()
-
-    @property
-    def waking(self):
-        return self.resync is not None and not self.resync.done()
-
-    def finish_resync(self):
-        if self.resync is not None and self.resync.done():
-            resync, self.resync = self.resync, None
-            if not resync.cancelled():
-                resync.result()
-
-    async def process_frames(self, router):
-        previous = time.monotonic()
-        self.last_input_at = previous
-        while not self.stop_requested.is_set():
-            timestamp, generation, item = await self.frames.get()
-            if self.stop_requested.is_set():
-                return
-            if isinstance(item, LinkEvent):
-                if item.kind == 'down':
-                    self.sleeping = True
-                    self.needs_mode_check = True
-                    self.cancel_resync()
-                    async with self.coordinator.lock:
-                        if self.stop_requested.is_set():
-                            return
-                        engine = self.engine
-                        if router.held or (engine is not None and (engine.pressed or engine.macros.jobs or engine.shift_latched)):
-                            router.groups.clear()
-                            if router.trace is not None:
-                                router.trace.held = frozenset()
-                            if engine is not None:
-                                await engine.cancel(preserve_pointer=False)
-                continue
-            frame = item
-            # A slow probe can finish while no reports arrive. Its result
-            # belongs to the previous wake, even if this is the very next frame.
-            self.finish_resync()
-            if not frame.active:
-                # All-zero release frames (including the receiver's link-drop
-                # release) release held controls but never wake a sleeping
-                # mouse or trigger mode/battery radio exchanges.
-                had_held = bool(router.held)
-                async with self.coordinator.lock:
-                    if self.stop_requested.is_set():
-                        return
-                    if not self.coordinator.available:
-                        raise SessionInterrupted('Hyprland focus monitoring is unavailable; reconnecting')
-                    await router.feed(frame, activate=False)
-                if had_held:
-                    previous = timestamp
-                    self.last_input_at = timestamp
-                continue
-            was_sleeping = self.sleeping
-            if self.sleeping:
-                logger.debug('%s: mouse awake', self.device.model)
-                self.sleeping = False
-            if self.resync is None and (timestamp - previous > IDLE_GAP_SECONDS or self.needs_mode_check):
-                self.needs_mode_check = False
-                self.start_resync()
-                resync = self.resync
-                if resync is not None:
-                    await asyncio.wait((resync,), timeout=WAKE_PROBE_SECONDS)
-                self.finish_resync()
-            previous = timestamp
-            self.last_input_at = timestamp
-            async with self.coordinator.lock:
-                if self.stop_requested.is_set():
-                    return
-                if not self.coordinator.available:
-                    raise SessionInterrupted('Hyprland focus monitoring is unavailable; reconnecting')
-                # Releases and pointer motion still pass; new presses wait for
-                # focus details, for the emergency stop to be confirmed bound
-                # and for a waking mouse to confirm its mode.
-                engine = self.engine
-                await router.feed(frame, activate=(self.resync is None
-                                                   and not self.sleeping
-                                                   and not self.coordinator.focus_pending
-                                                   and self.coordinator.emergency_ready
-                                                   and (engine is None or generation == engine.generation)))
-            if self.resync is None and not self.sleeping:
-                self.battery_activity.set()
-                if was_sleeping and self.polling_target is not None:
-                    self.polling_changed.set()
-
-    async def process_controls(self, controls):
-        while True:
-            item = await self.control_queue.get()
-            if item is None:
-                return
-            generation, kind, target = item
+            generation, kind, target = await self.control_queue.get()
             if not self.current_input(generation):
                 continue
             if kind == 'profile':
+                if len(self.pins) >= self.control_queue.maxsize:
+                    self.action_error = SKIPPED  # Each one is a file save; see enqueue.
+                    continue
                 admitted = await self.pin_profile(self.device.model, target)
                 if isinstance(admitted, asyncio.Future):
                     self.pins.add(admitted)
                     admitted.add_done_callback(self.pins.discard)
-            else:
-                try:
-                    result = await self.hardware_call(controls.dpi if kind == 'dpi' else controls.native, target,
-                                                      generation=generation)
-                except Exception as error:
-                    if (retryable_session_error(error)
-                            or str(error).startswith(('Setting recovery required', 'Settings recovery required',
-                                                      'Power settings recovery required', 'Scroll/sensor recovery required'))):
-                        raise
-                    self.action_error = 'Mouse command failed: ' + (str(error) or type(error).__name__)
-                    logger.warning('%s: %s(%s) failed: %s', self.device.model, kind, target, error)
-                    continue
-                if kind == 'dpi' and result is not None and self.dpi_changed is not None:
-                    self.dpi_changed(tuple(result))
-
-    async def watch_keymap(self):
-        try:
-            assert self.output is not None
-            watch = self.output.keymap.watch
-            if self.keymap_wake is not None:
-                try:
-                    await watch(wake=self.keymap_wake, sleeping=lambda: self.sleeping)
-                    return
-                except TypeError:
-                    pass  # Custom test stub with zero-arg watch().
-            await watch()
-        except Exception as error:
-            self.keymap_error = error
-            raise
-
-    async def watch_held_input(self):
-        # Link-down notices cancel held controls and macros at once with no
-        # radio traffic. Only run the 15 s check while a hold or macro is active;
-        # idle sessions sleep on held_activity with zero periodic wakeups.
-        engine = self.engine
-        assert engine is not None
-        while not self.stop_requested.is_set():
-            if not (engine.pressed or engine.macros.jobs):
-                self.held_activity.clear()
-                await self.held_activity.wait()
-                if self.stop_requested.is_set():
-                    return
-            await asyncio.sleep(HELD_CHECK_SECONDS)
-            if (not self.sleeping and not self.waking
-                    and (engine.pressed or engine.macros.jobs)
-                    and time.monotonic() - self.last_input_at >= HELD_CHECK_SECONDS):
-                await self.verify_mode()
-
-    async def watch_battery(self):
-        # A cached reconnect or a cable session has no fresh inspection
-        # reading. The mouse just answered the mode check, so ask once now.
-        # Thereafter a timer alone never sends a packet over the radio.
-        # A fresh receiver inspection already tried, even if it failed.
-        wired = self.device.product_id == 0xE7
-        delay = 0 if wired or self.cached_inspection else battery.refresh_interval(self.battery.percent, wired=wired)
-        miss_streak = 0
-        while True:
-            if delay:
-                await asyncio.sleep(delay)
-                if not wired:
-                    self.battery_activity.clear()
-                    await self.battery_activity.wait()
-            if self.stop_requested.is_set():
-                return
-            if self.io_lock.locked() or self.waking or self.sleeping or not self.control_queue.empty():
-                delay = 1
                 continue
-            percent = await self.hardware_call(battery.read_percent, self.io)
-            self.battery.record(percent, time.monotonic())
-            if percent is not None:
-                miss_streak = 0
-                if self.on_battery_recorded is not None:
-                    self.on_battery_recorded(percent)
-                delay = battery.refresh_interval(self.battery.percent, wired=wired)
-            else:
-                miss_streak += 1
-                base = battery.refresh_interval(self.battery.percent, wired=wired)
-                delay = min(base, 60 if miss_streak == 1 else 300 if miss_streak == 2 else base)
+            command = self.controls.dpi if kind == 'dpi' else self.controls.native
+            try:
+                result = await self.hardware_call(by_itself, command, target, generation=generation)
+            except Exception as error:
+                if ends_session(error):
+                    raise
+                self.action_error = 'Mouse command failed: ' + describe(error)
+                logger.warning('%s: %s(%s) failed: %s', self.device.model, kind, target, error)
+                continue
+            if kind == 'dpi' and result is not None and self.dpi_changed is not None:
+                self.dpi_changed(tuple(result))
 
-    async def restore_dpi(self, controls):
+    async def restore_dpi(self):
         """Put back the DPI Gillete last set (see the daemon's device preferences).
 
         While no session owns the mouse, its own DPI buttons change the DPI
         stored on it. A failed write that was rolled back is reported and the
-        session carries on; an unreachable mouse or an unrecovered write ends it.
+        session carries on; a mouse that goes away ends it, and the next one tries
+        again. A mouse that answers but has the wrong DPI is given up.
         """
-        target = self.dpi_target() if self.dpi_target is not None else None
-        if target is None:
-            return
+        if self.dpi_target is None or self.dpi_target() is None or self.device.product_id == 0xE7:
+            return  # On the cable the DPI cannot be written yet.
+
+        def put_back():
+            # Asked for only now: a DPI chosen while this waited for its turn is the one to keep.
+            target = self.dpi_target()
+            return target if target is not None and by_itself(self.controls.set_dpi, target) else None
+
         try:
-            if await self.hardware_call(controls.set_dpi, target):
-                logger.info('%s: DPI set back to %d x %d', self.device.model, *target)
+            restored = await self.hardware_call(put_back)
+            if restored is not None:
+                logger.info('%s: DPI set back to %d x %d', self.device.model, *restored)
         except Exception as error:
-            if retryable_session_error(error) or str(error).startswith('Setting recovery required') \
-                    or str(error).startswith('Settings recovery required'):
+            if ends_session(error):
                 raise
-            self.action_error = 'Could not put the saved DPI back: ' + (str(error) or type(error).__name__)
+            self.action_error = 'Could not put the saved DPI back: ' + describe(error)
             logger.warning('%s: could not put the saved DPI back: %s', self.device.model, error)
 
-    async def read_settings(self):
-        """Live DPI, stage table and polling rate of a running session."""
+    async def watch_keymap(self):
+        try:
+            await self.output.keymap.watch(self.keymap_wake, lambda: self.sleeping)
+        except Exception as error:
+            self.keymap_error = error
+            raise
+
+    def workers(self):
+        """What runs while the mouse is taken over. The first to end, or fail, ends the session."""
+        jobs = [self.stream.process(Router(self.engine, trace=self.input_trace)), self.process_controls(),
+                self.mode.watch_held(self.engine), battery.watch(self, self.battery_activity),
+                self.watch_keymap(), self.stop_requested.wait()]
+        if self.device.product_id != 0xE7:
+            jobs.append(self.polling.watch(self.controls))
+        return jobs
+
+    # Settings of the running mouse, for the editor and the command line.
+
+    async def settings_call(self, fn, *args):
         if not self.ready or self.controls is None:
             raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        return await self.hardware_call(self.controls.read_settings)
-
-    def notify_polling_change(self, profile_id=None):
-        self.polling_changed.set()
-        if self.ready and profile_id is not None and self.on_profile_notified is not None:
-            self.on_profile_notified(profile_id)
-
-    def seed_current_polling(self):
-        raw = getattr(self.snapshot, 'settings', {}).get('polling')
-        if not raw:
-            return
-        from .settings import decode_polling
         try:
-            self.current_polling = decode_polling(bytes.fromhex(raw), self.device.product_id)
-        except (ValueError, ProtocolError):
-            self.current_polling = None
+            return await self.hardware_call(fn, *args)
+        except RecoveryRequired as error:
+            self.fail(error)  # As after a button: nothing is written on top of a journal that is still owed.
+            raise
 
-    async def watch_profile_polling(self, controls):
-        """Apply opt-in per-profile polling rate with asymmetric anti-alt-tab debounce."""
-        if self.device.product_id == 0xE7:
-            return
-        self.polling_changed.set()
-        pending_target = None
-        pending_deadline = 0.0
-        while not self.stop_requested.is_set():
-            if pending_target is None:
-                await self.polling_changed.wait()
-            if self.stop_requested.is_set():
-                return
-            self.polling_changed.clear()
-            if self.polling_target is None or self.engine is None or not self.ready:
-                pending_target = None
-                continue
-            if self.sleeping or self.waking:
-                pending_target = None
-                continue
-            target = self.polling_target(self.engine.profile.id)
-            if target is None or target == self.current_polling:
-                pending_target = None
-                continue
-            now = time.monotonic()
-            if target != pending_target:
-                step_delay = (POLLING_STEP_DOWN_SECONDS
-                              if self.current_polling is not None and target < self.current_polling
-                              else POLLING_STEP_UP_SECONDS)
-                since_last = (now - self.last_polling_write_at if self.last_polling_write_at
-                              else POLLING_MIN_WRITE_INTERVAL_SECONDS)
-                min_gap = max(0.0, POLLING_MIN_WRITE_INTERVAL_SECONDS - since_last)
-                pending_target = target
-                pending_deadline = now + max(step_delay, min_gap)
-            remaining = pending_deadline - time.monotonic()
-            if remaining > 0:
-                wake = asyncio.create_task(self.polling_changed.wait())
-                stop = asyncio.create_task(self.stop_requested.wait())
-                try:
-                    done, _ = await asyncio.wait((wake, stop), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for waiter in (wake, stop):
-                        if not waiter.done():
-                            waiter.cancel()
-                    await asyncio.gather(wake, stop, return_exceptions=True)
-                if self.stop_requested.is_set():
-                    return
-                if done:
-                    # Re-check whether the target changed; same target keeps its deadline.
-                    continue
-            pending_target = None
-            if self.sleeping or self.waking or self.stop_requested.is_set() or self.engine is None:
-                continue
-            if self.polling_target(self.engine.profile.id) != target or target == self.current_polling:
-                continue
-            try:
-                wrote = await self.hardware_call(controls.set_polling, target)
-            except Exception as error:
-                if retryable_session_error(error) or str(error).startswith(('Setting recovery required', 'Settings recovery required')):
-                    raise
-                self.action_error = 'Could not switch profile polling rate: ' + (str(error) or type(error).__name__)
-                logger.warning('%s: could not switch profile polling rate: %s', self.device.model, error)
-                continue
-            self.current_polling = target
-            if wrote:
-                self.last_polling_write_at = time.monotonic()
-                logger.info('%s: profile polling rate set to %d Hz', self.device.model, target)
+    async def read_settings(self):
+        """Live DPI, stage table and polling rate."""
+        return await self.settings_call(lambda: self.controls.read_settings())
 
     async def apply_settings(self, reviewed, draft):
-        if not self.ready or self.controls is None:
-            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        result = await self.hardware_call(self.controls.apply_settings, reviewed, draft)
+        result = await self.settings_call(lambda: self.controls.apply_settings(reviewed, draft))
         if draft.polling is not None:
-            self.current_polling = draft.polling
-            self.last_polling_write_at = time.monotonic()
+            self.polling.written(draft.polling)
         return result
 
     async def read_power(self):
-        """Read-only hardware power and lighting state of an awake running session."""
-        if not self.ready or self.io is None:
-            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        from .power_reads import read_power
-        result = await self.hardware_call(read_power, self.io)
+        """Read-only hardware power and lighting state."""
+        result = await self.settings_call(lambda: read_power(self.io))
         if isinstance(result.get('polling_hz'), int):
-            self.current_polling = result['polling_hz']
+            self.polling.current = result['polling_hz']
         if isinstance(result.get('battery_percent'), int):
-            self.battery.record(result['battery_percent'], time.monotonic())
-            if self.on_battery_recorded is not None:
-                self.on_battery_recorded(result['battery_percent'])
+            self.record_battery(result['battery_percent'])
         return result
 
     async def apply_power(self, draft, *, polling=None):
         """Apply journaled hardware power/lighting and optional polling changes."""
-        if not self.ready or self.controls is None:
-            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        outcome = await self.hardware_call(self.controls.apply_power, draft)
+        outcome = await self.settings_call(lambda: self.controls.apply_power(draft))
         if polling is not None:
-            wrote = await self.hardware_call(self.controls.set_polling, polling)
-            self.current_polling = polling
-            if wrote:
-                self.last_polling_write_at = time.monotonic()
-                if isinstance(outcome, dict) and outcome.get('status') == 'unchanged':
-                    outcome = {'status': 'applied-readback-verified'}
+            with already_saved('setting the polling rate', outcome):
+                wrote = await self.settings_call(lambda: self.controls.set_polling(polling))
+            self.polling.written(polling, wrote=wrote)
+            if wrote and outcome.get('status') == 'unchanged':
+                outcome = {'status': 'applied-readback-verified'}
         return outcome
 
     async def read_extras(self):
         """Read-only V3 HyperScroll Pro and V2/V3 optical sensor settings."""
-        if not self.ready or self.io is None:
-            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        from .hardware_extras import read_extras
-        return await self.hardware_call(read_extras, self.io)
+        return await self.settings_call(lambda: read_extras(self.io))
 
     async def apply_extras(self, draft):
         """Apply journaled V3 HyperScroll Pro or V2/V3 sensor calibration changes."""
-        if not self.ready or self.controls is None:
-            raise DeviceUnavailable('This mouse is not connected to Gillete right now')
-        return await self.hardware_call(self.controls.apply_extras, draft)
+        return await self.settings_call(lambda: self.controls.apply_extras(draft))
+
+    # The whole life of a session.
 
     async def run(self):
-        tasks = []
-        primary_error = None
-        loop = asyncio.get_running_loop()
-        self.failure = loop.create_future()
-        attached = False
+        self.failure = asyncio.get_running_loop().create_future()
+        workers, failure = [], None
         try:
-            # Recovering a leftover lease first never leaves the mouse in
-            # driver mode with no session while a button is held.
-            await self.hardware_call(self.recover_previous_mode)
-            await self.hardware_call(self.check_released)
-            self.snapshot = await self.hardware_call(self.inspect_mouse)
-            stored, _ = from_snapshot(self.snapshot)
-            # Create the engine with a placeholder output until preflight passes.
-            profile = self.coordinator.config.select(self.device.model, self.coordinator.window)
-            self.engine = Engine(self.device.model, profile, KeyLedger(_UnboundOutput()), stored=stored,
-                                 launch=self.launch,
-                                 dpi=lambda target: self.enqueue('dpi', target),
-                                 device_action=lambda target: self.enqueue('native', target),
-                                 select_profile=lambda target: self.enqueue('profile', target),
-                                 input_boundary=self.capture_pending,
-                                 profile_sensitivity=self.sensitivity_target,
-                                 external_shifted=self.external_shifted)
-            self.engine.macros.on_error = self.macro_failed
-            self.engine.on_hold_changed = self.on_hold_changed
-            self.engine.on_profile_changed = self.notify_polling_change
-            self.engine.on_shift_toggled = self.on_shift_toggled
-            self.engine.on_held_activity = self.held_activity.set
-            self.seed_current_polling()
-            self.preflight = self.coordinator.prepared
-            self.validate_profiles(self.preflight)
-            if not self.coordinator.available:
-                raise SessionInterrupted('Hyprland focus monitoring is unavailable')
-            if self.stop_requested.is_set():
-                return
-            self.output = UInputOutput(f'{self.device.product_id:04x}', signature=self.coordinator.signature)
-            self.engine.ledger.output = self.output
-            try:
-                await self.output.prepare_keyboard()
-            except Exception as error:
-                self.keymap_error = error
-                raise
-            if self.stop_requested.is_set():
-                return
-            self.io = await self.hardware_call(self.open_transport)
-            await self.hardware_call(self.io.__enter__)
-            if await self.hardware_call(self.io.device_serial) != self.snapshot.serial:
-                raise ProtocolError('Mouse identity changed after inspection')
-            await self.verify_required_macros(self.preflight)
-            if self.stop_requested.is_set():
-                return
-            await self.hardware_call(self.open_inputs)
-            self.lease = ModeLease(self.io, self.state / f'mode-{uuid4().hex}.json', owner='service')
-            await self.hardware_call(self.lease.enter)
-            if self.stop_requested.is_set():
-                return
-            controls = self.controls = Controls(self.io, self.snapshot, self.state)
-            await self.restore_dpi(controls)
-            if self.stop_requested.is_set():
-                return
-            router = Router(self.engine, trace=self.input_trace)
-            await self.attach()
-            attached = True
-            # The real input-admission boundary: a Hyprland reload during the
-            # setup above clears every bind, so the stop chord is confirmed
-            # (and reinstalled if needed) before any press can be read.
-            if self.coordinator.confirm_emergency is not None:
-                await self.coordinator.confirm_emergency()
-            if self.failure.done():
-                raise self.failure.result()
-            if self.stop_requested.is_set():
-                return
-            for fd in self.fds:
-                loop.add_reader(fd, self.read_ready, fd)
-            if self.device.product_id == 0xE8 and hasattr(self.io, '_exchange'):
-                try:
-                    plate_raw = await self.hardware_call(self.io._exchange, Command(0, 0xB9, bytes(1)))
-                    if isinstance(plate_raw, bytes) and len(plate_raw) == 1 and plate_raw[0] in SIDE_PLATES:
-                        self.side_plate = SIDE_PLATES[plate_raw[0]]
-                except DeviceUnavailable:
-                    raise
-                except (OSError, ProtocolError):
-                    pass
-            self.ready = True
-            tasks = [asyncio.create_task(self.process_frames(router)),
-                     asyncio.create_task(self.process_controls(controls)),
-                     asyncio.create_task(self.watch_held_input()),
-                     asyncio.create_task(self.watch_battery()),
-                     *([] if self.device.product_id == 0xE7
-                       else [asyncio.create_task(self.watch_profile_polling(controls))]),
-                     asyncio.create_task(self.watch_keymap()),
-                     asyncio.create_task(self.stop_requested.wait())]
-            done, _ = await asyncio.wait([*tasks, self.failure], return_when=asyncio.FIRST_COMPLETED)
+            if not self.coordinator.emergency_ready:
+                # Known to be missing: do not take the mouse away for a chord that may not come.
+                await self.confirm_stop()
+                self.go_on()
+            await self.read_mouse()
+            self.build_engine()
+            self.go_on()
+            await self.prepare_output()
+            self.go_on()
+            await self.take_over()
+            self.go_on()
+            await self.admit_input()
+            workers = [asyncio.create_task(worker) for worker in self.workers()]
+            done, _ = await asyncio.wait([*workers, self.failure], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                result = task.result()
-                if isinstance(result, Exception):
+                if isinstance(result := task.result(), Exception):
                     raise result
+        except StopRequested:
+            pass
         except Exception as error:
-            primary_error = error
-            self.error = str(error) or type(error).__name__
-            self.retry_reason = retry_reason(
-                error, keymap_phase=error is self.keymap_error,
-                seat_active=self.seat_active is not None and self.seat_active())
-            self.retryable = bool(self.retry_reason)
-            self.seat_sensitive = seat_sensitive_error(error)
-            # How soon the daemon may retry: at once for a mouse that was just
-            # switched on, on release if a button was held, passively on wake
-            # input for a sleeping/off mouse, otherwise after the usual backoff.
-            self.retry_pace = ('now' if isinstance(error, ModeReset) else
-                               'on-release' if isinstance(error, ButtonsHeld) else
-                               'on-activity' if unreachable_error(error) and not isinstance(error, TransportBusy) else
-                               'backoff')
-            model = getattr(self.device, 'model', 'mouse')
-            if self.retryable:
-                # Expected while a wireless mouse is off or a mode is lost: one
-                # line per distinct failure, not a traceback or flood every retry.
-                log = logger.debug if self.quiet_retry_error == self.error else logger.warning
-                log('%s: session ended, will retry: %s', model, self.error)
-            else:
-                logger.exception('%s: session failed', model)
+            failure = error
+            self.failed(error)
+            self.log_failure(error)
         finally:
-            self.ready = False
-            if self.on_hold_changed:
-                self.on_hold_changed()
-            self.stop_requested.set()
-            for fd in self.fds:
-                loop.remove_reader(fd)
-            for task in tasks:
-                task.cancel()
-            if self.resync is not None:
-                self.resync.cancel()
-                tasks.append(self.resync)
-            # Release generated input before waiting for an admitted USB
-            # operation to settle. A slow ioctl must not keep turbo running
-            # after disconnect or Disable. Workers retain their resources
-            # until they have exited; mode restoration comes afterward.
-            try:
-                if attached:
-                    await self.coordinator.detach(self.device.identity)
-                elif self.engine is not None:
-                    await self.engine.disconnect()
-            except Exception as error:
-                self.cleanup_error('Input release failed', error)
-            # An admitted setting transaction can fail during shutdown after
-            # the initial disconnect. Do not lose its rollback/recovery error.
-            for result in await asyncio.gather(*tasks, return_exceptions=True):
-                if isinstance(result, Exception) and result is not primary_error:
-                    self.cleanup_error('Session worker failed', result, allow_retry=True)
-            if self.output is not None:
-                try:
-                    if self.engine is not None:
-                        self.engine.ledger.release_all()
-                except Exception as error:
-                    self.cleanup_error('Output release failed', error)
-                finally:
-                    try:
-                        self.output.close()
-                    except Exception as error:
-                        self.cleanup_error('Output close failed', error)
-                    try:
-                        await self.output.restore_keyboard()
-                    except Exception as error:
-                        self.cleanup_error('Keyboard map cleanup failed', error)
-            if (self.lease is not None and self.lease.document is not None
-                    and self.lease.document.get('status') != 'normal-mode-restored'):
-                try:
-                    await self.hardware_call(self.lease.restore)
-                except Exception as error:
-                    self.cleanup_error(f'Mode recovery retained at {self.lease.path}', error, allow_retry=True)
-            if self.io is not None:
-                try:
-                    self.io.__exit__()
-                except Exception as error:
-                    self.cleanup_error('HID close failed', error)
-            for fd in self.fds:
-                try:
-                    os.close(fd)
-                except OSError as error:
-                    self.cleanup_error('Input close failed', error)
-            for source in self.evdev:
-                try:
-                    source.close()  # also releases any successful grabs
-                except OSError as error:
-                    self.cleanup_error('Input release failed', error)
-            self.fds.clear()
-            self.evdev.clear()
-            # Never cancel an admitted profile switch: wait for it to settle
-            # (bounded by the file-lock wait plus the save), after the mouse
-            # itself has been restored.
-            if self.pins:
-                await asyncio.gather(*self.pins, return_exceptions=True)
+            await self.clean_up(workers, failure)
+
+    def log_failure(self, error):
+        model = getattr(self.device, 'model', 'mouse')
+        if not self.retryable:
+            logger.error('%s: session failed', model, exc_info=error)
+            return
+        # Expected while a wireless mouse is off or a mode is lost: one
+        # line per distinct failure, not a traceback or flood every retry.
+        log = logger.debug if self.quiet_retry_error == self.error else logger.warning
+        log('%s: session ended, will retry: %s', model, self.error)
+
+    async def attempt(self, label, step, *, allow_retry=False):
+        """One cleanup step. Its failure is recorded and never skips the steps after it."""
+        try:
+            result = step()
+            if introspection.isawaitable(result):
+                await result
+        except Exception as error:
+            self.cleanup_error(label, error, allow_retry=allow_retry)
+
+    async def clean_up(self, workers, failure):
+        self.ready = False
+        if self.on_hold_changed:
+            self.on_hold_changed()
+        self.stop_requested.set()
+        for fd in self.inputs.fds:
+            asyncio.get_running_loop().remove_reader(fd)
+        if self.mode.check is not None:
+            workers.append(self.mode.check)
+        for task in workers:
+            task.cancel()
+        # Release generated input before waiting for an admitted USB
+        # operation to settle. A slow ioctl must not keep turbo running
+        # after disconnect or Disable. Workers retain their resources
+        # until they have exited; mode restoration comes afterward.
+        if self.attached:
+            await self.attempt('Input release failed', lambda: self.coordinator.detach(self.device.identity))
+        elif self.engine is not None:
+            await self.attempt('Input release failed', self.engine.disconnect)
+        # An admitted setting transaction can fail during shutdown after
+        # the initial disconnect. Do not lose its rollback/recovery error.
+        results = await asyncio.gather(*workers, return_exceptions=True)
+        if self.output is not None:
+            await self.attempt('Output release failed', self.engine.ledger.release_all)
+            await self.attempt('Output close failed', self.output.close)
+            await self.attempt('Keyboard map cleanup failed', self.output.restore_keyboard)
+        if self.lease is not None and self.lease.owed:
+            await self.attempt(f'Mode recovery retained at {self.lease.path}',
+                               lambda: self.hardware_call(self.lease.restore), allow_retry=True)
+        # Only now: the restore waited for a setting someone else was still writing.
+        for result in (*results, *self.late_errors):
+            if isinstance(result, Exception) and result is not failure:
+                self.cleanup_error('Session worker failed', result, allow_retry=True)
+        if self.io is not None:
+            await self.attempt('HID close failed', self.io.__exit__)
+        for label, error in self.inputs.close():
+            self.cleanup_error(label, error)
+        # Never cancel an admitted profile switch: wait for it to settle
+        # (bounded by the file-lock wait plus the save), after the mouse
+        # itself has been restored.
+        await asyncio.gather(*self.pins, return_exceptions=True)
+
+
+def weakly(method):
+    """A callback that does nothing once its object is gone."""
+    reference = weakref.WeakMethod(method)
+
+    def call(*args):
+        if (target := reference()) is not None:
+            target(*args)
+    return call

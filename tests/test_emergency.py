@@ -1,14 +1,17 @@
 """Emergency-stop variants: the chord with every absent modifier set added."""
 
 import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 
 from gillete.emergency import EmergencyShortcut
+from gillete.profiles import ProfileStore
 from gillete.stop_shortcut import StopShortcut
+from service_helpers import bound, chords, Desktop, serving
 
-from test_stop_shortcut import Desktop, bound, chords
 
 
 def labels(value):
@@ -49,6 +52,24 @@ def test_variants_are_bound_a_foreign_one_is_skipped_and_remove_keeps_it(tmp_pat
     asyncio.run(check())
 
 
+def test_a_variant_another_program_binds_at_the_same_moment_is_not_taken_for_ours(tmp_path):
+    async def check():
+        shortcut = EmergencyShortcut(SimpleNamespace(signature='test'), tmp_path / 'stop.json', shortcut='Ctrl+Shift+F8')
+        desktop = Desktop(shortcut)
+        contested = StopShortcut.parse('Ctrl+Shift+Super+F8')
+
+        async def hyprctl(*args):
+            reply = await desktop(*args)
+            if args[0] == 'eval' and args[1].startswith('hl.bind(' + contested.lua.join('""')):
+                desktop.bindings.append({'key': 'F8', 'modmask': contested.mask, 'dispatcher': 'exec', 'arg': 'user action'})
+            return reply
+        shortcut.hyprctl = hyprctl
+        await shortcut.install()
+        assert shortcut.installed and shortcut.skipped == [contested.label] and contested.label not in shortcut.variants
+        assert len(shortcut.variants) == 2
+    asyncio.run(check())
+
+
 def test_verify_reports_a_bind_a_reload_removed(tmp_path):
     async def check():
         shortcut = EmergencyShortcut(SimpleNamespace(signature='test'), tmp_path / 'stop.json')
@@ -65,4 +86,22 @@ def test_verify_reports_a_bind_a_reload_removed(tmp_path):
         with pytest.raises(RuntimeError, match='already bound'):
             await shortcut.install()
         assert desktop.bindings == [{'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user'}]
+    asyncio.run(check())
+
+
+def test_the_stop_shortcut_runs_a_command_that_stops_the_actions(tmp_path, monkeypatch):
+    """Hyprland gives this line to a shell, outside the service and with little in the environment."""
+    async def check():
+        with TemporaryDirectory(prefix='gillete-stop-') as runtime:  # The path of a socket has to be short.
+            store, stopped = ProfileStore(tmp_path / 'profiles.json'), []
+            async with serving(store, Path(runtime) / 'gillete/control.sock', monkeypatch) as daemon:
+                async def stop_actions():
+                    stopped.append(True)
+                daemon.stop_actions = stop_actions
+                process = await asyncio.create_subprocess_shell(
+                    daemon.emergency.shortcut.command, cwd='/', env={'XDG_RUNTIME_DIR': runtime, 'HOME': str(tmp_path)},
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                said, _ = await asyncio.wait_for(process.communicate(), 60)
+                assert process.returncode == 0, said.decode()
+        assert stopped == [True]
     asyncio.run(check())

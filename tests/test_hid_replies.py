@@ -1,8 +1,8 @@
 import pytest
 
 from gillete import hid
-from gillete.protocol import Command, DeviceStatusError, ProtocolError, checksum
-from test_macro_reads import response
+from gillete.protocol import Command, DamagedReply, DeviceStatusError, ProtocolError, checksum
+from macro_helpers import response
 
 
 def harness(monkeypatch, command, reports):
@@ -42,7 +42,7 @@ def test_persistent_corruption_fails_after_three_gets_without_resubmitting(monke
     corrupt = bytearray(response(command, bytes(2)))
     corrupt[88] ^= 1
     io, sent, reads = harness(monkeypatch, command, [bytes(corrupt)])
-    with pytest.raises(ProtocolError, match='malformed-report limit'): io.execute(command)
+    with pytest.raises(DamagedReply, match='malformed-report limit'): io.execute(command)
     assert len(sent) == 1 and len(reads) == 3
     assert not io.last_reply['completed'] and io.reply_health['exchanges_with_malformed_reports'] == 1
 
@@ -58,7 +58,7 @@ def test_valid_rejection_wrong_payload_and_short_ioctl_are_not_retried(monkeypat
     original = hid.fcntl.ioctl
     monkeypatch.setattr(hid.fcntl, 'ioctl', lambda fd, op, buffer, mutate:
                         90 if op == hid.feature_ioctl(7) else original(fd, op, buffer, mutate))
-    with pytest.raises(ProtocolError, match='Expected 91 bytes'): io.execute(command)
+    with pytest.raises(DamagedReply, match='Expected 91 bytes'): io.execute(command)  # So the mouse is tried again.
 
 
 def test_malformed_then_stale_and_busy_still_require_matching_valid_completion(monkeypatch):
@@ -73,13 +73,24 @@ def test_malformed_then_stale_and_busy_still_require_matching_valid_completion(m
     assert io.execute(command) == bytes(2) and len(sent) == 1 and len(reads) == 4
 
 
+@pytest.mark.parametrize('operation', [0x82, 0x84])
+def test_a_late_lighting_reply_about_another_region_is_not_taken_for_this_one(monkeypatch, operation):
+    command = Command(15, operation, b'\1\4\0')
+    late, good = response(command, b'\1\1\xc8'), response(command, b'\1\4\x28')
+    io, sent, reads = harness(monkeypatch, command, [late, good])
+    assert io._exchange(command) == b'\1\4\x28' and len(sent) == 1 and len(reads) == 2
+    io, _, _ = harness(monkeypatch, command, [response(command, command.payload, status=5)])
+    with pytest.raises(DeviceStatusError):
+        io._exchange(command)
+
+
 def test_corruption_followed_by_only_stale_replies_keeps_protocol_failure_classification(monkeypatch):
     command = Command(0, 0x84, bytes(2))
     corrupt = bytearray(response(command, bytes(2)))
     corrupt[88] ^= 1
     stale = response(Command(7, 0x80, bytes(2)), bytes(2))
     io, sent, reads = harness(monkeypatch, command, [bytes(corrupt), stale])
-    with pytest.raises(ProtocolError, match='after malformed reports'): io.execute(command)
+    with pytest.raises(DamagedReply, match='after malformed reports'): io.execute(command)
     assert len(sent) == 1 and len(reads) <= 33
 
 

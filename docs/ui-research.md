@@ -18,7 +18,9 @@ and anything unverified is marked:
 
 The screenshots stay outside this public repo, in
 `~/.review-loop/gillete-ui/research/img/`. The Synapse screenshots there were extracted
-from Razer's master guides in `docs/`.
+from Razer's master guides, which are not in the repo either. The owner supplied them,
+and no public download is known; [hardware-reference.md](hardware-reference.md) has what
+Gillete uses from them.
 
 ## Why v10 went wrong
 

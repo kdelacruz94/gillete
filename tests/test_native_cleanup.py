@@ -3,34 +3,13 @@ import json
 
 import pytest
 
-from gillete import native_cleanup as cleanup, native_history
+from gillete import native_cleanup as cleanup, native_history, native_state
 from gillete import native_profile_transaction as tx
+from gillete.native_profile_undo import undo
 from gillete.model import Action, Step
 from gillete.protocol import ProtocolError, DeviceUnavailable
-from test_native_macro_probe import Mouse
-from test_native_profile_transaction import profile
-
-
-def library(tmp_path, both=False):
-    mouse = Mouse()
-    mouse.firmware = b'\1\1'
-    first = tmp_path / 'native-first/profile.json'
-    mouse.journal = first
-    tx.apply(mouse, tx.prepare(mouse, profile()), first)
-    source = profile()
-    controls = ('side_11', 'side_12') if both else ('side_12',)
-    for control in controls:
-        source.common.normal[control] = Action('macro', steps=(Step('down', 'KEY_A'),
-                                                             Step('wait', milliseconds=80), Step('up', 'KEY_A')))
-    second = tmp_path / 'native-second/profile.json'
-    mouse.journal = second
-    tx.apply(mouse, tx.prepare(mouse, source), second)
-    mouse.journal = tmp_path / 'native-cleanup-test/cleanup.json'
-    return mouse, cleanup.prepare(mouse, tmp_path)
-
-
-def row(prepared, identifier):
-    return next(r for r in prepared['rows'] if r['id'] == identifier)
+from gillete import recovery
+from macro_helpers import library, MacroMouse as Mouse, profile, row
 
 
 def test_read_only_review_distinguishes_current_use_and_undo_dependencies(tmp_path):
@@ -53,7 +32,7 @@ def test_explicit_acknowledged_cleanup_archives_exact_bytes_without_changing_map
     result = cleanup.apply(mouse, prepared, [2], mouse.journal, tmp_path, acknowledge_undo=True, progress=progress.append)
     assert result['status'] == 'cleanup-readback-verified' and result['unchanged_state_verified']
     assert result['deleted_ids'] == [2] and set(mouse.macros) == {1, 3}
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
     saved = json.loads(mouse.journal.read_text())
     assert bytes.fromhex(saved['rows'][0]['asset']['data']) == original['data']
     assert bytes.fromhex(saved['rows'][0]['asset']['metadata']) == original['metadata']
@@ -114,6 +93,24 @@ def test_fresh_admission_detects_state_library_or_history_changes_before_any_del
     assert len(mouse.writes) == before and not mouse.journal.exists()
 
 
+@pytest.mark.parametrize('change', ['data', 'metadata', 'size'])
+def test_a_macro_that_changes_after_the_last_review_is_not_deleted(tmp_path, change):
+    """Its bytes are compared once more right before the delete, for a program that writes at the same time."""
+    mouse, prepared = library(tmp_path)
+    before = len(mouse.writes)
+
+    def change_it(_message):
+        if change == 'size':
+            mouse.macros[2]['data'].append(0)
+        else:
+            mouse.macros[2][change][-1] ^= 1
+    with pytest.raises(ProtocolError, match='Managed macro changed before deletion'):
+        cleanup.apply(mouse, prepared, [2], mouse.journal, tmp_path, acknowledge_undo=True, progress=change_it)
+    assert len(mouse.writes) == before and set(mouse.macros) == {1, 2, 3}
+    receipt = json.loads(mouse.journal.read_text())
+    assert receipt['status'] == 'cleanup-incomplete' and receipt['deleted_ids'] == [] and 'deleting_id' not in receipt
+
+
 def test_each_deletion_rescans_references_and_stops_before_newly_referenced_second_object(tmp_path):
     mouse, prepared = library(tmp_path, both=True)
     original = mouse._exchange
@@ -154,7 +151,7 @@ def test_cancellation_between_objects_keeps_remaining_data_and_never_changes_bin
         cleanup.apply(mouse, prepared, [1, 2], mouse.journal, tmp_path, acknowledge_undo=True,
                       stopped=lambda: len(mouse.writes) > before)
     assert 1 not in mouse.macros and 2 in mouse.macros
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
 
 
 @pytest.mark.parametrize('problem', ['corrupt', 'unfinished', 'symlink'])
@@ -181,7 +178,8 @@ def test_nonmatching_firmware_and_reused_cleanup_paths_are_blocked(tmp_path):
     with pytest.raises(ProtocolError, match='firmware'): cleanup.prepare(mouse, tmp_path)
     mouse.firmware = b'\1\1'
     tx.durable_json(mouse.journal, {'version': 1, 'original': 'preserved'})
-    with pytest.raises(ProtocolError, match='fresh cleanup'): cleanup.apply(mouse, prepared, [2], mouse.journal, tmp_path, acknowledge_undo=True)
+    with pytest.raises(ProtocolError, match='fresh cleanup'):
+        cleanup.apply(mouse, prepared, [2], mouse.journal, tmp_path, acknowledge_undo=True)
     assert json.loads(mouse.journal.read_text())['original'] == 'preserved' and len(mouse.writes) == before
 
 
@@ -239,7 +237,8 @@ def test_plain_restore_refuses_a_macro_id_reused_after_cleanup(monkeypatch, tmp_
     from gillete.compile_onboard import encode_action
     from gillete.devices import Device
     from gillete.model import MODELS
-    from gillete.onboard import Location, Programmer
+    from gillete.bindings import Location
+    from gillete.onboard import Programmer
     mouse = Mouse()
     mouse.firmware = b'\1\1'
     first = tmp_path / 'native-first/profile.json'
@@ -271,7 +270,7 @@ def test_plain_restore_refuses_a_macro_id_reused_after_cleanup(monkeypatch, tmp_
     device = Device(MODELS[1], 'Test Naga', '2.4 GHz', 0xE8, '/test', '')
     writes = len(mouse.writes)
     with pytest.raises(ProtocolError, match='Macro 1 changed since this journal was written'):
-        hardware.restore(device, plain)
+        recovery.restore(device, plain)
     assert len(mouse.writes) == writes
     assert json.loads(plain.read_text())['status'] == 'applied-readback-verified'
 
@@ -279,7 +278,7 @@ def test_plain_restore_refuses_a_macro_id_reused_after_cleanup(monkeypatch, tmp_
 @pytest.mark.parametrize('scoped', [False, True])
 def test_native_undo_restores_a_child_without_fingerprints_using_the_parent_dependencies(tmp_path, scoped):
     from gillete.onboard import Programmer
-    from test_native_macro_reuse import first_save, second_save
+    from macro_helpers import first_save, second_save
     mouse, _ = first_save(tmp_path)
     prepared, path = second_save(mouse, tmp_path, changed=True)
     tx.apply(mouse, prepared, path)
@@ -289,6 +288,6 @@ def test_native_undo_restores_a_child_without_fingerprints_using_the_parent_depe
     with pytest.raises(ProtocolError, match='Macro 2 changed since this journal was written'):
         Programmer(mouse, child, mouse.serial, set(mouse.controls)).restore()
     assert len(mouse.writes) == writes
-    result = tx.undo(mouse, path, preserve_unrelated=scoped)
+    result = undo(mouse, path, preserve_unrelated=scoped)
     assert result['affected_assignments_restored'] if scoped else result['original_state_restored']
     assert mouse.read_binding(1, 0x4B, 0)[2:4] == b'\0\2'  # The unchanged macro 2 is bound again.

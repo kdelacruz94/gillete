@@ -57,6 +57,23 @@ def verified_artifacts(dist, head, version, pkgrel):
     return tuple(chosen)
 
 
+def require_committed_files(artifact, shipped, committed):
+    """Refuse an artifact without every committed file under src/ (paths from the repository root)."""
+    missing = sorted({path.removeprefix('src/') for path in committed} - set(shipped))
+    if missing:
+        raise SystemExit(f'The {artifact} lacks committed files: {", ".join(missing)}')
+
+
+def require_safe_names(artifact, names):
+    """Refuse an artifact that unpacks outside its folder, or that holds private recordings or settings."""
+    for name in names:
+        parts = Path(name).parts
+        if Path(name).is_absolute() or '..' in parts:
+            raise SystemExit(f'The {artifact} would unpack outside its folder: {name}')
+        if 'evidence' in parts or any('.local' in part for part in parts):
+            raise SystemExit(f'The {artifact} has a private file: {name}')
+
+
 def check_python_bound(pkginfo, site):
     """Require depends that confine python to the minor version whose site-packages holds Gillete."""
     major, minor = site.parent.name.removeprefix('python').split('.')
@@ -89,44 +106,23 @@ def main():
     assert match is not None
     pkgrel = match.group(1)
     head = run(['git', '-C', str(root), 'rev-parse', 'HEAD'], stdout=subprocess.PIPE).stdout.strip()
+    committed = run(['git', '-C', str(root), 'ls-tree', '-r', '--name-only', 'HEAD', 'src/gillete'],
+                    stdout=subprocess.PIPE).stdout.splitlines()
     source, wheel, package = verified_artifacts(root / 'dist', head, version, pkgrel)
     with tarfile.open(source) as archive:
         names = archive.getnames()
         assert f'gillete-{version}/tests/conftest.py' in names
         assert f'gillete-{version}/tests/fixtures/naga_v3_descriptors.json' in names
         assert f'gillete-{version}/tests/fixtures/naga_v3_wired_controls.json' in names
-        assert all(not Path(name).is_absolute() and '..' not in Path(name).parts for name in names)
-        assert not any('/evidence/' in name or '.local' in name for name in names)
+        require_safe_names('source archive', names)
     with zipfile.ZipFile(wheel) as archive:
-        assert not any('evidence/' in name or '.local' in name for name in archive.namelist())
-        for module in ('battery', 'hotplug', 'hyprland_ipc', 'inotify_watch', 'notifications',
-                       'power_controls', 'power_reads', 'hardware_extras',
-                       'macro_library', 'gui_presets', 'gui_a_power', 'gui_a_extras',
-                       'settings', 'gui_settings', 'gui_controls', 'gui_applications', 'keyboard_map',
-                       'startup', 'gui_startup', 'gui_instance', 'function_keymap', 'stop_shortcut', 'sleep_watcher'):
-            assert f'gillete/{module}.py' in archive.namelist()
-        for module in ('applications', 'gui_launch', 'gui_standalone', 'macro_reads', 'macro_inspection', 'firmware_probe', 'polling_reads',
-                       'validation_plan', 'guided_service', 'validation_pad', 'mapping_view', 'dpi_probe', 'dpi_sensor_probe',
-                       'dpi_replug_probe', 'dpi_driver_probe', 'native_macro', 'macro_memory',
-                       'native_macro_probe', 'native_macro_observer', 'native_macro_plan', 'native_profile_transaction',
-                       'native_profile_probe',
-                       'native_profile_review', 'gui_native_profile',
-                       'native_profile_support',
-                       'native_macro_library',
-                       'native_sequence_probe', 'native_sequence_pad',
-                       'native_profile_undo', 'stored_native', 'memory_access',
-                       'native_history', 'native_cleanup', 'gui_native_library',
-                       'descriptors', 'wired_probe', 'wired_capture', 'wired_acceptance', 'wired_transport', 'wired_backend', 'wired_binding_probe', 'wired_binding_replug', 'diagnostics', 'gui_diagnostics',
-                       'profile_transfer', 'gui_profile_transfer', 'profile_activation', 'profile_selection',
-                       'profile_from_mouse', 'gui_profile_from_mouse', 'gui_rule_preview',
-                       'control_trace', 'control_validation', 'control_pad',
-                       'persistence', 'gui_persistence', 'device_action_support'):
-            assert f'gillete/{module}.py' in archive.namelist()
+        require_safe_names('wheel', archive.namelist())
+        require_committed_files('wheel', archive.namelist(), committed)
     with TemporaryDirectory(prefix='gillete-package-check-') as temporary:
         stage = Path(temporary)
         names = run(['bsdtar', '-tf', str(package)], stdout=subprocess.PIPE).stdout.splitlines()
-        assert all(not Path(name).is_absolute() and '..' not in Path(name).parts for name in names)
-        assert not any('evidence/' in name or name.startswith('etc/') for name in names)
+        require_safe_names('package', names)
+        assert not any(name.startswith('etc/') for name in names)
         run(['bsdtar', '-xf', str(package), '-C', str(stage)])
         executable = stage / 'usr/bin/gillete'
         assert executable.read_text().splitlines()[0] == '#!/usr/bin/python'
@@ -139,12 +135,12 @@ def main():
             assert (stage / filename).is_file()
         sites = list(stage.glob('usr/lib/python*/site-packages'))
         assert len(sites) == 1
+        installed = (str(path.relative_to(sites[0])) for path in sites[0].rglob('*'))
+        require_committed_files('package', installed, committed)
         check_python_bound((stage / '.PKGINFO').read_text(), sites[0])
         environment = package_environment(stage, sites[0])
         run(['bsdtar', '-xf', str(source), '-C', str(stage)])
         source_root = stage / f'gillete-{version}'
-        # Exercise the public byte fixtures from the shipped source, with its
-        # own imports, rather than accidentally relying on checkout-only data.
         # The whole suite, from the shipped source with its own imports, rather
         # than accidentally relying on checkout-only data. No test needs the
         # git checkout today; one that does is deselected here with its reason.
@@ -165,7 +161,7 @@ import gillete
 assert Path(gillete.__file__).is_relative_to(Path(sys.argv[1]))
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
-from gillete.gui import start
+from gillete.gui_app import start
 from gillete.gui_persistence import PersistenceDialog
 from gillete.profiles import ProfileStore
 from gillete.applications import desktop_api
@@ -183,25 +179,12 @@ raise SystemExit(start(ProfileStore(Path(sys.argv[2]))))
              'import gillete,sys; from pathlib import Path; assert Path(gillete.__file__).is_relative_to(Path(sys.prefix)); '
              'from gillete.cli import main; raise SystemExit(main(["--config", sys.argv[1], "validate"]))',
              str(stage / 'wheel-profiles.json')], env=environment)
-        run([str(interpreter), '-I', '-m', 'gillete.firmware_probe', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.guided_service', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.control_pad', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.dpi_probe', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.wired_probe', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.wired_capture', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.wired_acceptance', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.wired_binding_probe', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-        run([str(interpreter), '-I', '-m', 'gillete.wired_binding_replug', '--help'],
-            env=environment, stdout=subprocess.PIPE)
-    print('PASS: source fixtures/tests, Arch paths/launcher, isolated native GUI, wheel install and CLI; no host installation or remapping.')
+        for module in ('lab.firmware_probe', 'lab.dpi_probe', 'lab.wired_probe', 'lab.guided_service', 'lab.control_pad',
+                       'lab.wired_capture', 'lab.wired_acceptance', 'lab.wired_binding_probe', 'lab.wired_binding_replug'):
+            run([str(interpreter), '-I', '-m', 'gillete.' + module, '--help'], env=environment, stdout=subprocess.PIPE)
+    print(
+        'PASS: source fixtures/tests, Arch paths/launcher, isolated native GUI, wheel install and CLI; no host installation or remapping.'
+    )
 
 
 if __name__ == '__main__':

@@ -6,25 +6,9 @@ import time
 import pytest
 from evdev import ecodes
 
-from gillete import native_macro_observer as observer
+from gillete.lab import native_macro_observer as observer
 from gillete.protocol import ProtocolError
-
-
-def event(value, stamp, code=ecodes.KEY_F24, kind=ecodes.EV_KEY):
-    return SimpleNamespace(type=kind, code=code, value=value, timestamp=lambda: stamp)
-
-
-def setup(monkeypatch, events):
-    clock = [10.]
-    source = SimpleNamespace(fd=123, read=lambda: events)
-    watcher = observer.Observer(SimpleNamespace(interfaces=[]))
-    watcher.sources = [source]
-    monkeypatch.setattr(observer.time, 'monotonic', lambda: clock[0])
-    def readable(*_):
-        clock[0] += .2
-        return [source], [], []
-    monkeypatch.setattr(observer.select, 'select', readable)
-    return watcher, clock
+from macro_helpers import event, observed_macro as setup
 
 
 def test_monotonic_observer_ignores_stale_events_and_measures_first_press_release(monkeypatch):

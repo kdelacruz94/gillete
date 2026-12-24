@@ -13,13 +13,20 @@ from pathlib import Path
 import re
 import stat
 from tempfile import TemporaryDirectory
+import time
 
+from .durable import runtime_directory
 from .function_keymap import MAX_TEXT, compile_keymap
 from .hyprland_ipc import hyprctl as hyprland_query
+from .wakeups import woken
+
+# How long Hyprland may take to use the new keymap. It bounds the wait of a Disable, or of a service
+# that is stopped, while Hyprland does not answer.
+SETTLE_SECONDS = 5
 
 
 class KeyboardLost(RuntimeError):
-    """Hyprland no longer lists the virtual keyboard or its map, as after a seat change."""
+    """The virtual keyboard or its map is gone, as after a seat change. A new session makes both again."""
 
 
 class KeyboardMap:
@@ -106,21 +113,27 @@ class KeyboardMap:
         if (current is None or current['address'] != self.address or self.current_rules(current) != self.rules
                 or await self.global_source() != self.source_value):
             raise KeyboardLost('Virtual keyboard changed during keymap preparation')
-        self.directory = TemporaryDirectory(prefix='gillete-keymap-')
-        self.path = Path(self.directory.name) / 'keyboard.xkb'
         try:
+            self.directory = TemporaryDirectory(prefix='gillete-keymap-', dir=runtime_directory())
+            self.path = Path(self.directory.name) / 'keyboard.xkb'
             with self.path.open('x', encoding='utf-8') as stream:
                 os.chmod(self.path, 0o600)
                 stream.write(self.compiled.text)
+        except OSError as error:
+            await self.restore()
+            raise KeyboardLost(f'The virtual keymap could not be written: {error}') from error
+        try:
             self.file_hash = sha256(self.compiled.text.encode()).hexdigest()
             await self.set_file()
-            for _ in range(30):
+            deadline = time.monotonic() + SETTLE_SECONDS
+            while True:
                 try:
                     await self.verify()
                     return
                 except RuntimeError:
+                    if time.monotonic() >= deadline:
+                        raise
                     await asyncio.sleep(.1)
-            await self.verify()
         except BaseException:
             await self.restore()
             raise
@@ -132,24 +145,22 @@ class KeyboardMap:
                 or keyboard.get('active_keymap') not in self.compiled.layout_names
                 or await self.global_source() != self.source_value):
             raise KeyboardLost('Gillete function-key map was not retained by Hyprland')
-        if (await asyncio.to_thread(self.read_source, self.path))[1] != self.file_hash:
-            raise RuntimeError('Gillete virtual keymap file changed')
-        if self.source_path and (await asyncio.to_thread(self.read_source, self.source_path))[1] != self.source_hash:
-            raise RuntimeError('Inherited custom keymap changed; restart software control to rebuild it')
+        if not await self.holds(self.path, self.file_hash):
+            raise KeyboardLost('The file of the virtual keymap was changed or removed')
+        if self.source_path and not await self.holds(self.source_path, self.source_hash):
+            raise KeyboardLost('The custom keymap in the Hyprland settings changed; the virtual one is made from it again')
 
-    async def watch(self, *, wake: asyncio.Event | None = None, sleeping=None, interval: float = 30.0):
+    async def holds(self, path, digest):
+        try:
+            return (await asyncio.to_thread(self.read_source, path))[1] == digest
+        except OSError:
+            return False
+
+    async def watch(self, wake: asyncio.Event, sleeping, *, interval: float = 30.0):
+        """Raises once the map is gone. Checked on every notice and, while the mouse is awake, now and then."""
         while True:
-            if wake is not None:
-                wake.clear()
-                try:
-                    await asyncio.wait_for(wake.wait(), timeout=interval)
-                except asyncio.TimeoutError:
-                    pass
-                if sleeping is not None and sleeping() and not wake.is_set():
-                    continue
-            else:
-                await asyncio.sleep(interval)
-            await self.verify()
+            if await woken(wake, interval) or not sleeping():
+                await self.verify()
 
     async def restore(self):
         # Close the uniquely named output before retiring its file. Never

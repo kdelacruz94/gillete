@@ -4,10 +4,15 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+from .durable import runtime_directory
+
+
+# How long a second launch waits for the running editor: a busy desktop can take seconds to answer.
+REPLY_MS = 10_000
 
 
 class EditorInstance(QObject):
@@ -15,7 +20,7 @@ class EditorInstance(QObject):
 
     def __init__(self, config_path, parent=None, runtime=None):
         super().__init__(parent)
-        root = runtime or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+        root = runtime or runtime_directory()
         directory = root / 'gillete'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
@@ -36,10 +41,10 @@ class EditorInstance(QObject):
             client = QLocalSocket()
             try:
                 client.connectToServer(str(self.path))
-                if not client.waitForConnected(3000):
+                if not client.waitForConnected(REPLY_MS):
                     raise RuntimeError('The existing Gillete editor is starting or not responding; try opening it again')
                 client.write((json.dumps({'show': show, 'start_service': start_service}) + '\n').encode())
-                if not client.waitForBytesWritten(3000) or not client.waitForReadyRead(3000):
+                if not client.waitForBytesWritten(REPLY_MS) or not client.waitForReadyRead(REPLY_MS):
                     raise RuntimeError('The existing Gillete editor did not acknowledge the request')
                 if bytes(client.readLine().data()) != b'ok\n':
                     raise RuntimeError('The existing Gillete editor rejected the request')
@@ -77,6 +82,7 @@ class EditorInstance(QObject):
                 raise ValueError('Invalid editor request')
             self.received.emit(data)
             client.write(b'ok\n')
+            client.flush()  # Before the editor can quit: an unsent reply reads as a failed launch.
             client.disconnectFromServer()
         except (ValueError, TypeError):
             client.abort()

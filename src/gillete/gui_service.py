@@ -3,22 +3,37 @@
 import asyncio
 from dataclasses import dataclass
 import json
+import shlex
 import subprocess
 import sys
+import time
 
 from PySide6.QtCore import QEvent, QObject, QProcess, QTimer, Qt, Signal
 from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
 from .battery import view as battery_view
-from .gui_hardware import HardwareJob
+from .gui_jobs import HardwareJob
+from .gui_widgets import handing_on
+from .mapping_view import MODEL_NAMES
 from .model import MODELS
 from .profiles import default_path
-from .service import request, socket_path
+from .control_client import request, ServiceNotRunning, socket_path
 from .profile_selection import Selection, select as select_profile
+from .profile_status import mouse_state
 
 
 SERVICE_UNIT = 'gillete.service'
+
+
+def control_outcome(command, status, model):
+    """What came of taking a mouse over or handing it back. An Enable is only a request until a session runs."""
+    name, state = MODEL_NAMES[model], mouse_state(status, model)
+    if command == 'disable':
+        return f'Software control is off for the {name}.'
+    if status['devices'][model]['active']:
+        return f'Software control is on for the {name}.'
+    return f'Software control is requested for the {name}. {state.headline}.'
 
 
 class HyperShiftMonitor(QObject):
@@ -97,7 +112,7 @@ def user_systemctl(*arguments):
     """Run `systemctl --user`; returns (exit status, message), with status None if it could not run."""
     try:
         result = subprocess.run(['systemctl', '--user', *arguments], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, str(error)
     return result.returncode, result.stderr.strip() or result.stdout.strip()
@@ -105,11 +120,16 @@ def user_systemctl(*arguments):
 
 @dataclass(frozen=True)
 class ServiceStart:
-    ok: bool
-    message: str
+    look: str  # The command that shows why a started service does not answer.
 
 
 STARTING = 'Starting service… Saved startup mouse choices will apply.'
+WAITING = 'Waiting for the background service to answer…'
+STOPPING = 'Background service stopping…'
+STOPPED = 'The background service has stopped.'
+START_SECONDS = 6  # A started service answers well within this.
+SAME_CHOICE = {'enable': 'control', 'disable': 'control'}  # Commands that undo each other.
+NOT_STARTED = 'The background service was started but does not answer. To see why, run “{}” in a terminal.'
 
 
 def start_service_process(path):
@@ -117,26 +137,32 @@ def start_service_process(path):
 
     On the default profile file the installed user unit runs the daemon, so
     systemd restarts it after a crash and stops it in order at logout. An
-    alternate --config, or no installed unit, keeps the detached spawn.
+    alternate --config, or no installed unit, keeps the detached spawn. Raises
+    RuntimeError when it could not be started.
     """
     if path.resolve() == default_path().resolve() and user_systemctl('cat', SERVICE_UNIT)[0] == 0:
+        user_systemctl('reset-failed', SERVICE_UNIT)  # Asking again counts, however often it failed before.
         status, message = user_systemctl('start', SERVICE_UNIT)
         if status == 0:
-            return ServiceStart(True, STARTING)
-        return ServiceStart(False, f'Could not start {SERVICE_UNIT}'
-                            + (f' (systemctl exit status {status})' if status is not None else '')
-                            + (f': {message}' if message else '.'))
+            return ServiceStart(f'journalctl --user -u {SERVICE_UNIT} -n 50')
+        raise RuntimeError(f'Could not start {SERVICE_UNIT}'
+                           + (f' (systemctl exit status {status})' if status is not None else '')
+                           + (f': {message}' if message else '.'))
     ok, _ = QProcess.startDetached(sys.executable, ['-m', 'gillete.cli', '--config', str(path), 'daemon'])
-    return ServiceStart(True, STARTING) if ok else ServiceStart(False, 'Could not start the service.')
+    if not ok:
+        raise RuntimeError('Could not start the service.')
+    return ServiceStart(shlex.join(['gillete', '--config', str(path), 'daemon']))
 
 
 class ServicePanel(QWidget):
     updated = Signal(object)
     command_finished = Signal(str, object)
     command_failed = Signal(str, str)  # A request that raised or that the service refused.
+    outcome = Signal(str)  # What a button here has done, once it has.
 
     POLL_VISIBLE_MS = 1000
     POLL_HIDDEN_MS = 30_000
+    SLOW_MS = 700  # A request that takes longer than this says that it is waiting.
 
     def __init__(self, store, parent=None):
         super().__init__(parent)
@@ -145,13 +171,22 @@ class ServicePanel(QWidget):
         self.stop_jobs = []
         self.last = None
         self.last_error = ''
+        self.trouble = ''  # Why a service that does run gave no status when it was last asked.
+        self.stopping = False  # From an accepted Stop until it is gone.
+        self.unasked = False  # Nobody waits for the start under way.
+        self.starting: tuple[float, str] | None = None  # When, and ServiceStart.look, until it answers.
         self.pending = []
+        self.asked = ''  # The command the job runs, when the user asked for it.
+        self.slow = QTimer(self)
+        self.slow.setSingleShot(True)
+        self.slow.setInterval(self.SLOW_MS)
+        self.slow.timeout.connect(lambda: self.info.setPlainText(WAITING))
         layout = QVBoxLayout(self)
         self.profile_names = {}
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
         label = QLabel('Runs program profiles, macros and repeat actions while the editor is closed. '
-                       'Pause other remappers before enabling a mouse. Live remapping is still being validated.')
+                       'Pause other remappers before enabling a mouse.')
         label.setWordWrap(True)
         layout.addWidget(label)
         tools = QHBoxLayout()
@@ -172,9 +207,9 @@ class ServicePanel(QWidget):
         tools.addWidget(quit_button)
         layout.addLayout(tools)
         self.labels, self.enable, self.disable = {}, {}, {}
-        for model, name in zip(MODELS, ('Naga V2 HyperSpeed', 'Naga V3 Pro')):
+        for model, name in MODEL_NAMES.items():
             row = QHBoxLayout()
-            self.labels[model] = QLabel(name + ' — disabled')
+            self.labels[model] = QLabel(name + ' · disabled')
             self.labels[model].setWordWrap(True)
             self.labels[model].setTextFormat(Qt.TextFormat.PlainText)
             row.addWidget(self.labels[model], 1)
@@ -215,56 +250,66 @@ class ServicePanel(QWidget):
             for label in self.labels.values():
                 label.setToolTip('')
 
+    def start_at_login(self):
+        """Start it as `gillete gui --start-service` does. Nobody is looking, so only a failure is worth a message."""
+        self.start_service()
+        self.unasked = True
+
     def start_service(self):
+        self.unasked = False
         # Repeated desktop/manual launches reuse the current daemon. Only an
         # absent socket starts a process; timeouts and config conflicts do not.
         self.send('ensure-service')
 
-    def spawn_service(self):
-        """Synchronous start, for callers already off the GUI thread; the panel's own path is ensure-service."""
-        self.service_started(start_service_process(self.store.path))
-
     def service_started(self, result):
-        self.info.setPlainText(result.message)
-        if not result.ok:
-            self.command_failed.emit('ensure-service', result.message)
+        self.info.setPlainText(STARTING)
+        self.trouble, self.stopping = '', False
+        self.starting = (time.monotonic(), result.look)
 
     def poll(self):
         self.send('status', quiet=True)
 
     def send(self, command, model=None, quiet=False, profile=None):
+        if not quiet and not self.slow.isActive():
+            self.slow.start()
         if self.job is not None:
             if not quiet:
-                item = (command, model, quiet, profile)
-                if item not in self.pending:
-                    self.pending.append(item)
+                # The newest choice for a mouse replaces an earlier one that has not been sent.
+                kind = SAME_CHOICE.get(command, command)
+                self.pending = [item for item in self.pending if (SAME_CHOICE.get(item[0], item[0]), item[1]) != (kind, model)]
+                self.pending.append((command, model, profile))
             return
-        async def run():
-            if command == 'pin':
-                return await select_profile(self.store, model, None if profile is None else profile)
-            try:
-                return await request('status' if command == 'ensure-service' else command,
-                                     model=model, profile=profile, config_path=self.store.path)
-            except (FileNotFoundError, ConnectionRefusedError):
-                if command == 'ensure-service':
-                    # No daemon: start one here, on the job's thread, so systemctl never blocks the window.
-                    return start_service_process(self.store.path)
-                raise
-        self.job = HardwareJob(lambda: asyncio.run(run()), self)
-        self.job.succeeded.connect(lambda data: self.succeeded(command, data))
-        self.job.failed.connect(lambda error: self.failed(error, quiet, command))
-        self.job.finished.connect(self.finished)
-        self.job.start()
+        self.asked = '' if quiet else command
+        self.job = job = HardwareJob(lambda: asyncio.run(self.ask(command, model, profile)), self)
+        job.succeeded.connect(lambda data: self.succeeded(command, data, model))
+        job.failed.connect(lambda error: self.failed(error, quiet, command, absent=isinstance(job.failure, ServiceNotRunning)))
+        job.finished.connect(self.finished)
+        job.start()
+
+    async def ask(self, command, model, profile):
+        """One request and its answer. Runs on a job's thread."""
+        if command == 'pin':
+            return await select_profile(self.store, model, profile)
+        try:
+            return await request('status' if command == 'ensure-service' else command,
+                                 model=model, profile=profile, config_path=self.store.path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if command == 'ensure-service':
+                # No daemon: start one here, on the job's thread, so systemctl never blocks the window.
+                return start_service_process(self.store.path)
+            raise
 
     def finished(self):
         if self.job is not None:
             self.job.deleteLater()
             self.job = None
+        self.slow.stop()
         if self.pending:
-            command, model, quiet, profile = self.pending.pop(0)
-            self.send(command, model, quiet, profile)
+            command, model, profile = self.pending.pop(0)
+            self.send(command, model, profile=profile)
 
-    def succeeded(self, command, data):
+    def succeeded(self, command, data, model=None):
+        self.slow.stop()
         if command == 'ensure-service' and isinstance(data, ServiceStart):
             self.service_started(data)
             return
@@ -272,31 +317,23 @@ class ServicePanel(QWidget):
             if data.status is not None:
                 self.status(data.status)
             else:
-                self.last = None
-                self.last_error = ''
-                self.start_button.setEnabled(True)
-                for model in MODELS:
-                    self.enable[model].setEnabled(False)
-                    self.disable[model].setEnabled(False)
-                    self.labels[model].setText(model.replace('_', ' ').title() + ' — service not running')
-                self.updated.emit(None)
-                self.info.setPlainText('Profile preference saved locally. The background service is not running; software control was not activated.')
-            self.command_finished.emit(command, data.status)
+                self.without_service('service not running')
+                self.info.setPlainText(
+                    'Profile preference saved locally. The background service is not running; software control was not activated.'
+                )
+            self.command_finished.emit(command, data)
             return
         if command == 'shutdown':
-            self.last = None
-            self.last_error = ''
-            self.start_button.setEnabled(True)
-            for model in MODELS:
-                self.enable[model].setEnabled(False)
-                self.disable[model].setEnabled(False)
-                self.labels[model].setText(model.replace('_', ' ').title() + ' — service stopping')
-            self.info.setPlainText('Background service stopping…')
-            self.updated.emit(None)
+            self.info.setPlainText(STOPPING)
+            self.stopping, self.trouble = True, ''
+            self.without_service('service stopping')
             self.command_finished.emit(command, None)
+            self.outcome.emit('The background service is stopping.')
             return
         self.status(data)
         self.command_finished.emit(command, data)
+        if model is not None and command in ('enable', 'disable'):
+            self.outcome.emit(control_outcome(command, data, model))
 
     def stop_actions(self):
         """Send stop-actions at once on its own request, never queued behind another one."""
@@ -316,43 +353,73 @@ class ServicePanel(QWidget):
             self.stop_jobs.remove(job)
         job.deleteLater()
 
-    def failed(self, error, quiet, command=''):
-        self.last_error = error
-        if quiet:
-            if self.last is not None:
-                self.info.setPlainText('Lost contact with the background service. ' + error)
-            self.last = None
+    def without_service(self, why, error=''):
+        """Forget the last status: until the service answers again it can only be started."""
+        self.last, self.last_error = None, error
+        with handing_on((self.start_button, self.quit_button)):
             self.start_button.setEnabled(True)
-            for model in MODELS:
+            for model, name in MODEL_NAMES.items():
                 self.enable[model].setEnabled(False)
                 self.disable[model].setEnabled(False)
-                self.labels[model].setText(model.replace('_', ' ').title() + ' — service status unavailable')
+                self.labels[model].setText(f'{name} · {why}')
             self.updated.emit(None)
+
+    def failed(self, error, quiet, command='', *, absent=False):
+        """A request failed; a `quiet` one was not asked for. `absent` when there is no service, not only no answer."""
+        self.slow.stop()  # Not only when the job has ended: it could still replace the reason.
+        self.last_error = error
+        if quiet:
+            known, self.trouble = self.trouble, '' if absent else error
+            if self.stopping:
+                if absent:
+                    self.stopping = False
+                    self.info.setPlainText(STOPPED)
+            elif self.last is not None:
+                self.info.setPlainText('Lost contact with the background service. ' + error)
+            elif self.trouble != known:
+                self.info.setPlainText(error)
+            self.without_service('service not running' if absent else 'service status unavailable', error)
+            if self.starting is not None and time.monotonic() - self.starting[0] >= START_SECONDS:
+                problem = NOT_STARTED.format(self.starting[1])
+                self.starting = None
+                self.info.setPlainText(problem)
+                self.command_failed.emit('ensure-service', problem)
         else:
+            if command == 'ensure-service':
+                self.starting = None
             self.info.setPlainText(error)
             self.command_failed.emit(command, error)
 
     def status(self, data):
         self.last = data
-        self.last_error = ''
+        self.last_error = self.trouble = ''
+        started, self.starting = self.starting is not None, None
+        with handing_on((self.start_button, self.quit_button), *zip(self.enable.values(), self.disable.values())):
+            self.show_status(data)
+        if started and not self.unasked:
+            self.outcome.emit('The background service is running.')
+
+    def show_status(self, data):
         self.start_button.setEnabled(False)
         lines = ['Focus monitoring: ' + ('refreshing active window' if data.get('focus_pending') and data['focus_available'] else
                                         'ready' if data['focus_available'] else data['focus_error'] or 'unavailable'),
                  'Suspend monitoring: ' + ('ready' if data['suspend_monitor'] else 'unavailable')]
         if data.get('emergency_shortcut'):
             lines.append('Active emergency stop: ' + data['emergency_shortcut'])
+        elif data.get('emergency_error'):
+            lines.append('Emergency stop is not bound: ' + data['emergency_error'])
         elif data.get('emergency_shortcut_configured'):
             lines.append('Emergency stop when enabling: ' + data['emergency_shortcut_configured'])
         if data.get('emergency_shortcut_restart_required'):
             lines.append('Saved emergency shortcut: ' + data['emergency_shortcut_saved']
                          + ' — stop and restart the background service to apply.')
-        for model, name in zip(MODELS, ('Naga V2 HyperSpeed', 'Naga V3 Pro')):
+        for model, name in MODEL_NAMES.items():
             state = data['devices'][model]
             retry = state.get('retry_in_ms', 0)
             phase = ('waking up' if state['active'] and state.get('waking') else
                      'asleep' if state['active'] and state.get('sleeping') else
                      'active' if state['active'] else
-                     'reconnects when the mouse is used' if state['requested'] and state.get('retry_on_input') else
+                     'reconnects when you move the mouse' if state['requested'] and state.get('retry_on_input') else
                      f'retrying in {(retry + 999) // 1000}s' if state['requested'] and retry else
                      'waiting to reconnect' if state['requested'] and state['error'] else
                      'starting' if state['requested'] else
@@ -379,9 +446,21 @@ class ServicePanel(QWidget):
         self.updated.emit(data)
 
     def shutdown_ui(self):
+        """Stop polling and finish what the user asked for, also what is still queued."""
         self.timer.stop()
-        self.pending.clear()
+        waiting, self.pending = self.pending, []
+        ended = []
         if self.job is not None:
             self.job.wait()
+            ended.append((self.asked, self.job.error))
+        for command, model, profile in waiting:
+            try:
+                asyncio.run(self.ask(command, model, profile))
+            except (OSError, RuntimeError, ValueError) as error:
+                ended.append((command, str(error) or type(error).__name__))
         for job in list(self.stop_jobs):
             job.wait()
+            ended.append(('stop-actions', job.error))
+        for command, error in ended:
+            if command and error:
+                print(f'gillete: {command} failed while the editor closed: {error}', file=sys.stderr)

@@ -1,7 +1,6 @@
 import asyncio
 from copy import deepcopy
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +9,7 @@ from gillete.model import MODELS
 from gillete.protocol import ProtocolError
 from gillete.profiles import ProfileStore
 from gillete.service import Daemon
+from session_helpers import FakeSession, idle_mouse
 
 
 def status(tmp_path):
@@ -20,14 +20,12 @@ def status(tmp_path):
 def test_idle_daemon_or_other_enabled_model_does_not_block_selected_mouse(tmp_path, model):
     daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
     other = next(m for m in MODELS if m != model)
-    daemon.requested.add(other)
-    daemon.startup_pending.add(other)
-    daemon.sessions[other] = SimpleNamespace(ready=True, engine=None,
-        device=SimpleNamespace(product_id=0xB4 if other == MODELS[0] else 0xE8,
-                               usb_path='/other-mouse', transport='2.4 GHz'))
+    daemon.supervisor.requested.add(other)
+    daemon.startup.pending.add(other)
+    daemon.supervisor.sessions[other] = FakeSession(idle_mouse(other, usb_path='/other-mouse'), ready=True)
     before = deepcopy(daemon.status())
     access.verify_status(before, model)
-    assert before == daemon.status() and other in daemon.requested
+    assert before == daemon.status() and other in daemon.supervisor.requested
 
 
 @pytest.mark.parametrize('phase', ['requested', 'active', 'starting', 'stopping', 'pending-startup'])

@@ -4,7 +4,7 @@ import pytest
 
 from gillete.model import MODELS
 from gillete.protocol import ProtocolError
-from gillete.reports import decode
+from gillete.reports import decode, decode_wired
 
 
 def test_v3_captured_side_and_body_button_reports():
@@ -38,7 +38,7 @@ def test_openrazer_translated_controls_and_unknown_inputs():
     with pytest.raises(ProtocolError):
         decode(MODELS[1], '00', b'\x08' + bytes(7))
     with pytest.raises(ProtocolError):
-        decode(MODELS[1], '02', bytes((0, 0, 1)) + bytes(5))
+        decode(MODELS[1], '02', bytes((0, 0, 2)) + bytes(5))
 
 
 def test_receiver_link_drop_reports_are_notifications_not_presses():
@@ -50,13 +50,17 @@ def test_receiver_link_drop_reports_are_notifications_not_presses():
 
 
 def test_unexpected_composite_report_ends_the_session_but_allows_a_retry():
-    from gillete.device_session import retryable_session_error
+    from gillete.session_errors import retryable_session_error
     # A consumer key in driver mode, or an unknown report ID, is not mapped;
     # the session restarts after restoring normal mode instead of giving up.
-    for raw in (bytes((2, 0xE9, 0)) + bytes(13), bytes((7,)) + bytes(15)):
-        with pytest.raises(ProtocolError) as error:
-            decode(MODELS[1], '01', raw)
-        assert retryable_session_error(error.value)
+    # So does a side plate whose kind could not be read: the next session asks for it again.
+    for interface, raw in (('01', bytes((2, 0xE9, 0)) + bytes(13)), ('01', bytes((7,)) + bytes(15)),
+                           ('01', bytes((4, 0x59))), ('00', b'\x08' + bytes(7)), ('00', bytes(9)),
+                           ('02', bytes(9)), ('02', b'\0\0' + b'\3' * 6), ('01', bytes((1, 0)))):
+        for read in (decode, decode_wired):
+            with pytest.raises(ProtocolError) as error:
+                read(MODELS[1], interface, raw)
+            assert retryable_session_error(error.value), raw
     with pytest.raises(ProtocolError) as error:
         decode(MODELS[0], '01', bytes((4, 0x59)) + bytes(14))  # V3-only control on the V2
     assert not retryable_session_error(error.value)

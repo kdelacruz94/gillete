@@ -1,6 +1,6 @@
 import pytest
 
-from gillete.protocol import ProtocolError
+from gillete.protocol import UnexpectedInput
 from gillete.raw_keyboard import keyboard_usages
 
 
@@ -18,7 +18,8 @@ def test_composite_other_reports_are_not_misclassified_as_keyboard():
 
 def test_modifiers_and_rollover():
     assert keyboard_usages(bytes.fromhex("0300040000000000"), numbered=False) == {0xE0, 0xE1, 4}
-    with pytest.raises(ProtocolError):
-        keyboard_usages(bytes.fromhex("0000010101010101"), numbered=False)
-    with pytest.raises(ProtocolError):
-        keyboard_usages(bytes([1, 0]), numbered=True)
+    assert keyboard_usages(bytes.fromhex("0200010101010101"), numbered=False) is None  # More keys than it has room for.
+    assert keyboard_usages(bytes([1, 0]) + b"\1" * 14, numbered=True) is None
+    for raw, numbered in ((bytes.fromhex("0000020202020202"), False), (bytes(7), False), (bytes([1, 0]), True)):
+        with pytest.raises(UnexpectedInput):
+            keyboard_usages(raw, numbered=numbered)

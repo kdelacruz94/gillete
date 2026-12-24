@@ -7,42 +7,18 @@ import sys
 from evdev import ecodes
 import pytest
 
-from gillete import guided_service as guided
-from gillete.compile_onboard import CONTROL_IDS, encode_action
+from gillete.lab import guided_service as guided
 from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
-from gillete.hardware import Snapshot
 from gillete.hypershift import resolve_action
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import Action, MODEL_CONTROLS, MODELS, Profile, Step
-from gillete.onboard import Location, durable_json
+from gillete.durable import durable_json
 from gillete.profiles import ProfileStore, Window
 from gillete.stored_actions import decode, from_snapshot, unresolved
-from gillete.validation_plan import RETIRED_V2_MACROS, action_label, assert_unchanged, bind_window, build, controls
-
-
-def snapshot(model):
-    records = {Location(1, c, l): bytes((1, c, 0)) + encode_action(Action('keys', keys=('KEY_1',)), model)
-               for c in CONTROL_IDS[model].values() for l in (0, 1)}
-    def put(control, shifted, function):
-        where = Location(1, CONTROL_IDS[model][control], int(shifted))
-        records[where] = bytes((1, where.control, 1)) + function
-    for shifted in (False, True):
-        put('left_click', shifted, encode_action(Action('keys', keys=('BTN_LEFT',)), model))
-        put(controls(model)[0], shifted, encode_action(Action('hypershift', playback='held'), model))
-        put('dpi_down', shifted, encode_action(Action('dpi', target='down'), model))
-    if model == MODELS[0]:
-        for control in RETIRED_V2_MACROS:
-            put(control, True, bytes.fromhex('05020000000000'))
-        for control, shifted, value in (('wheel_tilt_left', False, '0d04004b008e00'),
-                                       ('wheel_tilt_right', False, '0d04004e008e00'),
-                                       ('left_click', True, '0e0301008e0000'),
-                                       ('side_7', True, '0d04001c008e00')):
-            put(control, shifted, bytes.fromhex(value))
-    else:
-        put('profile_button', False, encode_action(Action('device', target='onboard_profile_cycle'), model))
-    return Snapshot(0xB4 if model == MODELS[0] else 0xE8, model, 'private-test-identity', 1, (1,), 1,
-                    set(CONTROL_IDS[model].values()), records, {'dpi': '01', 'stages': '02', 'polling': '01'})
+from gillete.lab.validation_plan import RETIRED_V2_MACROS, action_label, assert_unchanged, bind_window, build, controls
+from lab_helpers import Child
+from mouse_helpers import snapshot
 
 
 @pytest.mark.parametrize('model', MODELS)
@@ -180,18 +156,6 @@ def test_prepare_is_read_only_private_and_run_rejects_stale_settings(tmp_path, m
     assert not (directory / 'run').exists()
 
 
-class Child:
-    def __init__(self, pid):
-        self.pid, self.returncode = pid, None
-        self.terminated = False
-    async def wait(self):
-        if self.returncode is None:
-            raise AssertionError('Mock child should already have stopped')
-        return self.returncode
-    def terminate(self):
-        self.terminated, self.returncode = True, 0
-
-
 @pytest.mark.parametrize('failure', ['none', 'window_closed', 'wrong_service', 'readiness_disk_full'])
 def test_controller_binds_commands_waits_for_profile_and_cleans_up(tmp_path, monkeypatch, failure):
     directory, before = prepare_fake(tmp_path, monkeypatch)
@@ -207,7 +171,7 @@ def test_controller_binds_commands_waits_for_profile_and_cleans_up(tmp_path, mon
         original_write(path, doc)
     monkeypatch.setattr(guided, 'durable_json', write)
     async def spawn(*args, **kwargs):
-        if 'gillete.validation_pad' in args:
+        if 'gillete.lab.validation_pad' in args:
             pad.title = args[args.index('--title') + 1]
             if failure == 'window_closed': pad.returncode = 0
             return pad

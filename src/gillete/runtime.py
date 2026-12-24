@@ -62,6 +62,12 @@ class Router:
     def held(self):
         return frozenset().union(*self.groups.values())
 
+    def release_all(self):
+        """The mouse stopped sending: forget what it held. The engine is cancelled separately."""
+        self.groups.clear()
+        if self.trace is not None:
+            self.trace.held = frozenset()
+
     async def feed(self, frame: Frame, *, activate=True):
         before = self.held
         self.groups[frame.source] = frame.controls

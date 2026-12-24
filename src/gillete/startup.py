@@ -18,15 +18,22 @@ class AutostartEntry:
     def __init__(self, config_path, path=None, executable=None):
         root = Path(os.environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config'))
         self.path = path or root / 'autostart/org.gillete.Gillete.desktop'
-        executable = executable or sys.executable
-        if '=' in executable:
+        self.executable = executable or sys.executable
+        # A linked profiles.json (a dotfiles folder) keeps its own name: the macros and the
+        # device settings are beside the link, not beside the file it points to.
+        self.config_path = config_path.parent.resolve() / config_path.name
+
+    @property
+    def contents(self):
+        """The whole file. Raises ValueError when it cannot name this Gillete or its profiles."""
+        if '=' in self.executable:
             raise ValueError('The desktop launcher cannot use an executable path containing =')
-        argv = [executable, '-m', 'gillete.cli', '--config', str(config_path.resolve()),
+        argv = [self.executable, '-m', 'gillete.cli', '--config', str(self.config_path),
                 'gui', '--background', '--start-service']
-        self.contents = ('[Desktop Entry]\nType=Application\nName=Gillete\n'
-                         'Comment=Mouse profiles and background service\nIcon=input-mouse\n'
-                         'Terminal=false\nOnlyShowIn=Hyprland;\n'
-                         'Exec=' + ' '.join(desktop_argument(v) for v in argv) + '\n').encode()
+        return ('[Desktop Entry]\nType=Application\nName=Gillete\n'
+                'Comment=Mouse profiles and background service\nIcon=input-mouse\n'
+                'Terminal=false\nOnlyShowIn=Hyprland;\n'
+                'Exec=' + ' '.join(desktop_argument(v) for v in argv) + '\n').encode()
 
     def enabled(self):
         try:
@@ -43,15 +50,16 @@ class AutostartEntry:
         before = self.enabled()
         if enabled == before:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not enabled:
             self.path.unlink()
         else:
+            contents = self.contents
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # Link a complete temporary file without overwriting a competing entry.
             fd, temporary = tempfile.mkstemp(prefix='.gillete-', dir=self.path.parent)
             try:
                 with os.fdopen(fd, 'wb') as file:
-                    file.write(self.contents)
+                    file.write(contents)
                     file.flush()
                     os.fsync(file.fileno())
                 os.link(temporary, self.path)

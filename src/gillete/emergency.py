@@ -7,13 +7,12 @@ the stop. A variant another program already uses is skipped and reported.
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import shlex
 import sys
 
+from .durable import durable_json, runtime_directory
 from .hyprland_ipc import hyprctl as hyprland_query
-from .onboard import durable_json
 from .stop_shortcut import DEFAULT, StopShortcut
 
 
@@ -31,7 +30,7 @@ class EmergencyShortcut:
         self.binding = None
         self.variants = {}  # label -> binding of each variant Gillete bound
         self.skipped = []  # variant labels left to another program's bind
-        self.receipt = receipt or Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'gillete/emergency.json'
+        self.receipt = receipt or runtime_directory() / 'gillete/emergency.json'
         self.command = shlex.join(['/usr/bin/env', f'PYTHONPATH={Path(__file__).resolve().parent.parent}',
                                    sys.executable, '-m', 'gillete.cli', 'control', 'stop-actions'])
         self.description = 'Gillete emergency stop ' + hashlib.sha256(self.command.encode()).hexdigest()[:16]
@@ -201,7 +200,10 @@ class EmergencyShortcut:
                 self.journal('installed')
                 await self.install_variants()
                 return
-            raise BindCollision(self.label + ' is already bound in Hyprland; choose another emergency shortcut in Startup and restart the service')
+            raise BindCollision(
+                self.label + " is already bound in Hyprland; choose another emergency stop shortcut in the editor's "
+                'settings and restart the service'
+            )
         # Hyprland 0.55+ supports Lua; 0.57 removed keyword config requests.
         # Query registered state after either API instead of trusting an "ok".
         code = ('hl.bind(' + json.dumps(self.shortcut.lua) + ', hl.dsp.exec_cmd('

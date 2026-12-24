@@ -78,7 +78,7 @@ on a card. They do not evaluate every rendered pixel, photo or desktop theme.
 Run the repository check with the systemd tests enabled. For focused coverage,
 run the GUI tests in [test_gui_a.py](../tests/test_gui_a.py),
 [test_gui.py](../tests/test_gui.py) and
-[test_tranche4_gui_fixes.py](../tests/test_tranche4_gui_fixes.py).
+[test_editor_panels.py](../tests/test_editor_panels.py).
 Use disposable profiles and simulated device discovery. Keep startup, recording,
 remapping and physical writes off when checking a live desktop.
 

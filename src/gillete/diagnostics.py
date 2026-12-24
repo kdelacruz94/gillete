@@ -73,28 +73,62 @@ def findings(device, devices, *, uinput_access=None, service=None, service_error
         rows.append(Finding('Software input', access([*raw, *events]),
                             'Read access is required for the three raw input interfaces and all evdev nodes. '
                             'Readable nodes may still be owned by another remapper.'))
-    rows.append(Finding('Generated input', 'Accessible' if uinput_access is True else 'Access missing' if uinput_access is False else 'Unknown',
-                        '/dev/uinput must be writable for software mappings. No virtual keyboard or mouse was created by this check.'))
+    rows.append(
+        Finding(
+            'Generated input',
+            'Accessible' if uinput_access is True else 'Access missing' if uinput_access is False else 'Unknown',
+            '/dev/uinput must be writable for software mappings. No virtual keyboard or mouse was created by this check.',
+        )
+    )
     missing_access = {row.name for row in rows if row.status == 'Access missing'}
     if missing_access:
         hints = []
         if 'Mouse configuration' in missing_access:
             hints.append('Use the scoped Gillete udev rule with an active desktop session, then refresh.')
-        if missing_access & {'Software input', 'Generated input'}:
-            hints.append('Add your user to the input group (for /dev/input/event* and /dev/uinput) and log back in.')
+        if 'Software input' in missing_access:
+            hints.append('Add your user to the input group (for /dev/input/event*) and log back in.')
+        if 'Generated input' in missing_access:
+            hints.append('The udev rule of the Gillete package lets the input group write /dev/uinput: install it, '
+                         'join that group and restart the computer.')
         hints.append('A disconnected node can also lose access. Run the editor as your normal user.')
         rows.append(Finding('Permission guidance', 'Action needed', ' '.join(hints)))
 
     if not service:
-        rows.extend((Finding('Background service', 'Not reachable' if service_error else 'Not checked', service_error or 'No current service status is available.'),
-                     Finding('Input ownership', 'Not tested',
-                             'Diagnostics never attempts an exclusive input grab. Enable software control only after suspending another remapper for this mouse.')))
+        rows.extend(
+            (
+                Finding(
+                    'Background service',
+                    'Not reachable' if service_error else 'Not checked',
+                    service_error or 'No current service status is available.',
+                ),
+                Finding(
+                    'Input ownership',
+                    'Not tested',
+                    'Diagnostics never attempts an exclusive input grab. Enable software control only '
+                    'after suspending another remapper for this mouse.',
+                ),
+            )
+        )
         return rows
 
-    rows.append(Finding('Desktop monitoring', 'Ready' if service.get('focus_available') and not service.get('focus_pending') and service.get('suspend_monitor') and not service.get('suspended') else 'Waiting',
-                        'Focus and suspend monitoring are available.' if service.get('focus_available') and not service.get('focus_pending') and service.get('suspend_monitor') and not service.get('suspended') else
-                        'Software activation waits for current focus details, focus and suspend monitoring and an awake desktop. '
-                        + (service.get('focus_error') or '')))
+    rows.append(
+        Finding(
+            'Desktop monitoring',
+            'Ready'
+            if service.get('focus_available')
+            and not service.get('focus_pending')
+            and service.get('suspend_monitor')
+            and not service.get('suspended')
+            else 'Waiting',
+            'Focus and suspend monitoring are available.'
+            if service.get('focus_available')
+            and not service.get('focus_pending')
+            and service.get('suspend_monitor')
+            and not service.get('suspended')
+            else 'Software activation waits for current focus details, focus and suspend monitoring and an awake desktop. '
+            + (service.get('focus_error') or ''),
+        )
+    )
     state = service.get('devices', {}).get(device.model, {})
     route = state.get('transport')
     same = route is not None and (route.get('product'), route.get('usb_path')) == device_key(device)
@@ -105,7 +139,8 @@ def findings(device, devices, *, uinput_access=None, service=None, service_error
         detail = 'The service reports this exact USB transport. Use Software control to disable it before direct mouse-memory operations.'
     elif other:
         phase, ownership = 'Other transport', 'Not tested here'
-        detail = f"The service reports USB 1532:{route['product']:04x} on port {Path(route['usb_path']).name}; this selected transport is not its session."
+        detail = (f"The service reports USB 1532:{route['product']:04x} on port {Path(route['usb_path']).name}; "
+                  'this selected transport is not its session.')
     elif state.get('active'):
         phase, ownership = 'Active for model', 'Exact transport unknown'
         detail = 'The running service did not report its USB route. Restart it before relying on transport-specific ownership information.'
@@ -128,78 +163,55 @@ def findings(device, devices, *, uinput_access=None, service=None, service_error
     if service.get('configuration_error'):
         rows.append(Finding('Profile configuration', 'Error', service['configuration_error']))
     rows.append(Finding('Emergency shortcut', 'Installed' if service.get('emergency_shortcut') else 'Not installed',
-                        service.get('emergency_shortcut') or
+                        service.get('emergency_shortcut') or service.get('emergency_error') or
                         ('The service checks ' + service.get('emergency_shortcut_configured', 'the configured shortcut')
                          + ' before enabling a mouse.')))
     return rows
 
 
 def feature_validation(product):
-    """Evidence for the development hardware, not a current-unit test result."""
+    """What was tried on the two development mice. It says nothing about the mouse that is connected now."""
     if product not in (0xB4, 0xE8):
-        return [Finding('Wired read-only inspection', 'Live reads passed',
-                        'Development cable interface00 returned unchanged firmware, inventory, bindings and settings. '
-                        'This is getter evidence only.'),
-                Finding('Wired physical controls', 'Captured on device',
-                        'All 25 controls and two simultaneous button combinations were captured with hid-generic. '
-                        'Normal mode and unchanged saved state were verified afterward.'),
-                Finding('Wired software control and HyperShift', 'Complete suite passed',
-                        'All 50 normal/HyperShift pairs passed source/desktop checks, including the trigger. '
-                        'Read/software support requires the captured hid-generic descriptors and firmware1.1; '
-                        'normal mode, 50 saved bindings and 1600 DPI were verified restored. Wider lifecycle tests remain separate.'),
-                Finding('Wired onboard saves', 'Unavailable',
-                        'The isolated normal side12 F24 write/tap/restoration passed. A cable-cycle test '
-                        'read retained F24, then lost the device before capturing the tap; later recovery '
-                        'verified the original state and 1600 DPI. Full retention, other binding families '
-                        'and native macros remain unverified; ordinary onboard saves stay disabled.')]
-    count = 21 if product == 0xB4 else 25
-    return [Finding('Physical controls', 'Captured on device',
-                    f'All {count} controls were identified on the development receiver. '
-                    'Software mapping and saved-mapping acceptance are reported separately below.'),
-            Finding('Every-control software mapping', 'Live test passed',
-                    f'All {count * 2} normal/HyperShift control pairs passed with routed mouse edges and desktop key pairs, '
-                    'including the trigger through an alternate trigger. Original state restoration verified. '
-                    'Native saves and wider lifecycle acceptance remain separate.'),
-            Finding('Saved mappings and held HyperShift', 'Partially verified',
-                    'Side 12 F24/F23 tests survived a mouse power cycle. Receiver replug and broader assignment tests remain pending.'),
-            Finding('Program profiles, macros and turbo', 'Live examples passed' if product == 0xE8 else 'Live test pending',
-                    'V3 examples passed F24/F23, Ctrl+K then M, toggle-1 and focus cancellation. Full lifecycle acceptance remains pending.'
-                    if product == 0xE8 else 'All 42 control/layer mappings passed; V2 live macro/turbo and focus-cancellation examples remain pending.'),
-            Finding('Macro recording and program launches', 'Implemented',
-                    'Linux service features; full desktop acceptance is pending.'),
-            Finding('DPI stages and polling rate', 'Live write test pending',
-                    'Editing, journaling and restoration are implemented; saved-stage and polling-rate write acceptance is pending.'),
-            Finding('High-speed polling', 'Diagnostic prepared' if product == 0xE8 else 'Unavailable',
-                    'An opt-in receiver diagnostic compares profile/high-speed getter codes without setters. '
-                    'Synapse selects these paths conditionally; effective routing and measured rates remain unverified. '
-                    'The settings editor still offers only 125, 500 and 1000 Hz.' if product == 0xE8 else
-                    'V3 source encodings do not establish V2 high-speed polling support.'),
-            Finding('Scalar sensitivity', 'Live examples passed' if product == 0xE8 else 'Live write test pending',
-                    'The development V3 accepted 1200 DPI in normal and temporary driver mode. '
-                    'Readback retained it across the reported off/on cycle and an observed receiver replug. '
-                    'Original state was restored; this does not prove which memory technology stores the value.'
-                    if product == 0xE8 else 'V3 sensitivity results do not establish the V2 setter or retention behavior.'),
-            Finding('Per-program hardware DPI', 'Unavailable',
-                    'Automatic focus-driven DPI changes remain disabled. V3 scalar sensitivity tests passed, '
-                    'but the value survives off/on and receiver replug; service integration and restoration need acceptance.'
-                    if product == 0xE8 else
-                    'V2 sensitivity writes and service integration need acceptance before focus switching can change DPI.'),
-            Finding('Native onboard macros and turbo', 'Partially verified' if product == 0xE8 else 'Unavailable',
-                    'The development V3 receiver firmware1.1 passed once-only native keyboard playback, '
-                    'shared objects, HyperShift and a reported off/on retention test. Native save admits only '
-                    'once-only keyboard sequences and counted single-key macros. The combined Ctrl+K then M, '
-                    'three-count F24, retention and zero-setting-write reuse test passed. Held/toggle/turbo, '
-                    'counted multi-key sequences and native '
-                    'F13–F23 desktop mapping still need acceptance. Full software actions use the Linux service.'
-                    if product == 0xE8 else
-                    'The V2 Synapse model disables onboard macro storage; its saved macro references do not '
-                    'establish standalone playback. Use the Linux service for macros and turbo.'),
-            Finding('Onboard slots', 'One slot' if product == 0xB4 else 'Inventory only',
-                    'V2 exposes one stored slot; the active mirror is not another saved profile.' if product == 0xB4 else
-                    'V3 advertises up to five slots. Read the mouse for its assigned slots; '
-                    'new-slot initialization, lossless restoration and native selection remain unverified.'),
-            Finding('Native storage compaction', 'Unavailable',
-                    'Managed unused macro deletion is implemented for the development V3 firmware1.1, with live acceptance pending. '
-                    'Deletion may leave recyclable bytes. The traced Synapse format/rebuild omits settings and opaque data; '
-                    'it cannot yet preserve arbitrary mouse state.' if product == 0xE8 else
-                    'V2 onboard macro storage is not admitted; V3 reclamation paths do not establish V2 support.')]
+        return [
+            Finding('Remapping', 'Live test passed',
+                    'All 25 controls in both layers, 50 pairs, with the saved state unchanged afterwards. It needs '
+                    'firmware 1.1 and the hid-generic driver.'),
+            Finding('Reading settings and saved mappings', 'Live reads passed',
+                    'Firmware, inventory, mappings and settings read the same twice.'),
+            Finding('Changing settings', 'Not offered', 'No setting was ever written over the cable.'),
+            Finding('Saving to the mouse', 'Not offered',
+                    'One saved key worked and was restored. After a cable cycle it read back, but the key press was '
+                    'never seen, so saving over the cable stays off.')]
+    v2 = product == 0xB4
+    count = 21 if v2 else 25
+    return [
+        Finding('Remapping', 'Live test passed',
+                f'All {count} controls in both layers, {count * 2} pairs, with real presses and the keys that arrived. '
+                'In daily use since 28 November 2026.'),
+        Finding('Profiles, macros and HyperShift', 'In daily use',
+                'Program profiles, pins, held HyperShift, macros, repeats that stop on a focus change, the emergency '
+                'stop and startup at login were each tried in November 2026.'),
+        Finding('Sleep, suspend and reconnecting', 'Partly tried',
+                'Suspending the computer was tried in November 2026. What brings the buttons back after the mouse '
+                'itself slept, and what holds a suspend until the mouse is released, changed since and has only run '
+                'with simulated mice.'),
+        Finding('DPI and polling rate', 'Partly tried',
+                'Every change is read back from the mouse, so one that did not take is reported. '
+                + ('Whether the DPI comes back after switching the V2 off and on is not confirmed.' if v2 else
+                   '1200 DPI survived switching the V3 off and on and a receiver replug.')),
+        Finding('Power and sensor settings' if v2 else 'Power, lighting, wheel and sensor settings', 'Partly tried',
+                'Every change is read back from the mouse, so one that did not take is reported. What each value does '
+                'to the battery or the sensor was not measured.'),
+        Finding('Saved mappings', 'Partly tried',
+                'Keys saved on side 12 survived switching the mouse off and on. Other kinds of assignment and a '
+                'receiver replug were not tried.'),
+        Finding('Macros saved on the mouse', 'Not offered' if v2 else 'Partly tried',
+                'Synapse does not store macros on this mouse either. Use software macros.' if v2 else
+                'Key sequences played once and counted single keys worked with firmware 1.1, also after switching the '
+                'mouse off and on. Held, toggled and repeated macros on the mouse were not tried and are not offered. '
+                'Deleting unused ones was only simulated.'),
+        Finding('Onboard slots', 'One slot' if v2 else 'Read only',
+                'This mouse stores one set of assignments.' if v2 else
+                'The assigned slots can be read. Setting up another slot, or switching slots from here, is not offered.'),
+        Finding('Polling above 1000 Hz', 'Not offered', 'It was not tried on this mouse.'),
+    ]

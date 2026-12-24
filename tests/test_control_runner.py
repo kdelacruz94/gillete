@@ -4,14 +4,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from gillete import guided_service as guided
-from gillete.control_validation import ALTERNATE, validate_results
-from gillete.hardware import read_journal
+from gillete.lab import guided_service as guided
+from gillete.lab.control_validation import ALTERNATE, validate_results
+from gillete.durable import read_journal
 from gillete.model import MODELS
-from gillete.onboard import durable_json
+from gillete.durable import durable_json
 from gillete.profiles import ProfileStore, Window
-from test_control_validation import Clock, complete_report
-from test_guided_service import Child, snapshot
+from lab_helpers import Child, Clock, complete_report
+from mouse_helpers import snapshot
 
 
 def prepared(tmp_path, monkeypatch, model=MODELS[0]):
@@ -43,7 +43,9 @@ def test_prepare_reviews_every_layer_and_run_rejects_a_changed_recipe_without_ac
     assert not (directory / 'run').exists()
 
 
-@pytest.mark.parametrize('failure', ['none', 'closed-after-coverage', 'incomplete', 'tampered', 'changed-session', 'wrong-route', 'ready-disk-full'])
+@pytest.mark.parametrize(
+    'failure', ['none', 'closed-after-coverage', 'incomplete', 'tampered', 'changed-session', 'wrong-route', 'ready-disk-full']
+)
 def test_control_runner_attests_the_session_recomputes_taps_and_always_restores(tmp_path, monkeypatch, failure, capsys):
     directory, before, device = prepared(tmp_path, monkeypatch)
     clock = Clock()
@@ -70,7 +72,7 @@ def test_control_runner_attests_the_session_recomputes_taps_and_always_restores(
             pad.returncode = 0
     monkeypatch.setattr(guided, 'durable_json', write)
     async def spawn(*args, **kwargs):
-        if 'gillete.control_pad' in args:
+        if 'gillete.lab.control_pad' in args:
             pad.title = args[args.index('--title') + 1]
             pad.nonce = args[args.index('--nonce') + 1]
             return pad

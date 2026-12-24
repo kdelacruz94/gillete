@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 
-from gillete.service import request
+from gillete.control_client import request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,12 +44,12 @@ pytestmark = pytest.mark.skipif(os.environ.get('GILLETE_SYSTEMD_TESTS') != '1',
 
 # The unit's main process runs the daemon in the same event loop that first starts
 # one harmless program through the launch path, as a mouse button would
-# (DeviceSession.launch), and records each launched pid.
+# (the session's Launcher), and records each launched pid.
 MAIN = '''
 import asyncio, sys
 from pathlib import Path
 from types import SimpleNamespace
-from gillete import device_session
+from gillete import applications
 from gillete.device_session import DeviceSession
 from gillete.focus import ProfileCoordinator
 from gillete.model import Action
@@ -57,17 +57,17 @@ from gillete.profiles import Configuration, ProfileStore
 from gillete.service import Daemon
 
 pids = Path(sys.argv[1])
-spawn = device_session.start_detached
+spawn = applications.start_detached
 def recorded(argv):
     process = spawn(argv)
     with pids.open('a') as file:
         file.write(f'{process.pid}\\n')
     return process
-device_session.start_detached = recorded
+applications.start_detached = recorded
 
 async def main():
-    session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), pids.parent, None)
-    await session.launch(Action('launch', argv=('sleep', '300')))
+    session = DeviceSession(SimpleNamespace(product_id=0xB4), ProfileCoordinator(Configuration()), pids.parent, None)
+    await session.launcher.launch(Action('launch', argv=('sleep', '300')))
     assert not session.action_error, session.action_error
     await Daemon(ProfileStore()).run()
 asyncio.run(main())

@@ -31,7 +31,9 @@ def main():
 
     class Pad(QLabel):
         def eventFilter(self, watched, event):
-            if event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.nativeScanCode() in range(ecodes.KEY_F13 + 8, ecodes.KEY_F24 + 9):
+            if event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.nativeScanCode() in range(
+                ecodes.KEY_F13 + 8, ecodes.KEY_F24 + 9
+            ):
                 events.append({'key': int(event.key()), 'name': Qt.Key(event.key()).name,
                                'scan': event.nativeScanCode(), 'keysym': event.nativeVirtualKey(),
                                'down': event.type() == QEvent.Type.KeyPress})

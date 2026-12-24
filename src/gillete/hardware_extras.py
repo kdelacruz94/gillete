@@ -16,15 +16,11 @@ Wired V3 (0xE7) writes remain gated pending separate physical retention validati
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
-import os
-from pathlib import Path
 from typing import Any
 
-from .onboard import durable_json
-from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
+from .journaled_write import DraftWrite
+from .protocol import Command, DeviceStatusError, ProtocolError, unanswered
 
 WIRELESS_PRODUCTS = (0xB4, 0xE8)
 ALL_PRODUCTS = (0xB4, 0xE7, 0xE8)
@@ -100,14 +96,10 @@ def _try_query(io, command: Command):
         raise ProtocolError('Unallowlisted hardware-extras getter')
     try:
         return io._exchange(command), None
-    except DeviceUnavailable:
-        raise
-    except DeviceStatusError as error:
-        if error.status in (1, 4):
-            raise
-        return None, f'status {error.status}'
     except (OSError, ProtocolError) as error:
-        return None, str(error)
+        if unanswered(error):
+            raise  # That says nothing about whether the mouse has it.
+        return None, f'status {error.status}' if isinstance(error, DeviceStatusError) else str(error)
 
 
 def decode_wheel_mode_name(raw: bytes) -> str:
@@ -226,31 +218,16 @@ class ExtrasDraft:
 
 
 def requested_fields(draft: ExtrasDraft, product: int) -> list[str]:
-    fields = []
-    v3_only = (
-        ('wheel_mode', draft.wheel_mode),
-        ('smart_reel_auto', draft.smart_reel_auto),
-        ('smart_reel_level', draft.smart_reel_level),
-        ('scroll_stage', draft.scroll_stage),
-        ('scroll_acceleration', draft.scroll_acceleration),
-        ('scroll_accel_level', draft.scroll_accel_level),
-        ('scroll_browsing_mode', draft.scroll_browsing_mode),
-    )
-    for name, value in v3_only:
-        if value is not None:
-            if product != 0xE8:
-                raise ProtocolError(f'{name.replace("_", " ").capitalize()} is supported only on the wireless V3 Pro')
-            fields.append(name)
-    if draft.smart_tracking is not None:
-        fields.append('smart_tracking')
-    if draft.lift_off_distance is not None:
-        fields.append('lift_off_distance')
-    return fields
+    names = [name for name in EXTRAS_SPECS if getattr(draft, name) is not None]
+    for name in names:
+        if product not in EXTRAS_SPECS[name][4]:
+            raise ProtocolError(f'{name.replace("_", " ").capitalize()} is supported only on the wireless V3 Pro')
+    return names
 
 
 def encode_field(name: str, value, before: bytes | None = None) -> bytes:
     if name == 'wheel_mode':
-        if value not in WHEEL_MODE_BY_NAME:
+        if not isinstance(value, str) or value not in WHEEL_MODE_BY_NAME:
             raise ProtocolError('Wheel mode must be one of: tactile, free_spin, smart_reel')
         return bytes((1, WHEEL_MODE_BY_NAME[value]))
     if name == 'smart_reel_auto':
@@ -264,7 +241,7 @@ def encode_field(name: str, value, before: bytes | None = None) -> bytes:
         prefix = before[0] if before and len(before) == 2 else 1
         return bytes((prefix, value))
     if name == 'scroll_stage':
-        if value not in SCROLL_STAGE_BY_NAME:
+        if not isinstance(value, str) or value not in SCROLL_STAGE_BY_NAME:
             raise ProtocolError('Scroll stage must be one of: standard, distinct, ultra_fine, adaptive, smooth_scroll, custom')
         profile = before[0] if before and len(before) == 2 and 1 <= before[0] <= 5 else 1
         return bytes((profile, SCROLL_STAGE_BY_NAME[value]))
@@ -284,7 +261,7 @@ def encode_field(name: str, value, before: bytes | None = None) -> bytes:
         s = before[1] if before and len(before) == 3 else PROXIMITY_SENSOR
         return bytes((c, s, 1 if value else 0))
     if name == 'lift_off_distance':
-        if value not in LIFT_SETTING_BY_NAME:
+        if not isinstance(value, str) or value not in LIFT_SETTING_BY_NAME:
             raise ProtocolError('Lift-off distance must be one of: low, medium, high, asymmetric_1_2, asymmetric_1_3, asymmetric_2_3')
         c = before[0] if before and len(before) == 4 else PROXIMITY_CLASS
         s = before[1] if before and len(before) == 4 else PROXIMITY_SENSOR
@@ -310,121 +287,23 @@ def validate_field_bytes(name: str, raw: bytes, product: int):
     decoders[name](raw)
 
 
-class ExtrasTransaction:
-    def __init__(self, io, journal: Path, serial: str, mode: int = 0, owner: str | None = None):
-        self.io, self.path, self.serial = io, journal, serial
-        self.mode, self.owner = mode, owner
+class ExtrasTransaction(DraftWrite):
+    kind, label, subject, specs = 'device-extras', 'Scroll/sensor', 'scroll and sensor', EXTRAS_SPECS
 
-    def guard(self):
-        if self.io.product == 0xE7:
-            raise ProtocolError('Wired scroll and sensor writes still need hardware validation')
-        if self.io.product not in WIRELESS_PRODUCTS or not self.serial or self.io.device_serial() != self.serial:
-            raise ProtocolError('Mouse identity differs from the prepared scroll/sensor transaction')
-        if self.mode not in (0, 3) or self.io.execute(Command(0, 0x84, bytes(2))) != bytes((self.mode, 0)):
-            raise ProtocolError('Mouse input mode changed before scroll/sensor operation')
+    def get(self, name):
+        raw = super().get(name)
+        return raw[:2] if name == 'smart_reel_auto' else raw
 
-    def read(self, names) -> dict[str, bytes]:
-        result = {}
-        for name in EXTRAS_SPECS:
-            if name in names:
-                category, _setter, getter, payload, _products = EXTRAS_SPECS[name]
-                raw = self.io._exchange(Command(category, getter, payload))
-                if name == 'smart_reel_auto' and len(raw) >= 2:
-                    raw = raw[:2]
-                result[name] = raw
-        return result
+    def wire(self, name, value):
+        # This one setter takes a full-length payload; the value is its first two bytes.
+        return value.ljust(80, b'\0') if name == 'smart_reel_auto' else value
 
-    def write(self, values: dict[str, bytes], selected=None):
-        for name, (category, setter, _getter, _payload, _products) in EXTRAS_SPECS.items():
-            if name in values and (selected is None or name in selected):
-                wire = values[name]
-                if name == 'smart_reel_auto' and len(wire) < 80:
-                    wire = wire + bytes(80 - len(wire))
-                self.io._exchange(Command(category, setter, wire))
-        if self.read(values) != values:
-            raise ProtocolError('Scroll/sensor settings readback mismatch')
-
-    @contextmanager
-    def _lock(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
-
-    def record(self, document: dict, status: str):
-        from .journals import finished
-        document['status'] = status
-        durable_json(self.path, document)
-        finished(self.path, document)
-
-    def apply(self, draft: ExtrasDraft) -> dict:
-        if self.io.product == 0xE7:
-            raise ProtocolError('Wired scroll and sensor writes still need hardware validation')
-        if self.io.product not in WIRELESS_PRODUCTS:
-            raise ProtocolError('Scroll and sensor writes are supported only on wireless V2 and V3 receivers')
-        fields = requested_fields(draft, self.io.product)
-        if not fields:
-            return {'status': 'unchanged'}
-        with self._lock():
-            if self.path.exists():
-                raise ProtocolError('Scroll/sensor journal already exists; use a new path')
-            self.guard()
-            before = self.read(fields)
-            after = {name: encode_field(name, getattr(draft, name), before.get(name)) for name in fields}
-            changed = {name for name in fields if after[name] != before[name]}
-            if not changed:
-                return {'status': 'unchanged'}
-            for name in changed:
-                validate_field_bytes(name, after[name], self.io.product)
-            before_changed = {k: before[k] for k in fields if k in changed}
-            after_changed = {k: after[k] for k in fields if k in changed}
-            document = {
-                'version': 1, 'kind': 'device-extras', 'product': self.io.product,
-                'serial': self.serial, 'status': 'prepared',
-                'before': {k: v.hex() for k, v in before_changed.items()},
-                'after': {k: v.hex() for k, v in after_changed.items()},
-                **({'owner': self.owner} if self.owner else {}),
-            }
-            durable_json(self.path, document)
-            try:
-                self.write(after_changed, changed)
-                self.record(document, 'applied-readback-verified')
-            except BaseException as original:
-                try:
-                    self.guard()
-                    self.write(before_changed)
-                except BaseException as recovery:
-                    try:
-                        document['status'] = 'restore-required'
-                        document['restore_failure'] = str(recovery)
-                        durable_json(self.path, document)
-                    except OSError:
-                        pass
-                    raise ProtocolError(f'Scroll/sensor recovery required: {self.path}') from recovery
-                try:
-                    self.record(document, 'rolled-back-readback-verified')
-                except OSError:
-                    pass
-                raise original
-            return document
-
-    def restore(self, document: dict) -> dict:
-        if (type(document.get('version')) is not int or document.get('version') != 1
-                or document.get('kind') != 'device-extras'
-                or document.get('serial') != self.serial or document.get('product') != self.io.product):
-            raise ProtocolError('Invalid scroll/sensor recovery identity')
-        try:
-            before = {k: bytes.fromhex(v) for k, v in document['before'].items()}
-        except (KeyError, TypeError, ValueError, AttributeError) as error:
-            raise ProtocolError('Malformed scroll/sensor recovery values') from error
-        if not before:
-            raise ProtocolError('Scroll/sensor recovery journal contains no values')
-        for name, raw in before.items():
+    def validate(self, values):
+        for name, raw in values.items():
             validate_field_bytes(name, raw, self.io.product)
-        with self._lock():
-            self.guard()
-            self.record(document, 'restore-required')
-            self.write(before)
-            self.record(document, 'restored-readback-verified')
-            return document
+
+    def requested(self, draft):
+        return requested_fields(draft, self.io.product)
+
+    def encode(self, draft, before):
+        return {name: encode_field(name, getattr(draft, name), raw) for name, raw in before.items()}

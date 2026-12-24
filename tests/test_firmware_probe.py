@@ -2,10 +2,12 @@ import json
 
 import pytest
 
-from gillete import firmware_probe
+from gillete import recorded_reads
+from gillete.lab import firmware_probe
 from gillete.compile_onboard import CONTROL_IDS
 from gillete.devices import Device
-from gillete.firmware_probe import Probe, collect, dpi_selectors
+from gillete.lab.firmware_probe import collect, dpi_selectors
+from gillete.recorded_reads import RecordedReads
 from gillete.model import MODELS
 from gillete.protocol import Command, DeviceStatusError, ProtocolError
 
@@ -95,18 +97,18 @@ def test_selector_echo_and_external_state_changes_are_not_misreported_as_verifie
 
 def test_probe_reserves_verification_budget_and_enforces_time_limit(monkeypatch):
     io, document = DeviceReads(), report()
-    probe = Probe(io, document, max_requests=3)
+    probe = RecordedReads(io, document, max_requests=3)
     probe.reserve = 1
     probe.execute(Command(0, 0x84, bytes(2)))
     probe.execute(Command(0, 0x84, bytes(2)))
-    with pytest.raises(ProtocolError, match='limit'):
+    with pytest.raises(ProtocolError, match='too many requests or too long'):
         probe.execute(Command(0, 0x84, bytes(2)))
     probe.reserve = 0
     probe.execute(Command(0, 0x84, bytes(2)))
     assert len(io.commands) == 3
-    probe = Probe(io, report())
-    monkeypatch.setattr(firmware_probe.time, 'monotonic', lambda: probe.deadline + 1)
-    with pytest.raises(ProtocolError, match='limit'):
+    probe = RecordedReads(io, report())
+    monkeypatch.setattr(recorded_reads.time, 'monotonic', lambda: probe.deadline + 1)
+    with pytest.raises(ProtocolError, match='too many requests or too long'):
         probe.execute(Command(0, 0x84, bytes(2)))
     assert len(io.commands) == 3
 

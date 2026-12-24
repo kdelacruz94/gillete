@@ -1,9 +1,10 @@
-"""Run what CI runs, before a commit leaves this machine.
+"""Run the lint, type and test steps of CI, before a commit leaves this machine.
 
-One entrypoint for the linter and the test suite. The ruff version is read
-from requirements-dev.txt, the same file CI installs from, so the local run
-and CI cannot drift apart. An installed ruff of exactly that version is used
-as is; any other gets the pinned one through `uv tool run`.
+CI also builds the source archive and the wheel; tools/build_arch.py does that
+here. The ruff and ty versions are read from requirements-dev.txt, the same file
+CI installs from, so the local run and CI cannot drift apart. An installed one of
+exactly that version is used as is; any other gets the pinned one through
+`uv tool run`.
 
 Arm it as a pre-commit hook once per clone:
 
@@ -21,67 +22,36 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = re.compile(r'^ruff==(\d+\.\d+\.\d+)\s*$', re.MULTILINE)
-TY_PIN = re.compile(r'^ty==(\d+\.\d+\.\d+)\s*$', re.MULTILINE)
 
 
-def ruff_pin(requirements=None):
+def pinned(tool, requirements=None):
+    """The version of ruff or ty that requirements-dev.txt asks for."""
     text = (requirements or ROOT / 'requirements-dev.txt').read_text(encoding='utf-8')
-    pins = PIN.findall(text)
+    pins = re.findall(rf'^{tool}==(\d+\.\d+\.\d+)\s*\\?$', text, re.MULTILINE)
     if len(pins) != 1:
-        raise SystemExit(f'check: expected one ruff==X.Y.Z line in requirements-dev.txt, found {len(pins)}')
+        raise SystemExit(f'check: expected one {tool}==X.Y.Z line in requirements-dev.txt, found {len(pins)}')
     return pins[0]
 
 
-def ty_pin(requirements=None):
-    text = (requirements or ROOT / 'requirements-dev.txt').read_text(encoding='utf-8')
-    pins = TY_PIN.findall(text)
-    if len(pins) != 1:
-        raise SystemExit(f'check: expected one ty==X.Y.Z line in requirements-dev.txt, found {len(pins)}')
-    return pins[0]
-
-
-def installed_ruff_version():
-    ruff = shutil.which('ruff')
-    if ruff is None:
+def installed(tool):
+    path = shutil.which(tool)
+    if path is None:
         return None
-    done = subprocess.run([ruff, '--version'], capture_output=True, text=True, check=False)
-    words = done.stdout.split()
-    return words[1] if done.returncode == 0 and len(words) == 2 else None
-
-
-def installed_ty_version():
-    ty = shutil.which('ty')
-    if ty is None:
-        return None
-    done = subprocess.run([ty, '--version'], capture_output=True, text=True, check=False)
+    done = subprocess.run([path, '--version'], capture_output=True, text=True, check=False)
     words = done.stdout.split()
     return words[1] if done.returncode == 0 and len(words) >= 2 else None
 
 
-def ruff_command(pin, installed, uv):
-    if installed == pin:
-        return ['ruff', 'check']
+def check_command(tool, pin, found, uv, *options):
+    """How to run the pinned version: the installed one if that is it, or else through uv."""
+    if found == pin:
+        return [tool, 'check', *options]
     if uv is None:
-        found = 'none' if installed is None else installed
         raise SystemExit(
-            f'check: ruff {pin} is required (found: {found}) and uv is not installed to fetch it. '
+            f'check: {tool} {pin} is required (found: {found or "none"}) and uv is not installed to fetch it. '
             'Install uv, or run: python -m pip install -r requirements-dev.txt'
         )
-    return [uv, 'tool', 'run', f'ruff@{pin}', 'check']
-
-
-def ty_command(pin, installed, uv, python=None):
-    target_python = python or sys.executable
-    if installed == pin:
-        return ['ty', 'check', '--python', target_python]
-    if uv is None:
-        found = 'none' if installed is None else installed
-        raise SystemExit(
-            f'check: ty {pin} is required (found: {found}) and uv is not installed to fetch it. '
-            'Install uv, or run: python -m pip install -r requirements-dev.txt'
-        )
-    return [uv, 'tool', 'run', f'ty@{pin}', 'check', '--python', target_python]
+    return [uv, 'tool', 'run', f'{tool}@{pin}', 'check', *options]
 
 
 def run_step(label, command):
@@ -122,14 +92,16 @@ def main(argv=None):
             cmd = [sys.executable, '-B', 'tools/check.py']
             if args.lint_only:
                 cmd.append('--lint-only')
-            subprocess.run(cmd, cwd=snapshot, env=env, check=True)
+            failed = subprocess.run(cmd, cwd=snapshot, env=env, check=False).returncode
+        if failed:
+            return failed  # The step that failed has said so.
         if subprocess.check_output(git, cwd=ROOT) != tree:
             raise SystemExit('check: staged tree changed during verification. Run the gate again.')
         return 0
 
     uv = shutil.which('uv')
-    run_step('ruff', ruff_command(ruff_pin(), installed_ruff_version(), uv))
-    run_step('ty', ty_command(ty_pin(), installed_ty_version(), uv))
+    for tool, options in (('ruff', ()), ('ty', ('--python', sys.executable))):
+        run_step(tool, check_command(tool, pinned(tool), installed(tool), uv, *options))
     if not args.lint_only:
         run_step('tests', [sys.executable, '-m', 'pytest', '-q'])
     print('check: ALL CHECKS PASSED')

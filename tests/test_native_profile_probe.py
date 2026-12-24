@@ -3,17 +3,10 @@ from types import SimpleNamespace
 import pytest
 from evdev import ecodes
 
-from gillete import native_profile_probe as probe
-from gillete.native_macro_observer import SequenceObserver
+from gillete.lab import native_profile_probe as probe
+from gillete.lab.native_macro_observer import SequenceObserver
 from gillete.protocol import ProtocolError
-from test_native_macro_probe import Mouse
-from test_native_macro_observer import setup, event
-
-
-def prepared_mouse():
-    mouse = Mouse()
-    for layer in (0, 1): mouse.functions[1, 0x39, layer] = bytes.fromhex('0c013900000000')
-    return mouse, probe.tx.prepare(mouse, probe.test_profile())
+from macro_helpers import event, observed_macro as setup, prepared_mouse
 
 
 def observation():
@@ -26,7 +19,7 @@ def test_fixed_shared_assets_and_hypershift_sequence_restore_complete_state(tmp_
     result = probe.exercise(mouse, prepared, tmp_path, lambda _: observation())
     assert result['status'] == 'native-profile-test-restored' and result['native_sequence_observed']
     assert result['original_state_restored'] and not mouse.macros
-    assert probe.probe.normalized(probe.probe.snapshot(mouse)) == probe.probe.normalized(prepared['before'])
+    assert probe.native_state.normalized(probe.native_state.snapshot(mouse)) == probe.native_state.normalized(prepared['before'])
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'wrong-order', 'unconfirmed'])

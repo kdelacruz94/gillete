@@ -29,11 +29,54 @@ class UnexpectedInput(ProtocolError):
     """
 
 
+class RecoveryRequired(ProtocolError):
+    """A failed mouse write could not be rolled back; its journal holds the originals.
+
+    Never retried on its own: the session ends and the person restores it.
+    """
+    def __init__(self, message, journal=None):
+        super().__init__(message)
+        self.journal = journal
+
+
+class WriteInterrupted(ProtocolError):
+    """The mouse went away during a change that leaves nothing to restore; see journaled_write.by_itself."""
+
+
+class JournalUnfinished(ProtocolError):
+    """The mouse is verified to be in normal mode, but its journal could not be told.
+
+    Nothing is owed to the mouse. The next session, or the daemon, finishes the journal.
+    """
+
+
 class DeviceStatusError(ProtocolError):
     def __init__(self, status: int):
         self.status = status
         super().__init__({1: "Device busy", 3: "Command rejected", 4: "Device timeout",
                           5: "Unsupported command"}.get(status, f"Unknown status {status}"))
+
+
+class DamagedReply(ProtocolError):
+    """Every reply to a command was damaged, so its outcome is unknown.
+
+    The command is never sent again by itself. A new session, which first reads
+    what state the mouse is in, may follow.
+    """
+
+
+class ModeNotHeld(ProtocolError):
+    """The mouse is not in the mode it was just set to: it slept or restarted in between."""
+
+
+def unreachable_error(error) -> bool:
+    """The mouse did not answer: asleep, switched off, out of range or busy."""
+    return isinstance(error, DeviceUnavailable) or isinstance(error, DeviceStatusError) and error.status in (1, 4)
+
+
+def unanswered(error) -> bool:
+    """No usable answer came, which says nothing about the mouse: a later read may well work."""
+    return unreachable_error(error) or isinstance(error, DamagedReply)
 
 
 def checksum(report: bytes | bytearray) -> int:
@@ -76,6 +119,9 @@ class Command:
             return False
         if self.category == 2 and self.operation == 0x8C and report[0] == 2:
             return report[5] == 10 and report[8:10] == self.payload[:2]
+        if self.category == 0x0F and self.operation in (0x82, 0x84) and report[0] == 2:
+            # Lighting is read region by region, one right after the other: a late reply is about the region before.
+            return report[9] == self.payload[1]
         return True
 
     def decode(self, report: bytes) -> bytes:
@@ -116,45 +162,3 @@ V2_CONTROLS = {
     "wheel_tilt_right": 0x35, "dpi_up": 0x0B, "dpi_down": 0x0C,
     **{f"side_{i}": 0x3F + i for i in range(1, 13)},
 }
-
-
-def v2_inventory_command() -> Command:
-    return Command(2, 0x84, bytes(22))
-
-
-def v2_decode_inventory(payload: bytes) -> tuple[int, ...]:
-    if len(payload) != 22 or payload[0] != 21:
-        raise ProtocolError("Unexpected V2 control inventory size")
-    ids = tuple(payload[1:])
-    if len(set(ids)) != 21 or set(ids) != set(V2_CONTROLS.values()):
-        raise ProtocolError("Unknown or duplicate control IDs; do not program this layout")
-    return ids
-
-
-@dataclass(frozen=True)
-class Binding:
-    bank: int
-    control: int
-    layer: int
-    function: bytes
-
-    def __post_init__(self):
-        if self.bank not in (0, 1) or self.layer not in (0, 1) or self.control not in V2_CONTROLS.values():
-            raise ProtocolError("Unsupported V2 bank, control or layer")
-        if not isinstance(self.function, bytes) or len(self.function) != 7:
-            raise ProtocolError("A binding function has seven bytes")
-
-    @classmethod
-    def response(cls, payload: bytes, *, bank: int, control: int, layer: int):
-        if len(payload) != 10 or payload[:2] != bytes((bank, control)):
-            raise ProtocolError("Binding response has incorrect identity")
-        # Response byte 2 is status metadata. The request supplies the layer.
-        return cls(bank, control, layer, payload[3:])
-
-    def read_command(self) -> Command:
-        return Command(2, 0x8C, bytes((self.bank, self.control, self.layer)) + bytes(7))
-
-    def write_command(self) -> Command:
-        if self.bank != 1:
-            raise ProtocolError("Active-bank writes have not been verified")
-        return Command(2, 0x0C, bytes((self.bank, self.control, self.layer)) + self.function)

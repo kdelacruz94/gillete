@@ -4,12 +4,12 @@ import struct
 
 import pytest
 
-from gillete import wired_capture as capture
-from gillete import wired_probe as wired
+from gillete.lab import wired_capture as capture
+from gillete import wired_routes as wired
 from gillete.driver_mode import ModeLease
-from gillete.hardware import read_journal
+from gillete.durable import read_journal
 from gillete.hid import CONFIG_INTERFACE, ReadOnlyHID
-from gillete.onboard import durable_json
+from gillete.durable import durable_json
 from gillete.protocol import Command, ProtocolError
 
 
@@ -18,7 +18,7 @@ def test_read_only_preparation_and_stale_transport_do_not_enable_normal_wired_su
     assert capture.validate_inspection(report) == report['routes'][0]['before']
     assert not mouse.writes and not (directory / 'run').exists() and 0xE7 not in CONFIG_INTERFACE
     with pytest.raises(FileExistsError): capture.prepare(directory.parent / 'inspection.json', directory)
-    monkeypatch.setattr(capture, 'discover', lambda: [])
+    monkeypatch.setattr(capture, 'discover', list)
     with pytest.raises(ProtocolError, match='missing or changed'): capture.run(directory)
     assert not mouse.writes
 

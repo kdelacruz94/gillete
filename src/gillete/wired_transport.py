@@ -1,8 +1,9 @@
 """Proven wired getters and journaled mode changes; no saved-state setters."""
 
-from . import wired_probe as wired
-from .hardware import read_journal
+from . import wired_routes as wired
+from .durable import read_journal
 from .hid import BindingHID, ReadOnlyHID
+from .journals import read as read_safe_journal
 from .model import MODELS
 from .protocol import ProtocolError
 
@@ -30,7 +31,7 @@ class ModeCaptureHID(wired.WiredQueryHID, BindingHID):
 
 
 def read_state(io):
-    return wired.WiredProbe(io, {'queries': []}, max_requests=256, seconds=60).state(MODELS[1])
+    return wired.WiredReads(io, {'queries': []}, max_requests=256, seconds=60).state(MODELS[1])
 
 
 class SessionHID(ModeCaptureHID):
@@ -56,7 +57,6 @@ class SessionHID(ModeCaptureHID):
 
     def _exchange(self, command):
         if command.operation < 0x80:
-            from .journals import _read as read_safe_journal
             if self.claimed_journal is not None:
                 document = read_safe_journal(self.claimed_journal)
                 if (document is None or document.get('kind') != 'driver-mode'

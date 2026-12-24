@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from gillete import firmware_probe, polling_reads
+from gillete.lab import polling_reads
+from gillete.lab import firmware_probe
 from gillete.compile_onboard import CONTROL_IDS
 from gillete.devices import Device
 from gillete.hid import READ_COMMANDS, ReadOnlyHID

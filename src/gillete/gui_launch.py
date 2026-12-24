@@ -56,7 +56,9 @@ class InstalledApplicationPicker(QDialog):
         selected = self.selected()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(selected is not None)
         if any(not self.apps.item(i).isHidden() for i in range(self.apps.count())):
-            self.details.setText(selected.description if selected else 'Select an application. Nothing launches until you use the assigned mouse button.')
+            self.details.setText(
+                selected.description if selected else 'Select an application. Nothing launches until you use the assigned mouse button.'
+            )
         else:
             self.details.setText('No matching applications.' if self.apps.count() else 'No installed applications found.')
 

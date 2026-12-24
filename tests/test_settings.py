@@ -1,59 +1,15 @@
 import json
 from contextlib import nullcontext
-from types import SimpleNamespace
 
 import pytest
 
 from gillete.device_controls import Controls
 from gillete.protocol import ProtocolError
-from gillete.settings import (SettingsDraft, SettingsTransaction, SPECS, Stages,
+from gillete.settings import (SettingsDraft, SettingsTransaction, Stages,
                              encode_stages, plan)
-
-
-# Physical V2 read: scalar1800 and selected stage1=1200 differ intentionally.
-V2_STAGES = bytes.fromhex('0101050104b004b000000203e803e800000304b004b000000406400640000005070807080000')
-
-
-class Mouse:
-    product = 0xB4
-    serial = 'settings-test'
-    mode = 0
-    active = 1
-
-    def __init__(self):
-        self.values = {'stages': V2_STAGES, 'dpi': bytes.fromhex('01070807080000'), 'polling': b'\1'}
-        self.writes = []
-        self.fail_at = None
-
-    def device_serial(self): return self.serial
-
-    def execute(self, command):
-        if (command.category, command.operation) == (0, 0x84): return bytes((self.mode, 0))
-        if (command.category, command.operation) == (5, 0x84): return bytes((self.active,))
-        for name, (category, _, getter, query) in SPECS.items():
-            if (command.category, command.operation) == (category, getter):
-                assert command.payload == query  # storage1, never profile2..5
-                return self.values[name]
-        raise AssertionError('Unexpected command')
-
-    def _exchange(self, command):
-        for name, (category, setter, _, _) in SPECS.items():
-            if (command.category, command.operation) == (category, setter):
-                self.writes.append(name)
-                self.values[name] = command.payload
-                if name == 'stages':
-                    stage = Stages.decode(command.payload, self.product)
-                    x, y = stage.values[stage.active - 1]
-                    self.values['dpi'] = b'\1' + x.to_bytes(2, 'big') + y.to_bytes(2, 'big') + bytes(2)
-                if len(self.writes) == self.fail_at:
-                    raise TimeoutError('SET applied but ACK lost')
-                return
-        raise AssertionError('Unexpected setter, including button programming')
-
-
-def snapshot(mouse):
-    return SimpleNamespace(product=mouse.product, serial=mouse.serial, active=mouse.active,
-                           settings={k: v.hex() for k, v in mouse.values.items()})
+from gillete import journaled_write, recovery
+from mouse_helpers import RegisterMouse as Mouse, settings_state as snapshot, V2_STAGES
+from session_helpers import idle_mouse
 
 
 def test_unchanged_settings_preserve_scalar_stage_mismatch_and_do_not_write(tmp_path):
@@ -82,6 +38,35 @@ def test_interrupted_restore_stays_listed_until_retry_verifies_originals(tmp_pat
     transaction.restore(json.loads(path.read_text()))
     assert mouse.values == original
     assert not scan_interrupted(tmp_path)
+
+
+DPI = {420: bytes.fromhex('0101a401a40000'), 1200: bytes.fromhex('0104b004b00000'), 1800: bytes.fromhex('01070807080000')}
+
+
+@pytest.mark.parametrize('since, left', [
+    ({}, []),
+    ({'dpi': DPI[1200]}, []),  # Writing the table did that: its active stage has 1200 DPI.
+    ({'dpi': DPI[420]}, ['dpi']),
+    ({'stages': 3, 'dpi': DPI[1200]}, ['dpi', 'stages']),  # A DPI button sets both.
+    ({'stages': 3}, ['dpi', 'stages']),  # The current DPI belongs to the table it was set with.
+    ({'polling': b'\x08'}, ['polling'])])
+def test_an_interrupted_change_is_undone_around_what_was_set_since(tmp_path, since, left):
+    mouse = Mouse()
+    original = dict(mouse.values)
+    path = tmp_path / 'settings-test.json'
+    transaction = SettingsTransaction(mouse, path, mouse.serial, 1)
+    document = transaction.apply(plan(snapshot(mouse), SettingsDraft(dpi=(800, 900), active=2, polling=500)))
+    document['status'] = 'restore-required'
+    if 'stages' in since:
+        table = Stages.decode(original['stages'], mouse.product)
+        since = {**since, 'stages': encode_stages(original['stages'], table.values, since['stages'], mouse.product)}
+    if since == {'dpi': DPI[1200]}:
+        mouse.values['stages'] = original['stages']
+    mouse.values.update(since)
+    now = dict(mouse.values)
+    result = transaction.restore(document)
+    assert result['status'] == 'restored-readback-verified' and result['changed_since'] == left
+    assert mouse.values == {**original, **{name: now[name] for name in left}}
 
 
 def test_table_edit_preserves_opaque_bytes_and_independent_scalar(tmp_path):
@@ -117,16 +102,15 @@ def test_partial_bundle_and_uncertain_ack_restore_all_original_values(tmp_path, 
 
 
 def test_disk_failure_after_write_still_recovers_hardware(tmp_path, monkeypatch):
-    import gillete.settings as settings
     mouse = Mouse()
     original = dict(mouse.values)
     proposed = plan(snapshot(mouse), SettingsDraft(dpi=(800, 800), polling=500))
     path = tmp_path / 'save.json'
-    durable = settings.durable_json
+    durable = journaled_write.durable_json
     def fail_updates(path, data):
         if path.exists(): raise OSError('Disk full')
         durable(path, data)
-    monkeypatch.setattr(settings, 'durable_json', fail_updates)
+    monkeypatch.setattr(journaled_write, 'durable_json', fail_updates)
     with pytest.raises(OSError, match='Disk full'):
         SettingsTransaction(mouse, path, mouse.serial, 1).apply(proposed)
     assert mouse.values == original
@@ -193,13 +177,13 @@ def test_hardware_entrypoint_and_journal_recovery_round_trip(tmp_path, monkeypat
     original = dict(mouse.values)
     inspected = snapshot(mouse)
     inspected.bank, inspected.model = 1, 'naga_v2_hyperspeed'
-    device = SimpleNamespace(model=inspected.model)
+    device = idle_mouse(inspected.model)
     monkeypatch.setattr(hardware, 'transport', lambda _: nullcontext(mouse))
     path = tmp_path / 'settings.json'
     result = hardware.apply_settings(device, inspected, SettingsDraft(dpi=(950, 1050), polling=500), path)
     assert result['status'] == 'applied-readback-verified'
     assert mouse.values['dpi'][1:5] == bytes.fromhex('03b6041a')
-    assert hardware.restore(device, path)['status'] == 'restored-readback-verified'
+    assert recovery.restore(device, path)['status'] == 'restored-readback-verified'
     assert mouse.values == original
 
 
@@ -232,9 +216,9 @@ def test_dpi_button_at_boundary_uses_the_stage_even_if_scalar_was_customized(tmp
 
 
 def test_physical_check_preparation_is_bounded_and_snapshot_roundtrips():
-    from gillete.hardware import Snapshot
-    from gillete.onboard import Location
-    from gillete.settings_check import test_draft as make_test_draft, snapshot_document, load_snapshot
+    from gillete.mouse_snapshot import Snapshot
+    from gillete.bindings import Location
+    from gillete.lab.settings_check import test_draft as make_test_draft, snapshot_document, load_snapshot
     mouse = Mouse()
     before = Snapshot(mouse.product, 'naga_v2_hyperspeed', mouse.serial, 1, (1,), 1, {0x40},
                       {Location(1, 0x40, 0): b'\1\x40\0' + bytes(7)}, snapshot(mouse).settings)

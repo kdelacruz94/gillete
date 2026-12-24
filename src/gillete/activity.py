@@ -35,7 +35,7 @@ class ActivityWatch:
     def arm(self, key, device, *, wake_on_release=False):
         """Watch this mouse from now on; False when none of its nodes can be opened."""
         self.disarm(key)
-        nodes = [(node['path'], node['number']) for node in getattr(device, 'interfaces', None) or ()
+        nodes = [(node['path'], node['number']) for node in device.interfaces
                  if node.get('kind') == 'hidraw' and node.get('number') in INPUT_NODES]
         if not nodes:
             return False

@@ -1,7 +1,7 @@
 import pytest
 
-from gillete import wired_binding_probe as probe
-from gillete.hardware import read_journal
+from gillete.lab import wired_binding_probe as probe
+from gillete.durable import read_journal
 from gillete.protocol import Command, ProtocolError
 
 

@@ -14,7 +14,7 @@ from .macro_inspection import inspect
 from . import macro_memory as memory
 from .macro_reads import MAX_TOTAL_BYTES, MacroRead, catalog, validate_request
 from .model import Action, MODELS, Step
-from .onboard import Location
+from .bindings import Location
 from .protocol import ProtocolError
 
 

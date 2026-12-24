@@ -1,7 +1,7 @@
 # Modifier-stable virtual function keys
 
 2026-11-10. Implemented and verified offline, without configuring the running
-desktop or starting a service. On2026-11-11 the V3 receiver's complete50-tap
+desktop or starting a service. On 2026-11-11 the V3 receiver's complete 50-tap
 test additionally accepted actual Qt delivery for F13–F24 with base, Shift, Alt
 and Shift+Alt, plus Ctrl/Ctrl+Alt on F13. Other live scenarios remain pending.
 This supersedes the standard-option implementation for Gillete's virtual
@@ -28,7 +28,7 @@ replacement, type and modifier-map semantics support those operations.
 The compiler rejects a custom map whose function-key names do not correspond
 to the Linux evdev codes emitted by uinput; it cannot certify the wrong keys.
 
-It recompiles the result and verifies all256 core modifier masks, all12 keys
+It recompiles the result and verifies all 256 core modifier masks, all 12 keys
 and every compiled layout. Every Fn must produce the expected symbol, consume
 no modifier, and leave modifier/layout state unchanged on press/release. Layout
 labels carry a unique ownership marker. Other regression tests compare letters,
@@ -46,7 +46,8 @@ RMLVO and the global custom-file source, and prepares the private map before
 any physical input ownership. Relative custom-file paths are rejected because
 the compositor's configuration-relative path cannot be inferred safely.
 
-The file lives in a private0700 temporary directory with0600 permissions.
+The file lives in a private directory (mode 0700) in the login's runtime folder, with
+mode 0600. `/tmp` would not do: it is cleaned of files that are some days old.
 The exact unique virtual name receives `kb_file` and
 `resolve_binds_by_sym=true`. Lua and the existing legacy keyword fallback are
 supported. The compositor's actual `active_keymap` must equal one of the unique
@@ -57,7 +58,7 @@ Hyprland may silently use an RMLVO fallback if a custom file cannot load.
 A watcher checks object address, RMLVO, active marker, generated-file fingerprint,
 global custom-file choice and any inherited source-file fingerprint. Changed
 or missing state stops the session through existing output release and mode
-recovery. Switching between compiled layout groups retains valid markers;
+recovery, and the next session makes the map again. Switching between compiled layout groups retains valid markers;
 changing the source configuration requires rebuilding on the next activation.
 
 Shutdown releases generated keys, closes the uniquely named output, then

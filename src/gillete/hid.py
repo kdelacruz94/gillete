@@ -14,7 +14,7 @@ import struct
 import time
 
 from .battery import BATTERY_QUERY
-from .protocol import Command, DeviceUnavailable, ProtocolError
+from .protocol import Command, DamagedReply, DeviceUnavailable, ProtocolError
 
 CONFIG_INTERFACE = {0x00B4: "00", 0x00E8: "03"}  # Observed on the user's receivers.
 READ_CONFIG_INTERFACE = {**CONFIG_INTERFACE, 0x00E7: '00'}  # Wired setters stay excluded above.
@@ -64,6 +64,11 @@ class ReadOnlyHID:
         self.bad_report_observer = None  # Opt-in private diagnostics; no default raw-payload retention.
 
     def _verify_fd_route(self):
+        """Refuse a node that is no longer the mouse discovery found.
+
+        The kernel hands out a node's number again after a replug, so this is a
+        mouse that moved, not a fault: the next discovery finds where it is now.
+        """
         if self.expected_usb_path is None and self.expected_interface is None:
             return
         sys_char = Path('/sys/dev/char')
@@ -83,11 +88,16 @@ class ReadOnlyHID:
             except OSError as error:
                 raise DeviceUnavailable(f'Mouse transport unavailable: {error}') from error
             if not hid_dev.is_relative_to(usb):
-                raise ProtocolError('Device USB route changed before opening')
+                raise DeviceUnavailable('Device USB route changed before opening')
         if self.expected_interface is not None:
-            interface = next((p for p in (hid_dev, *hid_dev.parents) if (p / 'bInterfaceNumber').is_file()), None)
-            if interface is None or (interface / 'bInterfaceNumber').read_text().strip() != self.expected_interface:
-                raise ProtocolError('Device interface changed before opening')
+            numbers = (folder / 'bInterfaceNumber' for folder in (hid_dev, *hid_dev.parents))
+            number = next((file for file in numbers if file.is_file()), None)
+            if number is None:  # Unplugged since the node was opened.
+                raise DeviceUnavailable('Mouse transport unavailable: its USB interface is gone')
+            with device_io():
+                found = number.read_text().strip()
+            if found != self.expected_interface:
+                raise DeviceUnavailable('Device interface changed before opening')
 
     def __enter__(self):
         if self.product not in (0x00B4, 0x00E7, 0x00E8):
@@ -103,7 +113,7 @@ class ReadOnlyHID:
                 fcntl.ioctl(self.fd, 0x80084803, raw, True)  # HIDIOCGRAWINFO
             bus, vendor, product = struct.unpack("IHH", raw)
             if bus != 3 or vendor != 0x1532 or product != self.product:
-                raise ProtocolError("Device identity changed before opening")
+                raise DeviceUnavailable("Device identity changed before opening")
             self._verify_fd_route()
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -147,7 +157,7 @@ class ReadOnlyHID:
             diagnostics['get_reports'] += 1
             self.reply_health['get_reports'] += 1
             if count != 91:
-                raise ProtocolError(f"Expected 91 bytes including report ID, got {count}")
+                raise DamagedReply(f"Expected 91 bytes including report ID, got {count}")
             report = bytes(incoming[1:])
             try:
                 command.validate_frame(report)
@@ -162,7 +172,7 @@ class ReadOnlyHID:
                 # A GET can retrieve a malformed/stale sample. Never decode it
                 # or resend the submitted command, especially a setting SET.
                 if diagnostics['malformed_reports'] >= 3 or time.monotonic() >= deadline:
-                    raise ProtocolError('No valid HID reply within the malformed-report limit; request was not resent') from error
+                    raise DamagedReply('No valid HID reply within the malformed-report limit; request was not resent') from error
                 continue
             if command.matches(report) and report[0] != 1:
                 decoded = command.decode(report)
@@ -170,7 +180,7 @@ class ReadOnlyHID:
                 return decoded
             if time.monotonic() >= deadline:
                 if diagnostics['malformed_reports']:
-                    raise ProtocolError('No valid matching completed reply after malformed reports; request was not resent')
+                    raise DamagedReply('No valid matching completed reply after malformed reports; request was not resent')
                 raise DeviceUnavailable("No matching completed reply; request was not resent")
 
 

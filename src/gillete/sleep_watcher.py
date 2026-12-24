@@ -9,24 +9,18 @@ unique bus name owning ``org.freedesktop.login1``, updated only from
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import threading
 from typing import Any
 
+from .system_bus import (CALL_TIMEOUT_MS, DBUS_BUS_NAME, DBUS_INTERFACE, DBUS_PATH, DBUS_PROPERTIES_INTERFACE, LOGIN1_BUS_NAME,
+                         LOGIN1_MANAGER_INTERFACE, LOGIN1_PATH, SystemBusMonitor, gio)
+
 logger = logging.getLogger(__name__)
 
-DBUS_BUS_NAME = 'org.freedesktop.DBus'
-DBUS_PATH = '/org/freedesktop/DBus'
-DBUS_INTERFACE = 'org.freedesktop.DBus'
-DBUS_PROPERTIES_INTERFACE = 'org.freedesktop.DBus.Properties'
 NAME_OWNER_CHANGED = 'NameOwnerChanged'
-
-LOGIN1_BUS_NAME = 'org.freedesktop.login1'
-LOGIN1_PATH = '/org/freedesktop/login1'
-LOGIN1_MANAGER_INTERFACE = 'org.freedesktop.login1.Manager'
 PREPARE_FOR_SLEEP = 'PrepareForSleep'
 PREPARING_FOR_SLEEP = 'PreparingForSleep'
 
@@ -54,14 +48,6 @@ class PrepareForSleepEvent:
     member: str | None
     params: tuple[object, ...]
     destination: str | None = None
-
-
-@dataclass(frozen=True)
-class ClosedEvent:
-    reason: str = 'Suspend monitor disconnected'
-
-
-SleepMonitorEvent = ReadyEvent | NameOwnerChangedEvent | PrepareForSleepEvent | ClosedEvent
 
 
 class SleepSignalGuard:
@@ -197,8 +183,10 @@ class SleepSignalGuard:
         return going_to_sleep
 
 
-class GioSleepMonitor:
-    """Async event stream for logind PrepareForSleep backed by a private Gio.DBusConnection."""
+class GioSleepMonitor(SystemBusMonitor):
+    """Async event stream for logind PrepareForSleep, over a private connection."""
+    description = 'Suspend monitor'
+    thread_name = 'gillete-sleep-watcher'
 
     def __init__(
         self,
@@ -209,206 +197,100 @@ class GioSleepMonitor:
         interface: str = LOGIN1_MANAGER_INTERFACE,
         member: str = PREPARE_FOR_SLEEP,
     ) -> None:
-        self.bus_address = bus_address
+        super().__init__(bus_address=bus_address)
         self.bus_name = bus_name
         self.object_path = object_path
         self.interface = interface
         self.member = member
-        self.unique_name: str | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._queue: asyncio.Queue[SleepMonitorEvent] | None = None
-        self._thread: threading.Thread | None = None
-        self._glib_context: Any = None
-        self._glib_loop: Any = None
-        self._cancellable: Any = None
-        self._closed = False
-        self._stop_lock = threading.Lock()
 
-    def _emit(self, event: SleepMonitorEvent) -> None:
-        loop = self._loop
-        queue = self._queue
-        if loop is None or queue is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(queue.put_nowait, event)
-        except RuntimeError:
-            pass
+    def decode(self, message: Any) -> NameOwnerChangedEvent | PrepareForSleepEvent | None:
+        """A broadcast signal this monitor understands, else None."""
+        sender = message.get_sender()
+        header = message.get_path(), message.get_interface(), message.get_member()
+        if (sender == DBUS_BUS_NAME and header == (DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+                and message.get_signature() == 'sss'):
+            params = message.get_body().unpack()
+            return NameOwnerChangedEvent(sender, *header, params) if params[0] == self.bus_name else None
+        if header == (self.object_path, self.interface, self.member) and message.get_signature() == 'b':
+            return PrepareForSleepEvent(sender, *header, message.get_body().unpack())
+        return None
 
-    def _run_glib(self) -> None:
-        import gi
-        gi.require_version('Gio', '2.0')
-        gi.require_version('GLib', '2.0')
-        from gi.repository import Gio, GLib  # ty: ignore[missing-module-member]
+    def subscribe(self, connection: Any, cancellable: Any) -> None:
+        Gio, _GLib = gio()
+        # The high-level signal callback drops the destination, and unpack()
+        # erases nested variant types. Inspect the original messages in wire
+        # order on this private connection, before passing them to the guard.
+        startup = threading.Lock()
+        ready = changed = False
 
-        context = GLib.MainContext.new()
-        context.push_thread_default()
-        glib_loop = GLib.MainLoop.new(context, False)
-        cancellable = Gio.Cancellable.new()
-        with self._stop_lock:
-            self._glib_context = context
-            self._glib_loop = glib_loop
-            self._cancellable = cancellable
-            if self._closed:
-                context.pop_thread_default()
-                self._emit(ClosedEvent('Suspend monitor closed'))
-                return
-
-        conn: Any = None
-        filter_id: int | None = None
-        close_reason = 'Suspend monitor disconnected'
-        try:
-            address = self.bus_address or Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM, cancellable)
-            if not address:
-                raise RuntimeError('System D-Bus address is unavailable')
-            flags = (
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
-            )
-            conn = Gio.DBusConnection.new_for_address_sync(address, flags, None, cancellable)
-            conn.set_exit_on_close(False)
-            self.unique_name = conn.get_unique_name()
-
-            def on_closed(_connection: Any, _remote_peer_vanished: bool, error: Any) -> None:
-                nonlocal close_reason
-                if error is not None:
-                    close_reason = f'Suspend monitor disconnected: {error}'
-                glib_loop.quit()
-
-            conn.connect('closed', on_closed)
-
-            # The high-level signal callback drops the destination, and unpack()
-            # erases nested variant types. Inspect the original messages in wire
-            # order on this private connection, before passing them to the guard.
-            startup = threading.Lock()
-            ready = changed = False
-
-            def inspect_message(_conn: Any, msg: Any, incoming: bool, _data: Any) -> Any:
-                nonlocal changed
-                if not incoming or msg.get_message_type() != Gio.DBusMessageType.SIGNAL:
-                    return msg
-                if msg.get_destination() is not None:
-                    return None
-                sender = msg.get_sender()
-                header = msg.get_path(), msg.get_interface(), msg.get_member()
-                event: NameOwnerChangedEvent | PrepareForSleepEvent
-                if (sender == DBUS_BUS_NAME and header == (DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
-                        and msg.get_signature() == 'sss'):
-                    params = msg.get_body().unpack()
-                    if params[0] != self.bus_name:
-                        return None
-                    event = NameOwnerChangedEvent(sender, *header, params)
-                elif header == (self.object_path, self.interface, self.member) and msg.get_signature() == 'b':
-                    event = PrepareForSleepEvent(sender, *header, msg.get_body().unpack())
-                else:
-                    return None
+        def inspect_message(_connection: Any, message: Any, incoming: bool, _data: Any) -> Any:
+            nonlocal changed
+            if not incoming or message.get_message_type() != Gio.DBusMessageType.SIGNAL:
+                return message
+            event = self.decode(message) if message.get_destination() is None else None
+            if event is not None:
                 with startup:
                     if ready:
                         self._emit(event)
                     else:
                         changed = True
-                return None
+            return None
 
-            filter_id = conn.add_filter(inspect_message, None)
-            # Wait for both match rules to be installed before taking a snapshot.
-            # The bus removes them automatically when this connection closes.
-            for rule in (
-                f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',"
-                f"member='{NAME_OWNER_CHANGED}',path='{DBUS_PATH}',arg0='{self.bus_name}'",
-                f"type='signal',sender='{self.bus_name}',interface='{self.interface}',"
-                f"member='{self.member}',path='{self.object_path}'",
-            ):
-                conn.call_sync(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'AddMatch',
-                               GLib.Variant('(s)', (rule,)), GLib.VariantType('()'),
-                               Gio.DBusCallFlags.NONE, 2000, cancellable)
-
-            # Never publish a snapshot crossed by a transition, even if the
-            # name moved away and back to the same unique owner during Get.
-            while True:
-                with startup:
-                    changed = False
-                try:
-                    reply = conn.call_sync(
-                        DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'GetNameOwner',
-                        GLib.Variant('(s)', (self.bus_name,)), GLib.VariantType('(s)'),
-                        Gio.DBusCallFlags.NONE, 2000, cancellable,
-                    )
-                    owner = reply.unpack()[0]
-                except GLib.Error as error:
-                    if Gio.DBusError.get_remote_error(error) != 'org.freedesktop.DBus.Error.NameHasNoOwner':
-                        raise
-                    owner = None
-
-                initial_suspended = False
-                if owner is not None:
-                    try:
-                        prop = conn.call_sync(
-                            owner, self.object_path, DBUS_PROPERTIES_INTERFACE, 'Get',
-                            GLib.Variant('(ss)', (self.interface, PREPARING_FOR_SLEEP)),
-                            GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 2000, cancellable,
-                        )
-                        initial_suspended = prop.unpack()[0] is True
-                    except GLib.Error:
-                        # Minimal implementations may omit the property.
-                        pass
-                with startup:
-                    if not changed:
-                        self._emit(ReadyEvent(owner=owner, suspended=initial_suspended))
-                        ready = True
-                        break
-            glib_loop.run()
-        except Exception as error:
-            close_reason = f'Suspend monitor disconnected: {error}'
-        finally:
-            if conn is not None:
-                if filter_id is not None:
-                    conn.remove_filter(filter_id)
-                try:
-                    if not conn.is_closed():
-                        conn.close_sync(None)
-                except Exception:
-                    pass
-            context.pop_thread_default()
-            self._emit(ClosedEvent(close_reason))
-
-    async def events(self) -> AsyncIterator[SleepMonitorEvent]:
-        self._loop = asyncio.get_running_loop()
-        self._queue = asyncio.Queue()
-        self._thread = threading.Thread(target=self._run_glib, name='gillete-sleep-watcher', daemon=True)
-        self._thread.start()
+        connection.add_filter(inspect_message, None)
+        # Wait for both match rules to be installed before taking a snapshot.
+        for rule in (
+            f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',"
+            f"member='{NAME_OWNER_CHANGED}',path='{DBUS_PATH}',arg0='{self.bus_name}'",
+            f"type='signal',sender='{self.bus_name}',interface='{self.interface}',"
+            f"member='{self.member}',path='{self.object_path}'",
+        ):
+            self.call(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'AddMatch', '(s)', (rule,), '()', cancellable)
+        # Never publish a snapshot crossed by a transition, even if the name
+        # moved away and back to the same unique owner during Get.
         while True:
-            event = await self._queue.get()
-            yield event
-            if isinstance(event, ClosedEvent):
-                return
+            with startup:
+                changed = False
+            owner = self.current_owner(cancellable)
+            suspended = owner is not None and self.preparing_for_sleep(owner, cancellable)
+            with startup:
+                if not changed:
+                    self._emit(ReadyEvent(owner=owner, suspended=suspended))
+                    ready = True
+                    return
 
-    async def close(self) -> None:
-        with self._stop_lock:
-            self._closed = True
-            cancellable = self._cancellable
-            context = self._glib_context
-            glib_loop = self._glib_loop
-        if cancellable is not None:
-            try:
-                cancellable.cancel()
-            except Exception:
-                pass
-        if context is not None and glib_loop is not None:
-            try:
-                from gi.repository import GLib  # ty: ignore[missing-module-member]
+    def delay_sleep(self) -> int:
+        """Make logind wait for us before it suspends; closing the returned descriptor lets it go on.
 
-                def _quit() -> bool:
-                    glib_loop.quit()
-                    return False
+        A "delay" lock can never block a suspend: logind goes ahead by itself
+        after InhibitDelayMaxSec (5 seconds unless configured otherwise).
+        """
+        Gio, GLib = gio()
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError(f'{self.description} is not connected')
+        reason = GLib.Variant('(ssss)', ('sleep', 'Gillete', 'Return the mice to normal mode', 'delay'))
+        answer, descriptors = connection.call_with_unix_fd_list_sync(
+            self.bus_name, self.object_path, self.interface, 'Inhibit', reason, GLib.VariantType('(h)'),
+            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None, None)
+        return descriptors.get(answer.unpack()[0])
 
-                context.invoke_full(GLib.PRIORITY_DEFAULT, _quit)
-            except Exception:
-                try:
-                    glib_loop.quit()
-                except Exception:
-                    pass
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            await asyncio.to_thread(thread.join, 3.0)
+    def current_owner(self, cancellable: Any) -> str | None:
+        Gio, GLib = gio()
+        try:
+            return self.call(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'GetNameOwner', '(s)', (self.bus_name,), '(s)',
+                             cancellable)[0]
+        except GLib.Error as error:
+            if Gio.DBusError.get_remote_error(error) != 'org.freedesktop.DBus.Error.NameHasNoOwner':
+                raise
+            return None
+
+    def preparing_for_sleep(self, owner: str, cancellable: Any) -> bool:
+        _Gio, GLib = gio()
+        try:
+            return self.call(owner, self.object_path, DBUS_PROPERTIES_INTERFACE, 'Get', '(ss)',
+                             (self.interface, PREPARING_FOR_SLEEP), '(v)', cancellable)[0] is True
+        except GLib.Error:
+            return False  # Minimal implementations may omit the property.
 
 
 SleepMonitorFactory = Callable[[], Any]
