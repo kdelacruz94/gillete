@@ -581,7 +581,9 @@ def test_a_logind_that_was_restarted_is_asked_for_the_lock_again(tmp_path):
     from gillete.sleep_watcher import GioSleepMonitor
 
     async def check(address, first):
-        watch = SleepWatch(lambda: None, lambda: None, lambda: None)
+        async def on_suspend():
+            pass
+        watch = SleepWatch(on_suspend, lambda: None, lambda: None)
         watch.factory = lambda: GioSleepMonitor(bus_address=address)
         task = asyncio.create_task(watch.run())
         second = None

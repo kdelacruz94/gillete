@@ -26,7 +26,8 @@ from gillete.gui_widgets import Table
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.profile_transfer import export_document, parse_bundle, plan_import
 from gillete.profiles import Configuration, ProfileStore, Rule
-from gui_helpers import status as gui_status
+from gui_helpers import running_job, status as gui_status
+from narrowing import present
 
 
 def _app():
@@ -90,7 +91,7 @@ def test_the_last_choice_for_a_mouse_is_the_one_that_is_sent(tmp_path):
     _app()
     panel = ServicePanel(ProfileStore(tmp_path / 'profiles.json'))
     panel.timer.stop()
-    panel.job = object()  # Something is still running.
+    panel.job = running_job()  # Something is still running.
     for profile in ('a', 'b', 'a'):
         panel.send('pin', MODELS[0], profile=profile)
     panel.send('pin', MODELS[1], profile='c')
@@ -165,7 +166,7 @@ def test_a_poll_tells_no_service_from_one_that_gives_no_answer(tmp_path, monkeyp
     monkeypatch.setattr(gui_service, 'request', request)
     try:
         panel.poll()
-        panel.job.wait()
+        present(panel.job).wait()
         while panel.job is not None:
             app.processEvents()
         assert (panel.last_error, panel.trouble) == (str(error), trouble)
@@ -176,7 +177,7 @@ def test_a_poll_tells_no_service_from_one_that_gives_no_answer(tmp_path, monkeyp
 def test_service_panel_deduplicates_pending_and_clears_state_on_shutdown(tmp_path):
     _app()
     panel = ServicePanel(ProfileStore(tmp_path / 'profiles.json'))
-    panel.job = object()
+    panel.job = running_job()
     panel.send('enable', MODELS[1])
     panel.send('enable', MODELS[1])
     assert len(panel.pending) == 1
@@ -213,7 +214,7 @@ def test_filling_a_long_table_again_measures_each_cell_once():
         dialog.fields['app_class'].setText('program-7')
         for _ in range(5):
             app.processEvents()
-        assert dialog.rules.item(7, 3).text() == 'First automatic match'
+        assert present(dialog.rules.item(7, 3)).text() == 'First automatic match'
         assert 0 < counting.measured <= 3 * 60 * 5  # Not 90000. A drawn cell is measured as well.
         assert dialog.rules.rowHeight(7) >= before
         dialog.rules.item(7, 1).setText('A profile with a name of many words ' * 8)
@@ -258,13 +259,13 @@ def test_the_end_of_a_long_command_in_the_import_review_can_be_read():
     try:
         dialog.show()
         table, bar = dialog.actions_table, dialog.actions_table.verticalScrollBar()
-        assert table.item(0, 3).text().endswith("curl example.invalid'")
+        assert present(table.item(0, 3)).text().endswith("curl example.invalid'")
         for _ in range(5):
             app.processEvents()  # The rows are fitted once the width is known.
         height, row = table.viewport().height(), table.rowHeight(0)
         assert row > 2 * height
         assert table.columnWidth(3) > 2 * table.columnWidth(0)  # The command has the room, not the names.
-        assert all(table.item(0, column).textAlignment() & Qt.AlignmentFlag.AlignTop for column in range(4))
+        assert all(present(table.item(0, column)).textAlignment() & Qt.AlignmentFlag.AlignTop for column in range(4))
         for shown in (0, height // 2, height, row - height):  # By the wheel or the scroll bar.
             bar.setValue(shown)
             assert bar.value() == shown
@@ -296,9 +297,9 @@ def test_the_import_review_spells_out_characters_that_would_hide_a_name_or_a_rul
     source.profiles['work'] = Profile('work', 'Wo\u202erk', Layers(normal={'side_1': Action('launch', argv=('/bin/true',))}))
     source.rules = [Rule('work', app_class='mail', title='a\ntitle: b\u200b', enabled=True)]
     dialog = ImportPreview(plan_import(Configuration(), parse_bundle(export_document(source, 'work'))))
-    assert dialog.rules.item(0, 0).text().startswith('Wo\\u202erk')
-    assert dialog.rules.item(0, 1).text() == 'app_class: mail\ntitle: a\\u000atitle: b\\u200b'
-    assert dialog.actions_table.item(0, 0).text().startswith('Wo\\u202erk')
+    assert present(dialog.rules.item(0, 0)).text().startswith('Wo\\u202erk')
+    assert present(dialog.rules.item(0, 1)).text() == 'app_class: mail\ntitle: a\\u000atitle: b\\u200b'
+    assert present(dialog.actions_table.item(0, 0)).text().startswith('Wo\\u202erk')
     dialog.deleteLater()
 
 

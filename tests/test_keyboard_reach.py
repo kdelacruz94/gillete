@@ -20,6 +20,7 @@ from gillete.model import Action, Layers, MODELS, Profile, sequence
 from gillete.profiles import ProfileStore
 from gui_helpers import close, config_with, dialogs, everyday, open_window, RULES, status
 from mouse_helpers import snapshot
+from narrowing import present
 
 V2, V3 = MODELS
 CONTROLS = (QPushButton, QComboBox, QCheckBox, QLineEdit, QAbstractSpinBox, QAbstractItemView)
@@ -30,7 +31,7 @@ def walk(start, key, look=None):
     visited, unseen = [], []
     start.setFocus()
     for _ in range(300):
-        focus = QApplication.focusWidget()
+        focus = present(QApplication.focusWidget())
         if focus in visited:
             assert not unseen, f'The focus cannot be seen on {unseen}'
             return visited
@@ -387,7 +388,7 @@ def test_enter_in_a_table_edits_that_row_and_never_presses_the_dialogs_default_b
         dialog.show()
         dialog.activateWindow()
         for button in dialog.findChildren(QPushButton):
-            button.clicked.connect(lambda: pressed.append(dialog.sender().text()))
+            button.clicked.connect(lambda _checked=False, button=button: pressed.append(button.text()))
         dialog.table.setCurrentCell(4, 0)
         QTimer.singleShot(0, close_editor)
         QTest.keyClick(dialog.table, Qt.Key.Key_Return)

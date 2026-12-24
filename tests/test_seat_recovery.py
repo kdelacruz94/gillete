@@ -4,7 +4,9 @@ import asyncio
 import errno
 import shutil
 import time
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -72,7 +74,7 @@ def test_keyboard_that_vanished_from_hyprland_is_reported_as_lost():
     async def check():
         keymap = KeyboardMap('gillete-virtual-input-00b4-' + '0' * 32, signature='test')
         keymap.compiled = SimpleNamespace(layout_names={'English (US)'})
-        keymap.path, keymap.address, keymap.rules = '/unused', '0x1', {}
+        keymap.path, keymap.address, keymap.rules = Path('/unused'), '0x1', {}
 
         async def hyprctl(*args):
             return '{"keyboards": []}'
@@ -160,7 +162,8 @@ def test_session_going_inactive_releases_output_and_stops_sessions_but_keeps_req
 
             async def cancel(self, *, preserve_pointer):
                 cancelled.append(preserve_pointer)
-        daemon.coordinator.engines['test'] = Engine()
+        engine: Any = Engine()
+        daemon.coordinator.engines['test'] = engine
         stop = asyncio.Event()
         daemon.supervisor.requested.add(MODEL)
         daemon.supervisor.sessions[MODEL] = FakeSession(stop_requested=stop)

@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from gillete.macro_inspection import MAX_BYTES, RECORD_SIZES, inspect
@@ -80,6 +82,7 @@ def test_size_limit_empty_stream_and_maximum_record_count():
     assert inspect(b'')['records'] == []
     result = inspect(bytes.fromhex('1100') * (MAX_BYTES // 2))
     assert len(result['records']) == MAX_BYTES // 2 and result['status'] == 'decoded'
-    for data in (bytes(MAX_BYTES + 1), bytearray(b'\x01\x04'), '0104', None):
+    refused: tuple[Any, ...] = (bytes(MAX_BYTES + 1), bytearray(b'\x01\x04'), '0104', None)
+    for data in refused:
         with pytest.raises(ProtocolError):
             inspect(data)

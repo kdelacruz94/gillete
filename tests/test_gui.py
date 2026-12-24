@@ -24,8 +24,11 @@ from gillete.gui_launch import InstalledApplicationPicker
 from gillete.gui_recording import RecordingDialog
 from gillete.settings import plan
 from types import SimpleNamespace
+from typing import Any
 from gillete.mouse_snapshot import Snapshot
-from gui_helpers import own_windows, settings_snapshot
+from gui_helpers import own_windows, running_job, settings_snapshot, submenu
+from narrowing import present
+from service_helpers import shortcut_of
 
 
 @pytest.fixture(scope='module')
@@ -136,7 +139,7 @@ def test_mouse_profile_review_keeps_unknowns_until_rows_are_explicitly_disabled(
         assert not dialog.create_button.isEnabled()
         dialog.name.setText('My mouse profile')
         dialog.accept()
-        assert dialog.result() == dialog.DialogCode.Accepted and dialog.profile.name == 'My mouse profile'
+        assert dialog.result() == dialog.DialogCode.Accepted and present(dialog.profile).name == 'My mouse profile'
         assert source == before
     finally:
         dialog.close()
@@ -243,7 +246,7 @@ def test_native_macro_review_has_mapping_rows_but_no_save_action_or_writes(app):
     previous = deepcopy(prepared)
     dialog = NativeProfileReview(prepared)
     assert dialog.table.rowCount() == len(MODEL_CONTROLS[MODELS[1]]) * 2
-    assert any('Native macro:' in dialog.table.item(row, 4).text() for row in range(dialog.table.rowCount()))
+    assert any('Native macro:' in present(dialog.table.item(row, 4)).text() for row in range(dialog.table.rowCount()))
     assert 'not enabled' in dialog.notes.toPlainText()
     assert not any('Save' in button.text() for button in dialog.findChildren(QPushButton))
     assert prepared == previous and not mouse.writes
@@ -256,13 +259,13 @@ def test_explicit_native_save_preview_checks_firmware_and_preserves_cancelled_pl
     mouse, prepared, _ = fixture()
     previous = deepcopy(prepared)
     dialog = NativeProfileReview(prepared, allow_save=True)
-    assert dialog.save_button.isEnabled()
+    assert present(dialog.save_button).isEnabled()
     dialog.reject()
     assert prepared == previous and not mouse.writes
     shiboken6.delete(dialog)
     prepared['before']['firmware'] = '0102'
     dialog = NativeProfileReview(prepared, allow_save=True)
-    assert not dialog.save_button.isEnabled() and 'firmware 1.1' in dialog.notes.toPlainText()
+    assert not present(dialog.save_button).isEnabled() and 'firmware 1.1' in dialog.notes.toPlainText()
     shiboken6.delete(dialog)
 
 
@@ -278,8 +281,8 @@ def test_native_save_waits_for_read_worker_then_runs_once(app, tmp_path, monkeyp
     calls = []
     monkeypatch.setattr(native_profile_review, 'save_review', lambda *args: calls.append(args) or {})
     panel = gui_hardware.HardwarePanel(lambda: Profile.parse(prepared['profile']))
-    panel.run_job = lambda _device, message, operation, success, **_options: operation()
-    panel.job = object()
+    monkeypatch.setattr(panel, 'run_job', lambda _device, message, operation, success, **_options: operation())
+    panel.job = running_job()
     panel.native_reviewed(device, prepared)
     panel.bind(MODELS[0])  # The page shows the other mouse now; the reviewed one is written all the same.
     QTest.qWait(20)
@@ -303,7 +306,7 @@ def test_closing_pending_native_save_panel_cancels_deferred_write(app, tmp_path,
     started = []
     panel = gui_hardware.HardwarePanel(lambda: Profile.parse(prepared['profile']))
     panel.run_job = lambda *args, **_options: started.append(args)
-    panel.job = object()
+    panel.job = running_job()
     panel.native_reviewed(device, prepared)
     assert panel.native_save_pending
     panel.job = None  # It would be written the next time the panel looks.
@@ -322,8 +325,8 @@ def test_native_library_review_requires_explicit_unused_selection_and_undo_ackno
     assert not dialog.delete_button.isEnabled() and dialog.selected() == []
     assigned_row = next(i for i, r in enumerate(prepared['rows']) if r['id'] == 1)
     unused_row = next(i for i, r in enumerate(prepared['rows']) if r['id'] == 2)
-    assert not dialog.table.item(assigned_row, 0).flags() & Qt.ItemFlag.ItemIsEnabled
-    dialog.table.item(unused_row, 0).setCheckState(Qt.CheckState.Checked)
+    assert not present(dialog.table.item(assigned_row, 0)).flags() & Qt.ItemFlag.ItemIsEnabled
+    present(dialog.table.item(unused_row, 0)).setCheckState(Qt.CheckState.Checked)
     assert dialog.selected() == [2] and not dialog.delete_button.isEnabled()
     assert 'Native game' in dialog.details.toPlainText() and 'native-second/profile.json' in dialog.details.toPlainText()
     dialog.acknowledge.setChecked(True)
@@ -353,9 +356,10 @@ def test_native_storage_write_waits_for_reader_and_passes_exact_selection(app, t
     calls = []
     monkeypatch.setattr(native_profile_review, 'cleanup_review', lambda *args, **kwargs: calls.append((args, kwargs)) or {})
     panel = gui_hardware.HardwarePanel(lambda: Profile('test', 'Test'))
-    panel.run_job = lambda _device, message, operation, success, **kwargs: operation(lambda value: None)
+    monkeypatch.setattr(panel, 'run_job',
+                        lambda _device, message, operation, success, **kwargs: operation(lambda value: None))
     device = SimpleNamespace(model=MODELS[1], product_id=0xE8)
-    panel.job = object()
+    panel.job = running_job()
     panel.library_reviewed(device, prepared)
     panel.bind(MODELS[0])  # The page shows the other mouse now.
     QTest.qWait(20)
@@ -376,7 +380,7 @@ def test_native_storage_acknowledgement_is_reset_when_selection_changes(app, tmp
     dialog = NativeLibraryReview(prepared)
     for identifier in (1, 2):
         index = next(i for i, r in enumerate(prepared['rows']) if r['id'] == identifier)
-        dialog.table.item(index, 0).setCheckState(Qt.CheckState.Checked)
+        present(dialog.table.item(index, 0)).setCheckState(Qt.CheckState.Checked)
         assert not dialog.acknowledge.isChecked() and not dialog.delete_button.isEnabled()
         dialog.acknowledge.setChecked(True)
         assert dialog.delete_button.isEnabled()
@@ -495,7 +499,8 @@ def test_settings_dialog_preserves_existing_values_then_selects_a_stage(app, mon
     monkeypatch.setattr(SettingsPreview, 'exec', accept_preview)
     dialog.review_changes()
     assert seen and dialog.result() == dialog.DialogCode.Accepted
-    assert dialog.draft.dpi == (1100, 1100) and dialog.draft.active == 2 and dialog.draft.polling == 500
+    draft = present(dialog.draft)
+    assert draft.dpi == (1100, 1100) and draft.active == 2 and draft.polling == 500
     shiboken6.delete(dialog)
 
 
@@ -541,8 +546,8 @@ def test_tray_profile_selection_is_per_mouse_durable_and_preserves_external_edit
     changed_elsewhere.profiles['work'].name = 'Work renamed elsewhere'
     store.save(changed_elsewhere, expected_revision=changed_elsewhere.revision)
     window.populate_tray_menu()
-    submenu = next(a.menu() for a in window.tray_menu.actions() if a.menu() and a.text().startswith('Naga V2'))
-    next(a for a in submenu.actions() if a.data() == 'work').trigger()
+    choices = submenu(window.tray_menu, 'Naga V2')
+    next(a for a in choices.actions() if a.data() == 'work').trigger()
     for _ in range(100):
         QTest.qWait(5)
         if window.service.job is None: break
@@ -551,9 +556,9 @@ def test_tray_profile_selection_is_per_mouse_durable_and_preserves_external_edit
     assert saved.pinned == {MODELS[0]: 'work'}
     assert saved.profiles['work'].name == 'Work renamed elsewhere'
     window.populate_tray_menu()
-    submenu = next(a.menu() for a in window.tray_menu.actions() if a.menu() and a.text().startswith('Naga V2'))
-    assert next(a for a in submenu.actions() if a.data() == 'work').isChecked()
-    next(a for a in submenu.actions() if a.data() == 'automatic').trigger()
+    choices = submenu(window.tray_menu, 'Naga V2')
+    assert next(a for a in choices.actions() if a.data() == 'work').isChecked()
+    next(a for a in choices.actions() if a.data() == 'automatic').trigger()
     for _ in range(100):
         QTest.qWait(5)
         if window.service.job is None: break
@@ -573,7 +578,8 @@ def test_live_profile_selection_waits_for_the_service_and_close_hides_to_tray(ap
     window.select_pin(MODELS[1], 'default')
     assert calls == [(('pin', MODELS[1]), {'profile': 'default'})]
     assert not store.read().pinned
-    window.tray = SimpleNamespace(isVisible=lambda: True)
+    tray: Any = SimpleNamespace(isVisible=lambda: True)
+    window.tray = tray
     window.show()
     window.close()
     assert not window.isVisible()
@@ -1057,10 +1063,10 @@ def test_rule_preview_explains_per_mouse_pins_matches_and_no_focused_window(app)
         assert 'Default (manual pin)' in dialog.results[MODELS[1]].text()
         assert 'Automatic would choose: Work (rule 2' in dialog.results[MODELS[1]].text()
         assert dialog.results[MODELS[0]].textFormat() == Qt.TextFormat.PlainText
-        assert dialog.rules.item(0,3).text() == 'First automatic match'
-        assert dialog.rules.item(0,4).text() == 'Other mouse'
-        assert dialog.rules.item(1,3).text().startswith('Matches;')
-        assert dialog.rules.item(2,3).text() == 'Disabled'
+        assert present(dialog.rules.item(0,3)).text() == 'First automatic match'
+        assert present(dialog.rules.item(0,4)).text() == 'Other mouse'
+        assert present(dialog.rules.item(1,3)).text().startswith('Matches;')
+        assert present(dialog.rules.item(2,3)).text() == 'Disabled'
         dialog.fields['title'].setText('An unrelated program')
         assert 'Work (rule 2' in dialog.results[MODELS[0]].text()
         dialog.no_window.setChecked(True)
@@ -1184,8 +1190,8 @@ def test_software_control_displays_active_and_pending_emergency_shortcuts(app, t
     from gillete.service import Daemon
     store = ProfileStore(tmp_path / 'profiles.json')
     daemon = Daemon(store)
-    daemon.emergency.shortcut.installed = daemon.coordinator.emergency_ready = True
-    daemon.coordinator.config.emergency_shortcut = 'Super+F8'
+    shortcut_of(daemon).installed = daemon.coordinator.emergency_ready = True
+    present(daemon.coordinator.config).emergency_shortcut = 'Super+F8'
     panel = ServicePanel(store)
     try:
         panel.status(daemon.status())
@@ -1328,7 +1334,7 @@ def test_a_key_that_is_being_recorded_does_nothing_to_the_dialog(app, monkeypatc
         source.events = pressed
         dialog.drain(source)
         assert closed == [QDialog.DialogCode.Accepted]
-        assert [step.key for step in dialog.action.steps if step.key] == ['KEY_SPACE'] * 2
+        assert [step.key for step in present(dialog.action).steps if step.key] == ['KEY_SPACE'] * 2
     finally:
         dialog.reject()
         dialog.deleteLater()
@@ -1376,7 +1382,7 @@ def test_recording_merges_interfaces_sorts_timestamps_and_excludes_synthetic_and
     dialog.drain(b)
     dialog.drain(a)
     assert dialog.result() == dialog.DialogCode.Accepted
-    steps = dialog.action.steps
+    steps = present(dialog.action).steps
     keys = [(s.kind, s.key) for s in steps if s.kind in ('down', 'up')]
     assert keys[:4] == [('down', 'KEY_LEFTALT'), ('down', 'KEY_H'), ('up', 'KEY_H'), ('up', 'KEY_LEFTALT')]
     assert len(keys) == 6 and all('F12' not in key and 'SHIFT' not in key for _, key in keys)
@@ -1412,7 +1418,7 @@ def test_failed_recording_setup_and_dropped_events_can_restart_without_stale_key
     dialog.drain(dropped)
     assert dialog.sources == [good]
     dialog.drain(good)
-    assert dialog.action.steps == (Step('down', key='KEY_B'), Step('wait', milliseconds=45),
+    assert present(dialog.action).steps == (Step('down', key='KEY_B'), Step('wait', milliseconds=45),
                                    Step('up', key='KEY_B'))
     assert good.closed
     shiboken6.delete(dialog)
@@ -1427,7 +1433,7 @@ def test_recording_stop_preserves_a_held_key_until_f12_and_accepts_media_interfa
     dialog = RecordingDialog()
     dialog.begin()
     dialog.drain(media)
-    assert dialog.action.steps == (Step('down', key='KEY_VOLUMEUP'), Step('wait', milliseconds=400),
+    assert present(dialog.action).steps == (Step('down', key='KEY_VOLUMEUP'), Step('wait', milliseconds=400),
                                    Step('up', key='KEY_VOLUMEUP'))
     assert media.closed
     shiboken6.delete(dialog)
@@ -1454,7 +1460,7 @@ def test_editor_updates_hypershift_feedback_from_active_snapshot_without_reading
     window.hardware.loaded(snapshot)
     assert 'Ring finger (hold, stored at last read)' in window.shift_status.text()
     row = MODEL_CONTROLS[MODELS[1]].index('ring_finger')
-    assert window.mapping.item(row, 2).text().startswith('Stored HyperShift trigger (hold)\nMouse memory · Standard')
+    assert present(window.mapping.item(row, 2)).text().startswith('Stored HyperShift trigger (hold)\nMouse memory · Standard')
     window.control_selector.select('ring_finger')
     window.control_selector.layer.setCurrentIndex(1)
     assert 'Stored HyperShift trigger' in window.control_selector.assignment.text()
@@ -1483,17 +1489,17 @@ def test_standalone_editor_keeps_linux_actions_and_shows_normal_inheritance(app)
     dialog = StandaloneDialog(profile, MODELS[0])
     normal_row = dialog.rows.index(('side_12', False))
     shifted_row = dialog.rows.index(('side_12', True))
-    assert 'needs an alternative' in dialog.table.item(normal_row, 3).text()
+    assert 'needs an alternative' in present(dialog.table.item(normal_row, 3)).text()
     dialog.table.selectRow(normal_row)
     dialog.choose(Action('keys', keys=('KEY_F24',)))
-    assert dialog.table.item(normal_row, 3).text() == dialog.table.item(shifted_row, 3).text() == 'F24'
-    assert 'Macro' in dialog.table.item(normal_row, 2).text()
+    assert present(dialog.table.item(normal_row, 3)).text() == present(dialog.table.item(shifted_row, 3)).text() == 'F24'
+    assert 'Macro' in present(dialog.table.item(normal_row, 2)).text()
     assert profile.json() == original
     dialog.table.selectRow(shifted_row)
     dialog.choose(Action())
-    assert dialog.table.item(shifted_row, 3).text() == 'Stored mouse assignment'
+    assert present(dialog.table.item(shifted_row, 3)).text() == 'Stored mouse assignment'
     dialog.choose(None)
-    assert dialog.table.item(shifted_row, 3).text() == 'F24'
+    assert present(dialog.table.item(shifted_row, 3)).text() == 'F24'
     dialog.accept()
     assert dialog.layers.normal['side_12'].keys == ('KEY_F24',) and profile.json() == original
     shiboken6.delete(dialog)
@@ -1582,16 +1588,16 @@ def test_onboard_preview_shows_both_actions_and_keep_stored_without_claiming_a_m
     preview = SavePreview(snapshot, profile, None)
     assert preview.save_button.isEnabled() and len(preview.changes) == 2
     row = MODEL_CONTROLS[MODELS[0]].index('side_12') * 2
-    assert 'Macro' in preview.table.item(row, 2).text()
-    assert preview.table.item(row, 3).text() == '1' and preview.table.item(row, 4).text() == 'F24'
-    assert 'Explicit standalone choice' in preview.table.item(row, 4).toolTip()
+    assert 'Macro' in present(preview.table.item(row, 2)).text()
+    assert present(preview.table.item(row, 3)).text() == '1' and present(preview.table.item(row, 4)).text() == 'F24'
+    assert 'Explicit standalone choice' in present(preview.table.item(row, 4)).toolTip()
     preview.reject()
     assert profile.json() == original and snapshot.records == records
     shiboken6.delete(preview)
     profile.standalone[MODELS[0]].normal['side_12'] = Action()
     preview = SavePreview(snapshot, profile, None)
     assert preview.plan.writable and not preview.changes and not preview.save_button.isEnabled()
-    assert 'Macro' in preview.table.item(row, 2).text() and '(unchanged)' in preview.table.item(row, 4).text()
+    assert 'Macro' in present(preview.table.item(row, 2)).text() and '(unchanged)' in present(preview.table.item(row, 4)).text()
     shiboken6.delete(preview)
 
 

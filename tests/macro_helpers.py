@@ -1,6 +1,7 @@
 """A V3 with macros in its memory: the stand-in, saves to it in every stage, and the macros they use."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from evdev import ecodes
@@ -72,7 +73,7 @@ class MacroMouse(DpiMouse):
         self.functions, self.flags, self.macros = {}, {}, {}
         self.fail_write = None
         self.ignore = set()
-        self.journal = None
+        self.journal: Path | None = None
         self.catalog_extra = False
 
     def read_binding_record(self, bank, control, layer):

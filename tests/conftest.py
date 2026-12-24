@@ -157,7 +157,7 @@ def app():
     from PySide6.QtWidgets import QApplication
     application = QApplication.instance() or QApplication([])
     yield application
-    application.closeAllWindows()
+    QApplication.closeAllWindows()
     application.processEvents()
 
 
@@ -212,8 +212,6 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(wired, 'descriptors', lambda _: deepcopy(report['descriptors']))
     directory = tmp_path / 'proposal'
     capture.prepare(report_path, directory)
-    mouse.writes = []
-    mouse.lose_ack = False
     def exchange(_io, command):
         if command.operation < 0x80:
             mouse.writes.append(command)

@@ -43,7 +43,7 @@ def png(image, image_format='PNG'):
     buffer = QBuffer(data)
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     assert image.save(buffer, image_format)
-    return bytes(data)
+    return data.data()
 
 
 def fake_source(source):

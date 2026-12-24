@@ -2,10 +2,11 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMenu, QMessageBox
 import shiboken6
 
 from gillete import profile_transfer as transfer
@@ -40,6 +41,18 @@ def stand_in_images(directory, marked=False):
         if marked:
             (directory / (name + MARKER)).write_text(SOURCES[key].sha256 + '\n')
     return directory
+
+
+def running_job() -> Any:
+    """Stands for a request that is still under way. Nobody looks inside it."""
+    return object()
+
+
+def submenu(menu, title) -> QMenu:
+    """The submenu whose title begins with this."""
+    found = next(action.menu() for action in menu.actions() if action.menu() and action.text().startswith(title))
+    assert isinstance(found, QMenu)
+    return found
 
 
 def classic_window(path, config):

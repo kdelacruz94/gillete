@@ -37,6 +37,7 @@ from gillete.reports import decode, decode_wired, is_wake_report, side_plate_not
 from gillete.service import Daemon
 from gillete.shortcuts import describe
 from fake_hardware import FakeHardwareIO
+from narrowing import present
 from session_helpers import FakeSession, idle_mouse
 
 
@@ -378,9 +379,9 @@ def test_v3_side_plate_notices_and_two_button_pointer_decoding():
     with pytest.raises(ProtocolError):
         decode(V3, '00', raw_b4)
     # 2-button plate decodes 0x08 -> side_1 and 0x10 -> side_2 on both wireless and wired V3.
-    assert decode(V3, '00', raw_b4, side_plate='2-button').controls == frozenset({'side_1'})
-    assert decode(V3, '00', raw_b5, side_plate='2-button').controls == frozenset({'side_2'})
-    assert decode_wired(V3, '00', raw_b4, side_plate='2-button').controls == frozenset({'side_1'})
+    assert present(decode(V3, '00', raw_b4, side_plate='2-button')).controls == frozenset({'side_1'})
+    assert present(decode(V3, '00', raw_b5, side_plate='2-button')).controls == frozenset({'side_2'})
+    assert present(decode_wired(V3, '00', raw_b4, side_plate='2-button')).controls == frozenset({'side_1'})
     # V2 never accepts 2-button extra bits.
     with pytest.raises(ProtocolError):
         decode(V2, '00', raw_b4, side_plate='2-button')
@@ -474,21 +475,21 @@ def test_the_cards_and_dialog_show_hardware_extras_and_side_plate_status(app, tm
         window.service_status(status_doc)
 
         # 2. MouseTab V3 Status card reflects live detected side plate.
-        assert '2-button' in window.mice[V3].side_plate_line.text()
+        assert '2-button' in present(window.mice[V3].side_plate_line).text()
         status_doc['devices'][V3]['side_plate'] = 'none'
         window.service_status(status_doc)
-        assert 'detached' in window.mice[V3].side_plate_line.text()
+        assert 'detached' in present(window.mice[V3].side_plate_line).text()
         for unread in ({**status_doc, 'devices': {**status_doc['devices'], V3: Daemon(store).status()['devices'][V3]}}, None):
             window.service.last = unread
             window.service_status(unread)  # No plate is claimed that nobody has seen.
-            assert window.mice[V3].side_plate_line.text() == 'Side plate: not read'
+            assert present(window.mice[V3].side_plate_line).text() == 'Side plate: not read'
         window.service.last = status_doc
         window.service_status(status_doc)
 
         # 3. PowerCard V2 battery curve and V3 Chroma effects.
         v2_power = window.mice[V2].power_card
         sent = []
-        v2_power.send = lambda cmd, settings=None, msg='': sent.append((cmd, settings))
+        v2_power.send = lambda command, settings=None, message=None: sent.append((command, settings))
         v2_power.show_view({'product': 0xB4, 'idle_sleep_seconds': 60, 'low_power_percent': 30,
                             'battery_curve': 'nimh'})
         assert v2_power.battery_curve.currentData() == 'nimh'
@@ -499,7 +500,7 @@ def test_the_cards_and_dialog_show_hardware_extras_and_side_plate_status(app, tm
 
         v3_power = window.mice[V3].power_card
         v3_sent = []
-        v3_power.send = lambda cmd, settings=None, msg='': v3_sent.append((cmd, settings))
+        v3_power.send = lambda command, settings=None, message=None: v3_sent.append((command, settings))
         v3_power.show_view({
             'product': 0xE8, 'idle_sleep_seconds': 60, 'low_power_percent': 30,
             'chroma_brightness': {'logo': {'percent': 0}},
@@ -521,7 +522,7 @@ def test_the_cards_and_dialog_show_hardware_extras_and_side_plate_status(app, tm
         # 4. HardwareExtrasCard V3 wireless, V3 wired read-only, and sleeping guard.
         v3_extras = window.mice[V3].extras_card
         ex_sent = []
-        v3_extras.send = lambda cmd, settings=None, msg='': ex_sent.append((cmd, settings))
+        v3_extras.send = lambda command, settings=None, message=None: ex_sent.append((command, settings))
         v3_extras.show_view({
             'product': 0xE8, 'writable': True,
             'wheel_mode': 'tactile',

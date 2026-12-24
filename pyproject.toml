@@ -46,7 +46,13 @@ quote-style = "preserve"
 "tests/*" = ["C901", "PLW1510"]
 
 [tool.ty.src]
-include = ["src", "tools"]
+include = ["src", "tools", "tests", "packaging"]
+
+[tool.ty.analysis]
+# GObject introspection makes these modules while the program runs, so there is nothing to check a use against.
+replace-imports-with-any = ["gi.repository"]
+# Only there while the package is built, from requirements-build.txt.
+allowed-unresolved-imports = ["installer.**"]
 
 [[tool.ty.overrides]]
 include = ["tools/remapper_handoff.py"]

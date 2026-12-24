@@ -27,9 +27,10 @@ from gillete.profiles import ProfileStore, Window
 from gillete.protocol import DamagedReply, DeviceStatusError, DeviceUnavailable, ProtocolError, RecoveryRequired, WriteInterrupted
 from gillete.service import Daemon
 from gillete.settings import SettingsDraft
-from service_helpers import (cache_session, CachedMouse, controls, dpi_raw, DRIVER, fake_mouse, finish, keys, keys_store,
-                             LiveSession, MOTION, NORMAL, PRESS, RELEASE, scripted_mode, SettingsMouse, tick, two_inputs,
-                             until, until_ready)
+from narrowing import present
+from service_helpers import (cache_session, CachedMouse, controls, dpi_raw, DRIVER, fake_mouse, finish, keys,
+                             keys_store, LiveSession, MOTION, NORMAL, PRESS, RELEASE, scripted_mode, SettingsMouse,
+                             shortcut_of, tick, two_inputs, until, until_ready)
 from session_helpers import FakeSession
 
 
@@ -381,7 +382,7 @@ def test_a_profile_that_needs_an_unread_setting_makes_the_running_session_read_i
             config.defaults[V2] = 'stages'
             store.save(config, expected_revision=config.revision)
             await daemon.config.reload()
-        assert daemon.config.error == '' and daemon.coordinator.config.select(V2, Window()).id == 'stages'
+        assert daemon.config.error == '' and present(daemon.coordinator.config).select(V2, Window()).id == 'stages'
         await asyncio.wait_for(daemon.supervisor.tasks[V2], 15)
         assert 'could not be read from the mouse' in session.error and session.retryable
         writer.close()
@@ -428,8 +429,9 @@ def test_a_sleeping_mouse_fails_the_cache_check_and_keeps_the_read_for_its_wake(
 class QuietSession(FakeSession):
     """A session that fails the way a sleeping mouse makes it fail."""
     made = []
+    pace = 'on-activity'
 
-    def __init__(self, device, *_a, pace='on-activity', **_kw):
+    def __init__(self, device, *_a, **_kw):
         super().__init__(device, retry_reason='retry', error='Device timeout', retry_pace=QuietSession.pace)
         QuietSession.made.append(self)
 
@@ -503,7 +505,7 @@ def test_enable_reads_the_mouse_in_full_again(tmp_path, monkeypatch):
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         daemon.supervisor.snapshots[V2] = ('/usb/1', object())
         daemon.coordinator.available = daemon.sleep.ready = True
-        daemon.emergency.shortcut.hyprctl = None
+        shortcut_of(daemon).hyprctl = None
 
         async def install():
             daemon.emergency.confirmed()

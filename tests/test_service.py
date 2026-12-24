@@ -6,6 +6,7 @@ import signal
 import struct
 import time
 from types import SimpleNamespace
+from typing import Any
 
 from evdev import ecodes
 import pytest
@@ -25,8 +26,9 @@ from gillete.protocol import DeviceStatusError, DeviceUnavailable, ProtocolError
 from gillete.control_client import request
 from gillete.service import Daemon
 from gillete.stop_shortcut import StopShortcut
-from service_helpers import (attached_session, compositor, fake_mouse, keys, keys_store, PRESS, quiet_service as isolated,
-                             RELEASE, running_session, serving, until, until_ready)
+from narrowing import present
+from service_helpers import (attached_session, compositor, fake_mouse, keys, keys_store, PRESS,
+                             quiet_service as isolated, RELEASE, running_session, serving, shortcut_of, until, until_ready)
 from session_helpers import FakeSession, FakeSleepMonitor, idle_mouse
 
 
@@ -84,7 +86,7 @@ def test_session_restores_mode_and_releases_inputs_even_if_output_close_fails(tm
                 raise RuntimeError('Keymap setup failure')
         async def restore_keyboard(self): pass
         def close(self): raise OSError('Output unavailable')
-    source = SimpleNamespace(closed=False)
+    source: Any = SimpleNamespace(closed=False)
     def close_source(): source.closed = True
     source.close = close_source
     monkeypatch.setattr(sessions, 'inspect', lambda _: snapshot)
@@ -226,7 +228,7 @@ def test_pending_focus_blocks_enable_and_saved_startup_until_details_settle(tmp_
         await daemon.coordinator.focus_event(moved=True)
         installs = []
         async def install(): installs.append(True)
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         with pytest.raises(ValueError, match='current focus'):
             await daemon.command({'command': 'enable', 'model': MODELS[1]})
         await daemon.startup.apply()
@@ -358,7 +360,7 @@ def test_saved_startup_waits_for_monitors_and_disable_cancels_pending_choice(tmp
         daemon = Daemon(store)
         installs = []
         async def install(): installs.append(True)
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         await daemon.startup.apply()
         assert not daemon.supervisor.requested and not installs
         await daemon.command({'command': 'disable', 'model': MODELS[0]})
@@ -391,9 +393,9 @@ def test_startup_failure_is_visible_and_never_retried_without_explicit_enable(tm
         async def conflict():
             attempts.append(True)
             raise BindCollision('Emergency shortcut already bound')
-        daemon.emergency.shortcut.install = conflict
+        shortcut_of(daemon).install = conflict
         dropped = []
-        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+        daemon.notifier.notify_dropped = lambda model, error: dropped.append((model, error))
         await daemon.startup.apply()
         await daemon.startup.apply()
         assert len(attempts) == 1 and not daemon.supervisor.requested and not daemon.startup.pending
@@ -421,7 +423,7 @@ def test_focus_change_during_startup_enable_keeps_both_mice_waiting(tmp_path):
             installs.append(True)
             if len(installs) == 1:
                 await daemon.coordinator.focus_event(moved=True)
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         await daemon.startup.apply()
         assert not daemon.supervisor.requested and daemon.startup.pending == set(MODELS)
         assert not any(d['error'] for d in daemon.status()['devices'].values())
@@ -451,7 +453,7 @@ def test_a_stop_between_two_startup_tries_does_not_promise_another(tmp_path):
 
         async def install():
             raise TimeoutError('Hyprland did not answer')
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         await daemon.startup.apply()
         assert daemon.status()['devices'][MODELS[0]]['error'] == 'Startup: Hyprland did not answer; retrying'
         await daemon.stop_actions()
@@ -465,7 +467,7 @@ def test_a_stop_during_a_startup_enable_that_gives_up_is_not_followed_by_another
         daemon, now = startup_daemon(tmp_path)
         await daemon.coordinator.focus_changed(Window('one', 'app'))
         attempts, dropped = [], []
-        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+        daemon.notifier.notify_dropped = lambda model, error: dropped.append((model, error))
 
         async def install():
             attempts.append(now[0])
@@ -473,7 +475,7 @@ def test_a_stop_during_a_startup_enable_that_gives_up_is_not_followed_by_another
             if ends == 'timeout':
                 raise TimeoutError
             await daemon.coordinator.focus_event(moved=True)
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         await daemon.startup.apply()
         assert attempts == [0] and not daemon.startup.waiting()
         await daemon.coordinator.focus_changed(Window('two', 'other'), revision=daemon.coordinator.focus_revision)
@@ -498,7 +500,7 @@ def test_cancelling_startup_waits_for_shortcut_ownership_before_cleanup(tmp_path
             started.set()
             await finish.wait()
             installed.append(True)
-        daemon.emergency.shortcut.install = install
+        shortcut_of(daemon).install = install
         task = asyncio.create_task(daemon.startup.apply())
         await started.wait()
         task.cancel()
@@ -541,7 +543,7 @@ def test_suspend_monitor_cancels_held_output_and_resume_does_not_restart_macro(t
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         profile = Profile('default', 'Default', Layers(normal={
             'side_1': Action('turbo', keys=('KEY_1',), playback='toggle', press_ms=500, interval_ms=1000)}))
-        daemon.coordinator.config.profiles['default'] = profile
+        present(daemon.coordinator.config).profiles['default'] = profile
         output = RecordingOutput()
         engine = Engine(MODELS[0], profile, KeyLedger(output))
         await daemon.coordinator.attach('test', engine)
@@ -627,7 +629,7 @@ def test_real_service_socket_startup_config_identity_and_orderly_shutdown(tmp_pa
         monkeypatch.setattr('gillete.supervisor.discover', lambda: [idle_mouse(MODELS[1])])
         daemon.focus.run = focus
         daemon.sleep.run = sleep_monitor
-        daemon.emergency.shortcut.install, daemon.emergency.shortcut.remove = install, remove
+        shortcut_of(daemon).install, shortcut_of(daemon).remove = install, remove
         path = tmp_path / 'runtime/control.sock'
         task = asyncio.create_task(daemon.run(path))
         try:
@@ -984,8 +986,8 @@ def test_second_daemon_leaves_the_running_service_shortcut_and_receipt_alone(tmp
         path.write_text('live socket')
         try:
             second = Daemon(ProfileStore(tmp_path / 'profiles.json'))
-            second.emergency = EmergencyShortcut(SimpleNamespace(signature='test'), receipt=receipt)
-            second.emergency.hyprctl = hyprctl
+            second.emergency.shortcut = EmergencyShortcut(SimpleNamespace(signature='test'), receipt=receipt)
+            shortcut_of(second).hyprctl = hyprctl
             with pytest.raises(RuntimeError, match='already running for this user; stop it first'):
                 await second.run(path)
         finally:
@@ -1022,7 +1024,7 @@ def test_status_and_stop_actions_answer_while_a_disable_waits_on_a_stuck_session
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         engine, profile = turbo_engine(MODELS[0])
-        daemon.coordinator.config.profiles['default'] = profile
+        present(daemon.coordinator.config).profiles['default'] = profile
         await daemon.coordinator.attach('test', engine)
         finish = asyncio.Event()
         session = StuckSession(finish)
@@ -1078,7 +1080,7 @@ def test_stop_actions_stops_every_engine_when_one_release_fails(tmp_path):
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         broken, profile = turbo_engine(MODELS[0])
         working, _ = turbo_engine(MODELS[1])
-        daemon.coordinator.config.profiles['default'] = profile
+        present(daemon.coordinator.config).profiles['default'] = profile
         await daemon.coordinator.attach('first', broken)
         await daemon.coordinator.attach('second', working)
         async def fail(**_kwargs): raise RuntimeError('output write failed')
@@ -1107,7 +1109,7 @@ def test_a_key_that_is_still_held_after_a_stop_ends_its_session(tmp_path):
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         engine, profile = turbo_engine(MODELS[0])
-        daemon.coordinator.config.profiles['default'] = profile
+        present(daemon.coordinator.config).profiles['default'] = profile
         await daemon.coordinator.attach('first', engine)
         session = daemon.supervisor.sessions[MODELS[0]] = FakeSession(idle_mouse(MODELS[0]))
         engine.ledger.down('stuck', ecodes.KEY_A)
@@ -1178,10 +1180,10 @@ def test_unchanged_profile_file_is_parsed_once_until_the_forced_recheck(tmp_path
         assert (after.st_ino, after.st_mtime_ns, after.st_size) == (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         now[0] += 4
         await daemon.config.reload()
-        assert len(parsed) == 1 and daemon.coordinator.config.profiles['default'].name == 'Before'
+        assert len(parsed) == 1 and present(daemon.coordinator.config).profiles['default'].name == 'Before'
         now[0] += 2
         await daemon.config.reload()
-        assert len(parsed) == 2 and daemon.coordinator.config.profiles['default'].name == 'Latest'
+        assert len(parsed) == 2 and present(daemon.coordinator.config).profiles['default'].name == 'Latest'
     asyncio.run(check())
 
 
@@ -1234,7 +1236,7 @@ def test_the_mice_keep_their_profiles_when_the_profile_file_disappears(tmp_path,
             daemon.config.token = None
             await daemon.config.reload()
             assert 'profiles file is missing' in daemon.status()['configuration_error']
-            assert daemon.coordinator.prepared is used and used.config.profiles['default'].name == 'Custom'
+            assert daemon.coordinator.prepared is used and present(used).config.profiles['default'].name == 'Custom'
         assert len([record for record in caplog.records if 'not applied' in record.message]) == 1
         moved.rename(store.path)
         await daemon.config.reload()
@@ -1242,7 +1244,7 @@ def test_the_mice_keep_their_profiles_when_the_profile_file_disappears(tmp_path,
         # A new start begins with the default profile, as the message says.
         store.path.unlink()
         restarted = Daemon(store)
-        assert restarted.coordinator.config.json() == Configuration().json() and not restarted.config.error
+        assert present(restarted.coordinator.config).json() == Configuration().json() and not restarted.config.error
     asyncio.run(check())
 
 
@@ -1265,7 +1267,7 @@ def test_a_pin_that_meets_an_edit_is_made_on_what_that_edit_saved(tmp_path, monk
             await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'other'})
             saved = store.read()
             assert saved.pinned == {MODELS[0]: 'other'} and saved.profiles['default'].name == 'Renamed 0'
-            assert daemon.coordinator.config.json() == saved.json()
+            assert present(daemon.coordinator.config).json() == saved.json()
         else:  # Somebody saves all the time: say so instead of going on and on.
             with pytest.raises(ValueError, match='changed elsewhere'):
                 await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'other'})
@@ -1292,8 +1294,8 @@ def test_reload_and_pin_started_together_publish_in_lock_order(tmp_path):
         pin = asyncio.create_task(daemon.config.pin(MODELS[0], 'other'))
         await asyncio.gather(reload, pin)
         assert published == [{}, {MODELS[0]: 'other'}]
-        assert daemon.coordinator.config.pinned == {MODELS[0]: 'other'}
-        assert daemon.coordinator.config.json() == store.read().json()
+        assert present(daemon.coordinator.config).pinned == {MODELS[0]: 'other'}
+        assert present(daemon.coordinator.config).json() == store.read().json()
         # The pin's own file is recognised and not parsed or published again.
         await daemon.config.reload()
         assert len(published) == 2 and not daemon.config.error
@@ -1345,7 +1347,7 @@ def test_pinning_the_v2_keeps_the_v3_turbo_when_its_profile_is_unchanged(tmp_pat
         generation = engine.generation
         assert engine.macros.jobs
         await daemon.config.pin(MODELS[0], 'other')
-        assert daemon.coordinator.config.revision == 2 and v2.profile.id == 'other'
+        assert present(daemon.coordinator.config).revision == 2 and v2.profile.id == 'other'
         assert engine.macros.jobs and engine.generation == generation
         await daemon.coordinator.detach('v2')
         await daemon.coordinator.detach('v3')
@@ -1385,7 +1387,7 @@ def test_pin_and_reload_with_a_large_library_do_no_structural_validation_on_the_
         checked.clear()
         await daemon.config.reload()
         assert sorted(checked) == sorted(MODELS) and not daemon.config.error
-        assert daemon.coordinator.config.pinned == {MODELS[0]: 'p3', MODELS[1]: 'p4'}
+        assert present(daemon.coordinator.config).pinned == {MODELS[0]: 'p3', MODELS[1]: 'p4'}
         assert not on_loop
         daemon.supervisor.sessions.clear()
         for model in MODELS:
@@ -1431,7 +1433,7 @@ def test_pin_and_reload_never_stall_the_loop_and_stop_actions_answers_during_a_p
         finally:
             timer.cancel()
             await asyncio.gather(timer, return_exceptions=True)
-        assert daemon.coordinator.config.pinned == {MODELS[0]: 'p5', MODELS[1]: 'p6'}
+        assert present(daemon.coordinator.config).pinned == {MODELS[0]: 'p5', MODELS[1]: 'p6'}
         assert pin_stall < budget and reload_stall < budget, (pin_stall, reload_stall, budget)
         daemon.supervisor.sessions.clear()
         for model in MODELS:
@@ -1483,7 +1485,7 @@ def test_profile_button_pin_gives_up_on_a_held_file_lock_and_the_daemon_keeps_an
             os.close(holder)
         assert session.action_error.startswith('Could not switch profile: ')
         assert 'another program' in session.action_error
-        assert daemon.coordinator.config.pinned == {} and store.read().pinned == {}
+        assert present(daemon.coordinator.config).pinned == {} and store.read().pinned == {}
         assert not session.stop_requested.is_set() and not daemon.background
         daemon.supervisor.sessions.clear()
         await daemon.coordinator.detach(MODELS[0])
@@ -1530,7 +1532,7 @@ def test_disable_during_an_admitted_pin_leaves_the_file_and_published_config_in_
             session.stop_requested.set()
             await asyncio.gather(daemon.supervisor.tasks[MODELS[0]], *daemon.background, return_exceptions=True)
         on_disk = store.read().pinned.get(MODELS[0])
-        assert daemon.coordinator.config.pinned.get(MODELS[0]) == on_disk
+        assert present(daemon.coordinator.config).pinned.get(MODELS[0]) == on_disk
         assert on_disk == ('other' if file_lock == 'released' else None)
         assert publications == ([True] if file_lock == 'released' else [])
         if file_lock == 'held':
@@ -1570,7 +1572,7 @@ def test_session_attaching_during_a_pin_save_that_rejects_the_candidate_never_ru
         await daemon.coordinator.attach(late.device.identity, late.engine)
         finish.set()
         await asyncio.wait_for(pin, 15)
-        candidate = daemon.coordinator.prepared
+        candidate = present(daemon.coordinator.prepared)
         assert candidate.config.pinned == {MODELS[1]: 'shifty'} and store.read().pinned == {MODELS[1]: 'shifty'}
         assert late.stop_requested.is_set() and 'Assign HyperShift' in str(late.failure.result())
         assert late.device.identity not in daemon.coordinator.engines and late.engine.profile.id == 'default'
@@ -1753,12 +1755,12 @@ def test_engine_that_fails_to_switch_stops_only_its_own_mouse(tmp_path):
         first, second = (sessions[model] for model in MODELS)
         async def broken(_profile): raise RuntimeError('output release failed')
         second.engine.change_profile = broken
-        old = daemon.coordinator.prepared
+        old = present(daemon.coordinator.prepared)
         config = store.read()
         config.profiles['default'] = Profile('default', 'Default', Layers(normal={'side_2': Action('keys', keys=('KEY_B',))}))
         await asyncio.to_thread(store.save, config, expected_revision=config.revision)
         await daemon.config.reload()
-        new = daemon.coordinator.prepared
+        new = present(daemon.coordinator.prepared)
         assert new is not old and not daemon.config.error
         assert first.engine.profile is new.config.profiles['default'] and not first.stop_requested.is_set()
         assert second.stop_requested.is_set() and 'output release failed' in str(second.failure.result())
@@ -1962,7 +1964,7 @@ def test_a_startup_shortcut_timeout_is_retried_with_backoff(tmp_path, failures):
             await install()
         daemon.emergency.shortcut.install = slow_compositor
         dropped = []
-        daemon.notifier.notify_dropped = lambda *args: dropped.append(args)
+        daemon.notifier.notify_dropped = lambda model, error: dropped.append((model, error))
         await daemon.startup.apply()
         assert attempts == [0] and daemon.startup.pending == {MODELS[0]}
         assert daemon.supervisor.errors[MODELS[0]].endswith('; retrying')
@@ -2010,7 +2012,7 @@ def test_a_bind_collision_at_session_admission_is_not_retried(tmp_path, monkeypa
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         daemon.coordinator.available = True
         session, writer, _ = running_session(monkeypatch, daemon, tmp_path)
-        desktop = daemon.emergency.shortcut.hyprctl
+        desktop = compositor(daemon, tmp_path)
         desktop.bindings.append({'key': 'Pause', 'modmask': 12, 'dispatcher': 'exec', 'arg': 'user action'})
         try:
             await asyncio.wait_for(daemon.supervisor.tasks[MODELS[0]], 15)
@@ -2027,13 +2029,13 @@ def test_a_failed_shortcut_removal_at_shutdown_is_logged(tmp_path, caplog):
         async def idle():
             await asyncio.Future()
         daemon.focus.run = daemon.sleep.run = daemon.seat.run = idle
-        async def idle_watch(_shutdown):
+        async def idle_watch(shutdown):
             await asyncio.Future()
         daemon.supervisor.run = idle
         daemon.config.watch = daemon.emergency.watch = idle_watch
         async def remove():
             raise RuntimeError('Emergency shortcut: compositor went away')
-        daemon.emergency.shortcut.remove = remove
+        shortcut_of(daemon).remove = remove
         daemon.shutdown.set()
         try:
             with caplog.at_level(logging.WARNING, logger='gillete'):

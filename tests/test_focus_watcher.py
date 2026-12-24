@@ -11,6 +11,7 @@ from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import MODELS
 from gillete.model import Layers, Profile
 from gillete.profiles import Configuration, Rule, Window
+from narrowing import present
 
 
 class Writer:
@@ -248,7 +249,7 @@ def test_result_invalidated_while_waiting_for_coordinator_lock_is_never_publishe
 def test_new_event_during_engine_release_keeps_focus_pending_and_discards_publication(monkeypatch):
     async def check():
         coordinator = focus.ProfileCoordinator(Configuration())
-        engine = Engine(MODELS[0], coordinator.config.profiles['default'], KeyLedger(RecordingOutput()))
+        engine = Engine(MODELS[0], present(coordinator.config).profiles['default'], KeyLedger(RecordingOutput()))
         await coordinator.attach('mouse', engine)
         await coordinator.focus_changed(Window('0x1', 'old'))
         await coordinator.focus_event(moved=True)

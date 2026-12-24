@@ -11,7 +11,7 @@ from gillete.devices import Device, PRODUCTS
 from gillete.lab.validation_plan import controls, RETIRED_V2_MACROS
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.mouse_snapshot import Snapshot
-from gillete.protocol import DeviceStatusError, DeviceUnavailable, ProtocolError
+from gillete.protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
 from gillete.settings import SPECS, Stages
 
 
@@ -313,6 +313,8 @@ class WiredMouse(routes.WiredQueryHID):
         self.fail_first, self.mode, self.drift = fail_first, mode, drift
         self.preflight_error, self.verification_error = preflight_error, verification_error
         self.commands, self.mode_queries = [], 0
+        self.writes: list[Command] = []
+        self.lose_ack = False  # The next setting arrives, its reply does not.
         known = set(CONTROL_IDS[MODELS[1]].values())
         self.controls = sorted(known | set(sorted(set(range(1, 256)) - known)[:8]))
 

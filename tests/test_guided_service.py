@@ -19,6 +19,7 @@ from gillete.stored_actions import decode, from_snapshot, unresolved
 from gillete.lab.validation_plan import RETIRED_V2_MACROS, action_label, assert_unchanged, bind_window, build, controls
 from lab_helpers import Child
 from mouse_helpers import snapshot
+from narrowing import present
 
 
 @pytest.mark.parametrize('model', MODELS)
@@ -279,5 +280,5 @@ def test_cancelled_window_query_reaps_its_child_without_querying_the_desktop(mon
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert child.returncode is not None
+        assert present(child).returncode is not None
     asyncio.run(check())
