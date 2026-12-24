@@ -284,7 +284,7 @@ class GioSleepMonitor(SystemBusMonitor):
                 raise
             return None
 
-    def preparing_for_sleep(self, owner: str, cancellable: Any) -> bool:
+    def preparing_for_sleep(self, owner: str, cancellable: Any = None) -> bool:
         _Gio, GLib = gio()
         try:
             return self.call(owner, self.object_path, DBUS_PROPERTIES_INTERFACE, 'Get', '(ss)',

@@ -188,12 +188,25 @@ class SettingsTransaction(JournaledWrite):
         newer = super().changed_since(before, after, current)
         if 'stages' in newer:
             return newer | {'dpi'}
-        if 'dpi' in newer and 'stages' in current:
-            # Between the two writes the mouse has the DPI of the table's active stage.
-            table = Stages.decode(current['stages'], self.io.product)
-            if decode_dpi(current['dpi'], self.io.product) == table.values[table.active - 1]:
-                newer.discard('dpi')
+        if 'dpi' in newer and 'stages' in current and self.dpi_of_the_table(current):
+            newer.discard('dpi')
         return newer
+
+    def overwritten(self, names, current, before):
+        """The DPI, if putting the original table back may have replaced it. A restore that kept a newer table wrote none.
+
+        Picking exactly the DPI of the active stage after such a restore was cut off looks the same on the
+        mouse. The pick from before it comes back then, as docs/operations.md says.
+        """
+        if ('dpi' in names and 'stages' not in names and current['stages'] == before['stages']
+                and self.dpi_of_the_table(current)):
+            return {'dpi'}
+        return set()
+
+    def dpi_of_the_table(self, current):
+        """Between the two writes the mouse has the DPI of the table's active stage."""
+        table = Stages.decode(current['stages'], self.io.product)
+        return decode_dpi(current['dpi'], self.io.product) == table.values[table.active - 1]
 
     def matches_target(self, document):
         return document.get('active_profile') == self.active_profile

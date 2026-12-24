@@ -3,6 +3,22 @@
 Releases are numbered by the Arch package release: `gillete --version` prints
 `0.1.0-23 (<commit>)` for release 23. Newest first.
 
+## Unreleased
+
+### Fixed
+
+- **Saved DPI and per-profile polling rates could be lost.** When `devices.json` could
+  not be read at the start of the service, for example because it was still being
+  written, the next DPI change replaced it with the defaults. The file is now read again
+  as soon as it is complete, and what was changed meanwhile is added to it.
+- **Changing only the polling rate** replaced the saved DPI with the one the mouse had at that
+  moment. Only a DPI or stages that somebody chose are saved now.
+- **A DPI chosen after an interrupted change** was lost when restoring that change was
+  interrupted as well, at the moment between its two writes.
+- **Mice left alone after a sleep.** When the system's login service (logind) was
+  restarted while the computer slept, Gillete kept waiting for the end of that sleep
+  until the next one. It now asks the new logind.
+
 ## Release 23 (2026-12-23)
 
 Nothing here had been tried on the real mice when it was packaged. The changes to
