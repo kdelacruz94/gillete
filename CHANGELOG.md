@@ -3,6 +3,15 @@
 Releases are numbered by the Arch package release: `gillete --version` prints
 `0.1.0-23 (<commit>)` for release 23. Newest first.
 
+## Unreleased
+
+### Fixed
+
+- **Saved DPI and per-profile polling rates could be lost.** When `devices.json` could
+  not be read at the start of the service, for example because it was still being
+  written, the next DPI change replaced it with the defaults. The file is now read again
+  as soon as it is complete, and what was changed meanwhile is added to it.
+
 ## Release 23 (2026-12-23)
 
 Nothing here had been tried on the real mice when it was packaged. The changes to

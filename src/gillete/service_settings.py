@@ -91,9 +91,9 @@ class SettingsCommands:
 
     async def save(self):
         async with self.lock:
-            document = self.preferences.document()
+            snapshot = self.preferences.snapshot()
             try:
-                await asyncio.to_thread(self.preferences.save, document, writer=durable_json)
+                await asyncio.to_thread(self.preferences.save, *snapshot, writer=durable_json)
                 self.warning = ''
             except OSError as error:
                 self.warning = f'DPI preferences are in effect for this session only. Could not save: {error}'
