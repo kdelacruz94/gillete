@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 
 import pytest
 
@@ -77,6 +78,30 @@ def test_dpi_stages_and_polling_reach_the_mouse(tmp_path, monkeypatch):
             with pytest.raises(ValueError, match='changed'):  # Reviewed before the change above.
                 await ask('settings-apply', reviewed=before['settings'], draft={'polling': 125})
             assert mouse.state[0, 0x85] == b'\1' and session.polling.current == 1000
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('model, product', [(V2, 0xB4), (V3, 0xE8)])
+@pytest.mark.parametrize('dialog', [False, True])
+def test_another_polling_rate_alone_does_not_replace_the_saved_dpi(tmp_path, monkeypatch, model, product, dialog):
+    saved, path = json.dumps({'version': 1, 'mice': {model: {'dpi': [1800, 1800], 'keep_dpi': True}}}), tmp_path / 'devices.json'
+    path.write_text(saved[:20])  # Still being written, so the mouse was left at its own 1600.
+
+    async def check():
+        async with taken_over(monkeypatch, tmp_path, model, product) as (ask, _, _):
+            before = await ask('settings-read')
+            assert before['dpi'] == [1600, 1600] and before['saved_dpi'] is None
+            draft: dict = {'polling': 1000}
+            if dialog:  # It sends all it shows.
+                draft |= {'dpi': before['dpi'], 'stages': before['stages']['values'], 'active': before['stages']['active']}
+            after = await ask('settings-apply', reviewed=before['settings'], draft=draft)
+            assert after['polling'] == 1000 and after['dpi'] == [1600, 1600]
+            await ask('settings-apply', reviewed=after['settings'], draft={'polling': 1000})  # Nothing left to write.
+            path.write_text(saved)
+            assert (await ask('settings-read'))['saved_dpi'] == [1800, 1800] and path.read_text() == saved
+            # Picking the stage that is active already changes nothing on the mouse, but is a choice.
+            await ask('settings-apply', reviewed=after['settings'], draft={'active': 2, 'dpi': [1600, 1600]})
+            assert json.loads(path.read_text())['mice'][model]['dpi'] == [1600, 1600]
     asyncio.run(check())
 
 
