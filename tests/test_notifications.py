@@ -24,15 +24,20 @@ def run(*sends, sender, enabled=None):
     asyncio.run(main())
 
 
+class Toasts:
+    """Takes the place of the desktop, and remembers what it was asked to show."""
+
+    def __init__(self):
+        self.shown = []
+
+    def __call__(self, summary, body, *, replaces_id, timeout_ms, urgency, icon):
+        self.shown.append((summary, body, replaces_id, urgency))
+        return len(self.shown)
+
+
 @pytest.fixture
 def toasts():
-    shown = []
-
-    def sender(summary, body, *, replaces_id, timeout_ms, urgency, icon):
-        shown.append((summary, body, replaces_id, urgency))
-        return len(shown)
-    sender.shown = shown
-    return sender
+    return Toasts()
 
 
 @pytest.mark.parametrize('capabilities, name', [(['body', 'body-markup'], 'R&amp;D &lt;b&gt;x&lt;/b&gt;'),

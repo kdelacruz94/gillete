@@ -89,7 +89,7 @@ else:
 def unit_settings():
     """The shipped unit's [Service] settings, apart from what it runs."""
     parser = configparser.ConfigParser(strict=False, interpolation=None)
-    parser.optionxform = str
+    parser.optionxform = lambda optionstr: optionstr
     parser.read(ROOT / 'packaging/gillete.service')
     return {key: value for key, value in parser['Service'].items() if key not in {'ExecStart', 'Type'}}
 

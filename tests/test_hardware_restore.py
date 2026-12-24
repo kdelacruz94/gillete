@@ -56,6 +56,8 @@ def world(tmp_path, monkeypatch):
             return {'status': 'restored-readback-verified'}
 
     class Button:
+        args: tuple = ()
+
         @classmethod
         def recorded(cls, transport_io, journal, serial, document):
             button = cls()

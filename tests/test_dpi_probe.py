@@ -15,6 +15,7 @@ from gillete.lab import dpi_driver_probe as driverdpi
 from gillete.devices import PRODUCTS
 from gillete.protocol import DeviceStatusError, DeviceUnavailable, ProtocolError
 from mouse_helpers import DpiMouse as Mouse
+from narrowing import present
 
 
 @pytest.mark.parametrize('product', [0xB4, 0xE8])
@@ -297,7 +298,9 @@ def test_signal_cancellation_is_observed_and_original_handlers_are_restored():
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     with probe.cancellation() as stopped:
         assert not stopped()
-        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
         assert stopped()
     assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
 
@@ -440,7 +443,7 @@ def test_receiver_replug_failures_restore_without_replaying_candidate(tmp_path, 
     before = {'product': mouse.product, 'usb_path': '/sys/devices/usb1/1-2', 'busnum': '1', 'devnum': '4'}
     prepared.update(experiment='receiver-replug', receiver_route=before)
     after = {**before, 'devnum': '5'}
-    if failure == 'wrong-port': after['usb_path'] += '-other'
+    if failure == 'wrong-port': after['usb_path'] = '/sys/devices/usb1/1-2-other'
     if failure == 'same-address': after['devnum'] = '4'
     count, opened, clock = [0], [0], [0]
     def observe():
@@ -628,7 +631,8 @@ def test_what_the_user_noticed_can_be_reported_by_following_the_ready_line(tmp_p
 
     def observation(directory):
         assert read(directory) is None
-        path, answer = re.search(r'(/\S+/observation\.json)[^{]*(\{.*?\})', capsys.readouterr().out).groups()
+        told = present(re.search(r'(/\S+/observation\.json)[^{]*(\{.*?\})', capsys.readouterr().out))
+        path, answer = told.groups()
         Path(path).write_text(answer)
         return read(directory)
     monkeypatch.setattr(probe, 'observation', observation)

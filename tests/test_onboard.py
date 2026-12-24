@@ -29,17 +29,17 @@ class Mouse:
     def require_normal_mode(self):
         pass
 
-    def read_binding(self, bank, button, layer):
+    def read_binding(self, bank, control, layer):
         if self.disconnected:
             raise OSError("Disconnected")
-        return self.values[Location(bank, button, layer)]
+        return self.values[Location(bank, control, layer)]
 
-    def write_binding(self, bank, button, layer, value):
+    def write_binding(self, bank, control, layer, function):
         if self.disconnected:
             raise OSError("Disconnected")
-        where = Location(bank, button, layer)
-        self.values[where] = value
-        self.writes.append((where, value))
+        where = Location(bank, control, layer)
+        self.values[where] = function
+        self.writes.append((where, function))
         if len(self.writes) == self.fail_after_write:
             raise TimeoutError("SET reached device but acknowledgment was lost")
 

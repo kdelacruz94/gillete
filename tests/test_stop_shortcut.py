@@ -10,7 +10,7 @@ from gillete.model import MODELS
 from gillete.profiles import Configuration, ProfileStore
 from gillete.service import Daemon
 from gillete.stop_shortcut import DEFAULT, StopShortcut
-from service_helpers import bound, chords, Desktop
+from service_helpers import bound, chords, Desktop, shortcut_of
 
 
 def test_old_configuration_defaults_and_new_preferences_roundtrip_without_other_changes(tmp_path):
@@ -245,9 +245,10 @@ def test_saving_preference_during_service_run_keeps_installed_shortcut_until_res
         config.emergency_shortcut = 'Alt+F8'
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        desktop = Desktop(daemon.emergency.shortcut)
-        daemon.emergency.shortcut.receipt = tmp_path / 'receipt.json'
-        daemon.emergency.shortcut.hyprctl = desktop
+        shortcut = shortcut_of(daemon)
+        desktop = Desktop(shortcut)
+        shortcut.receipt = tmp_path / 'receipt.json'
+        shortcut.hyprctl = desktop
         daemon.coordinator.available, daemon.sleep.ready = True, True
         await daemon.command({'command': 'enable', 'model': MODELS[0]})
         before = deepcopy(desktop.bindings)
@@ -261,7 +262,7 @@ def test_saving_preference_during_service_run_keeps_installed_shortcut_until_res
         assert status['emergency_shortcut_saved'] == 'Ctrl+F9' and status['emergency_shortcut_restart_required']
         await daemon.command({'command': 'enable', 'model': MODELS[1]})
         assert desktop.bindings == before  # A second mouse still uses the active shortcut.
-        await daemon.emergency.shortcut.remove()
+        await shortcut.remove()
         restarted = Daemon(store)
-        assert restarted.emergency.shortcut.label == 'Ctrl+F9' and not restarted.status()['emergency_shortcut_restart_required']
+        assert shortcut_of(restarted).label == 'Ctrl+F9' and not restarted.status()['emergency_shortcut_restart_required']
     asyncio.run(check())

@@ -1,4 +1,5 @@
 from copy import deepcopy
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ def baseline():
 
 
 def preview(profile, **kwargs):
-    parameters = dict(catalog_ids=[1, 4], referenced_ids=[0, 2, 8], available_bytes=307200, slot_capacity=128)
+    parameters: dict[str, Any] = dict(catalog_ids=[1, 4], referenced_ids=[0, 2, 8], available_bytes=307200, slot_capacity=128)
     parameters.update(kwargs)
     return preview_profile(profile, 0xE8, 1, baseline(), **parameters)
 

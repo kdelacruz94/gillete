@@ -175,7 +175,7 @@ def test_systemd_unit_does_not_set_no_new_privileges():
 def test_systemd_unit_gives_up_on_a_service_that_keeps_failing():
     """Five starts in five minutes. Without these, or in [Service], systemd would restart it for ever."""
     unit = ConfigParser(interpolation=None, strict=False)
-    unit.optionxform = str
+    unit.optionxform = lambda optionstr: optionstr
     unit.read(Path(__file__).resolve().parents[1] / 'packaging/gillete.service')
     assert unit['Service']['Restart'] == 'on-failure'
     limits = {name: int(unit['Unit'][name]) for name in ('StartLimitIntervalSec', 'StartLimitBurst')}

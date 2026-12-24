@@ -16,7 +16,7 @@ from gillete.service import Daemon
 
 def stamp(monkeypatch, pkgrel, commit):
     module = types.ModuleType('gillete._build')
-    module.PKGREL, module.COMMIT = pkgrel, commit
+    vars(module).update(PKGREL=pkgrel, COMMIT=commit)
     monkeypatch.setitem(sys.modules, 'gillete._build', module)
 
 

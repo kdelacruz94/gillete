@@ -93,7 +93,10 @@ def test_programmer_restore_rejects_non_binding_journal_and_asymmetric_flags(tmp
         def require_normal_mode(self):
             pass
 
-        def write_binding(self, *_a):
+        def read_binding(self, bank, control, layer):
+            raise AssertionError('Must not read hardware on invalid journal')
+
+        def write_binding(self, bank, control, layer, function):
             raise AssertionError('Must not write hardware on invalid journal')
 
     io = FakeIO()

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import threading
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import shiboken6
@@ -41,11 +42,12 @@ from gillete.shortcuts import describe
 from gui_helpers import (answer_rules_question, classic_window, close, config_with, edit_elsewhere, everyday, lock_out,
                          open_window, settings_snapshot, status, wait_for)
 from mouse_helpers import snapshot
+from narrowing import present
 
 V2, V3 = MODELS
 POWER = {'product': 0xE8, 'idle_sleep_seconds': 300, 'low_power_percent': 20}
-DPI = {'product': 0xE8, 'dpi': [800, 800], 'stages': {'active': 1, 'values': [[800, 800], [1600, 1600]]},
-       'polling': 1000, 'settings': {}, 'keep_dpi': True, 'saved_dpi': None}
+DPI: dict[str, Any] = {'product': 0xE8, 'dpi': [800, 800], 'stages': {'active': 1, 'values': [[800, 800], [1600, 1600]]},
+                       'polling': 1000, 'settings': {}, 'keep_dpi': True, 'saved_dpi': None}
 
 
 @pytest.fixture
@@ -1027,7 +1029,7 @@ def test_a_background_start_waits_for_the_tray_of_the_desktop(editor, monkeypatc
         available.append(True)
         assert wait_for(lambda: window.tray is not None) and not window.isVisible()
         window.tray.hide()
-        QApplication.instance().setQuitOnLastWindowClosed(True)
+        QApplication.setQuitOnLastWindowClosed(True)
     else:
         assert wait_for(window.isVisible)  # Otherwise nothing could open it.
 
@@ -1311,7 +1313,7 @@ def test_a_card_forgets_what_it_showed_when_its_change_was_not_read_back(window,
     assert wait_for(lambda: card.job is None)
     assert card.view is None and card.message.text().startswith(('The change is saved', 'The Gillete service did not'))
     # What the mouse has for certain is not unsaved work. Without an answer it may be, until the next read tells.
-    left = {} if failure is saved_but_silent else {'idle_sleep_seconds': 9, 'low_power_percent': 45}
+    left: dict[str, Any] = {} if failure is saved_but_silent else {'idle_sleep_seconds': 9, 'low_power_percent': 45}
     if preset or left:
         left['chroma_effect'] = 'static'
     assert {name: value for name, value in card.kept.items() if name != 'chroma_color'} == left
@@ -1431,7 +1433,7 @@ def test_an_ampersand_in_a_name_is_shown_on_buttons_and_in_menus(window):
     dialog = ActionDialog(steps, {}, macro_library=SimpleNamespace(
         read=lambda: {'1': SimpleNamespace(name='Cut & paste', action=steps)}))
     dialog.macro.fill_library_menu()
-    menu = dialog.macro.library_menu.findChild(QMenu)
+    menu = present(dialog.macro.library_menu.findChild(QMenu))
     assert [entry.text() for entry in menu.actions()] == ['Cut && paste']
     dialog.deleteLater()
 
@@ -1440,8 +1442,8 @@ def test_a_menu_is_gone_after_it_was_used(window, monkeypatch):
     customize, menu = window.mice[V3].customize, window.tray_menu
 
     class Menu(QMenu):
-        def exec(self, _position):
-            return None
+        pass
+    monkeypatch.setattr(Menu, 'exec', lambda _menu, _position: None)
     monkeypatch.setattr(gui_a_mouse, 'QMenu', Menu)
 
     def menus():
@@ -1808,7 +1810,7 @@ def test_typed_chords_are_what_to_correct_after_a_step_was(app):
     dialog.show()
     try:
         macro = dialog.macro
-        macro.table.item(0, 2).setText('soon')
+        present(macro.table.item(0, 2)).setText('soon')
         dialog.save()
         assert focused() is macro.table and macro.field_to_correct() is macro.table
         macro.table.item(0, 2).setText('5')

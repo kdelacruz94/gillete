@@ -26,7 +26,7 @@ def _dbus_notify(summary: str, body: str, *, replaces_id: int = 0, timeout_ms: i
                  urgency: int = 1, icon: str = APP_ICON) -> int:
     if not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
         raise OSError('No desktop session bus')
-    from gi.repository import Gio, GLib  # ty: ignore[missing-module-member]
+    from gi.repository import Gio, GLib
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
     def call(method, params, reply):

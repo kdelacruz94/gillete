@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 
 from evdev import ecodes as E
 import pytest
@@ -24,6 +25,7 @@ from gillete.bindings import Location
 from gillete.protocol import DamagedReply, DeviceStatusError, DeviceUnavailable, RecoveryRequired
 from gillete.reports import Frame
 from gillete.runtime import Router
+from narrowing import present
 from session_helpers import handle_commands, idle_mouse
 
 
@@ -482,10 +484,11 @@ def test_uinput_key_whose_syn_fails_stays_owned_until_stop_all_releases_it(tmp_p
             self.events.append('syn')
     async def check():
         output = UInputOutput.__new__(UInputOutput)
-        output.device, output.closed = FakeUInput(), False
+        device: Any = FakeUInput()
+        output.device, output.closed = device, False
         profile = Profile('default', 'Default', Layers(normal={'side_1': Action('keys', keys=('KEY_A',))}))
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
-        daemon.coordinator.config.profiles['default'] = profile
+        present(daemon.coordinator.config).profiles['default'] = profile
         engine = Engine(MODELS[0], profile, KeyLedger(output))
         await daemon.coordinator.attach('test', engine)
         output.device.fail_syn = True
