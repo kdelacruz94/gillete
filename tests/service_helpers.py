@@ -7,6 +7,7 @@ import signal
 import socket
 import struct
 from types import SimpleNamespace
+from typing import ClassVar
 
 from gillete.bindings import Location
 from gillete.compile_onboard import CONTROL_IDS
@@ -140,6 +141,7 @@ def fake_mouse(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
         def _exchange(self, command):
             if (command.category, command.operation) == (0, 0xB9): return b'\3'  # The 12-button side plate.
             self.mode = command.payload
+            return None
     class Output(RecordingOutput):
         def __init__(self, suffix, signature=None):
             super().__init__()
@@ -236,7 +238,7 @@ def dpi_raw(x, y):
 
 class SettingsMouse:
     """A receiver mouse in driver mode that stores DPI, stages and polling."""
-    GETTERS = {(4, 6): (4, 0x86), (4, 5): (4, 0x85), (0, 5): (0, 0x85)}
+    GETTERS: ClassVar[dict] = {(4, 6): (4, 0x86), (4, 5): (4, 0x85), (0, 5): (0, 0x85)}
 
     def __init__(self, product=0xB4, active=1, dpi=(400, 400), values=((400, 400), (800, 800), (1800, 1800))):
         self.product = product
@@ -413,6 +415,7 @@ def sleepy(session, *, serial='test', slots=b'\1\1'):
         if io.lose_reply:
             io.lose_reply = False
             raise DeviceUnavailable('No matching completed reply; request was not resent')
+        return None
     io.execute, io._exchange, io.device_serial = execute, exchange, lambda: io.serial
     return io
 

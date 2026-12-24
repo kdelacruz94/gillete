@@ -434,7 +434,7 @@ def test_stop_all_reports_keys_it_still_cannot_release_and_stops_that_session(tm
 
 def test_ledger_is_empty_after_a_successful_stop_all(tmp_path):
     async def check():
-        daemon, engine, output, session = await orphaned_ctrl_macro(tmp_path)
+        daemon, engine, output, _session = await orphaned_ctrl_macro(tmp_path)
         output.fail_up = False
         engine.profile.common.normal['side_2'] = Action('keys', keys=('KEY_B',))
         engine.profile.common.normal['side_3'] = Action('turbo', keys=('KEY_1',), playback='toggle',
@@ -461,7 +461,7 @@ def test_key_down_whose_write_fails_is_still_owned_and_released():
             super().key(code, value)
     output = Broken()
     ledger = KeyLedger(output)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match='write failed'):
         ledger.down('owner', E.KEY_A)
     assert ledger.owners == {'owner': [E.KEY_A]}
     ledger.release('owner')

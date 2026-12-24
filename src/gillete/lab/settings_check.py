@@ -57,13 +57,12 @@ def prepare(product, directory):
 async def inspect_awake(device, bank):
     # A just-powered-on wireless mouse can take a moment to answer. Retrying
     # read-only inspection is safe; setter requests are never blindly resent.
-    for attempt in range(6):
+    for _ in range(5):
         try:
             return await asyncio.to_thread(inspect, device, bank)
         except (OSError, ProtocolError):
-            if attempt == 5:
-                raise
             await asyncio.sleep(.5)
+    return await asyncio.to_thread(inspect, device, bank)
 
 
 async def run(directory, seconds):

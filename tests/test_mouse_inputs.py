@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -17,7 +18,7 @@ V3 = 0xE8
 
 class Source:
     """An evdev node; `trouble` maps an operation to the error it raises."""
-    opened: list = []
+    opened: ClassVar[list] = []
 
     def __init__(self, path, *, vendor=0x1532, product=V3, held=(), trouble=None):
         self.path, self.held, self.trouble = path, held, trouble or {}
@@ -248,6 +249,6 @@ def test_a_mouse_without_a_usable_serial_is_not_programmed(monkeypatch, raw):
     monkeypatch.setattr(transport, 'execute', lambda _command: raw)
     with pytest.raises(ProtocolError, match='unique hardware serial'):
         transport.device_serial()
+    monkeypatch.setattr(transport, 'execute', lambda _command: b'\3\0')
     with pytest.raises(ProtocolError, match='requires normal mode'):
-        monkeypatch.setattr(transport, 'execute', lambda _command: b'\3\0')
         transport.require_normal_mode()

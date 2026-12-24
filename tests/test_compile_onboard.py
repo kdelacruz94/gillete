@@ -40,7 +40,7 @@ def test_all_physical_ids_and_per_device_shift_trigger():
 
 
 def test_missing_snapshot_is_rejected_before_compilation():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='complete normal/shifted snapshot'):
         compile_profile(Profile("p", "P"), MODELS[0], 1, {})
 
 

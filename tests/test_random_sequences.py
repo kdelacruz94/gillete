@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -206,7 +207,7 @@ class Monitor:
 
 
 class Output(RecordingOutput):
-    made: list['Output'] = []
+    made: ClassVar[list['Output']] = []
 
     def __init__(self, suffix, signature=None):
         super().__init__()

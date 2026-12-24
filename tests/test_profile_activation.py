@@ -79,7 +79,7 @@ def test_pin_selects_only_its_graph_until_automatic_is_chosen():
 def test_large_cyclic_graph_does_not_recurse_or_drop_profiles():
     config = Configuration(profiles={str(i): Profile(str(i), str(i), Layers(normal={
         'side_1': Action('profile', target=str((i + 1) % 1000))})) for i in range(1000)},
-        defaults={model: '0' for model in MODELS})
+        defaults=dict.fromkeys(MODELS, '0'))
     assert len(reachable_profiles(config, MODELS[0], stored_actions(MODELS[0]))) == 1000
 
 
@@ -91,7 +91,7 @@ def test_unused_draft_and_disabled_rule_do_not_block_preflight_but_enabled_rule_
     session = session_for(ProfileCoordinator(config), model, tmp_path)
     session.validate_profiles(config)
     config.rules[0] = replace(config.rules[0], enabled=True)
-    with pytest.raises(ProtocolError, match='Unfinished draft.*Assign HyperShift'):
+    with pytest.raises(ProtocolError, match=r'Unfinished draft.*Assign HyperShift'):
         session.validate_profiles(config)
 
 
@@ -105,7 +105,7 @@ def test_unknown_stored_action_is_rejected_in_button_destination_even_with_disab
     (root.common.shifted if shifted else root.common.normal)['side_1'] = Action('profile', target='linked')
     session = session_for(ProfileCoordinator(config), MODELS[0], tmp_path)
     del session.engine.stored['side_12', False]
-    with pytest.raises(ProtocolError, match='Linked profile: side_12.*Standard'):
+    with pytest.raises(ProtocolError, match=r'Linked profile: side_12.*Standard'):
         session.validate_profiles(config)
     config.profiles['linked'].common.normal['side_12'] = Action('disabled')
     session.validate_profiles(config)

@@ -145,9 +145,9 @@ def main():
         # than accidentally relying on checkout-only data. No test needs the
         # git checkout today; one that does is deselected here with its reason.
         run([sys.executable, '-I', '-c',
-             'import sys; from pathlib import Path; sys.path.insert(0, str(Path("src").resolve())); '
-             'import gillete; assert Path(gillete.__file__).is_relative_to(Path.cwd()); '
-             'import pytest; raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests"]))'],
+             ('import sys; from pathlib import Path; sys.path.insert(0, str(Path("src").resolve())); '
+              'import gillete; assert Path(gillete.__file__).is_relative_to(Path.cwd()); '
+              'import pytest; raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests"]))')],
             cwd=source_root, env=environment)
         run([str(executable), '--config', str(stage / 'profiles.json'), 'validate'], env=environment)
         reported = run([str(executable), '--version'], env=environment, stdout=subprocess.PIPE).stdout.strip()
@@ -176,8 +176,8 @@ raise SystemExit(start(ProfileStore(Path(sys.argv[2]))))
         interpreter = venv / 'bin/python'
         run(['uv', 'pip', 'install', '--python', str(interpreter), '--no-deps', str(wheel)])
         run([str(interpreter), '-I', '-c',
-             'import gillete,sys; from pathlib import Path; assert Path(gillete.__file__).is_relative_to(Path(sys.prefix)); '
-             'from gillete.cli import main; raise SystemExit(main(["--config", sys.argv[1], "validate"]))',
+             ('import gillete,sys; from pathlib import Path; assert Path(gillete.__file__).is_relative_to(Path(sys.prefix)); '
+              'from gillete.cli import main; raise SystemExit(main(["--config", sys.argv[1], "validate"]))'),
              str(stage / 'wheel-profiles.json')], env=environment)
         for module in ('lab.firmware_probe', 'lab.dpi_probe', 'lab.wired_probe', 'lab.guided_service', 'lab.control_pad',
                        'lab.wired_capture', 'lab.wired_acceptance', 'lab.wired_binding_probe', 'lab.wired_binding_replug'):

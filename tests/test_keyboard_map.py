@@ -142,7 +142,7 @@ def test_inherited_custom_file_is_compiled_and_watched_without_editing_it(tmp_pa
         assert source.read_text() == original and mapping.source_hash
         assert keyboard['active_keymap'].endswith('English (US)')
         source.write_text(original + '\n// a user edit\n')
-        with pytest.raises(KeyboardLost, match='custom keymap .* changed'): await mapping.verify()
+        with pytest.raises(KeyboardLost, match=r'custom keymap .* changed'): await mapping.verify()
         await mapping.restore()
         assert source.is_file()
     asyncio.run(check())

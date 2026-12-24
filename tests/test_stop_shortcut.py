@@ -35,7 +35,8 @@ def test_old_configuration_defaults_and_new_preferences_roundtrip_without_other_
 def test_invalid_or_injected_shortcuts_cannot_enter_saved_configuration(value):
     data = Configuration().json()
     data['emergency_shortcut'] = value
-    with pytest.raises(ValueError): Configuration.parse(data)
+    with pytest.raises(ValueError, match=r'^(Choose one emergency key|Emergency shortcut must be|Escape needs at least one)'):
+        Configuration.parse(data)
 
 
 @pytest.mark.parametrize('backend', ['lua', 'legacy'])

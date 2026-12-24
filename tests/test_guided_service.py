@@ -2,6 +2,7 @@ import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
+from typing import ClassVar
 import sys
 
 from evdev import ecodes
@@ -210,7 +211,7 @@ def test_controller_binds_commands_waits_for_profile_and_cleans_up(tmp_path, mon
     if failure in {'none', 'window_closed'}:
         asyncio.run(guided.run(directory, 30))
     else:
-        with pytest.raises((RuntimeError, OSError), match='different profile|Disk full'):
+        with pytest.raises((RuntimeError, OSError), match=r'different profile|Disk full'):
             asyncio.run(guided.run(directory, 30))
     assert pad.returncode is not None
     assert json.loads((directory / 'run/restoration.json').read_text())['stored_state_unchanged']
@@ -231,7 +232,7 @@ def test_mode_recovery_precedes_log_failure_and_uses_only_test_journals(tmp_path
                        'serial': before.serial, 'before': '0000', 'status': 'driver-mode-active'})
     class IO:
         product, mode = before.product, b'\3\0'
-        writes = []
+        writes: ClassVar[list] = []
         def __enter__(self): return self
         def __exit__(self, *_): pass
         def device_serial(self): return before.serial

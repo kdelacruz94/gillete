@@ -147,7 +147,8 @@ def check_recover(parser, args):
 
 def recover_mouse(args, store):
     if args.list:
-        return list_interrupted()
+        list_interrupted()
+        return
     from .recovery import restore
     result = restore(connected(args.product), Path(args.journal))
     print(result['status'])

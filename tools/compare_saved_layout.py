@@ -13,6 +13,7 @@ difference, a missing reference or a failed read.
 """
 
 import json
+from pathlib import Path
 import sys
 
 from gillete import wired_backend
@@ -24,7 +25,7 @@ from gillete.mouse_snapshot import load_snapshot
 def main(paths):
     references = {}
     for path in paths:
-        snapshot = load_snapshot(json.load(open(path))['snapshot'])
+        snapshot = load_snapshot(json.loads(Path(path).read_text())['snapshot'])
         references[snapshot.product] = snapshot
     status = 0
     for device in discover():

@@ -649,7 +649,7 @@ def test_a_lock_that_arrives_after_the_service_stopped_is_given_back():
         await until(lambda: monitor.delays)
         await asyncio.get_running_loop().shutdown_default_executor()
         assert watch.delay is None
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='Bad file descriptor'):
             os.fstat(monitor.delays[0])
     asyncio.run(check())
 
