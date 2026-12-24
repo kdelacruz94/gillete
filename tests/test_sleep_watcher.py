@@ -648,6 +648,22 @@ def test_a_logind_that_was_restarted_is_asked_whether_the_computer_sleeps(tmp_pa
     asyncio.run(check())
 
 
+@pytest.mark.parametrize('answer, sleeping', [(True, True), (False, False), ('yes', False), (None, False)])
+def test_a_logind_that_does_not_say_that_the_computer_sleeps_counts_as_awake(monkeypatch, answer, sleeping):
+    """Otherwise the mice would be left alone until the next sleep. None is no answer, or a refusal."""
+    from gillete.sleep_watcher import GioSleepMonitor
+    GLib = pytest.importorskip('gi.repository.GLib')
+    monitor, asked = GioSleepMonitor(), []
+
+    def call(destination, *_arguments):
+        asked.append(destination)
+        if answer is None:
+            raise GLib.Error('Timeout was reached')
+        return (answer,)
+    monkeypatch.setattr(monitor, 'call', call)
+    assert monitor.preparing_for_sleep(':1.8') is sleeping and asked == [':1.8']
+
+
 def test_a_sleep_that_ended_while_logind_was_away_ends_on_a_real_bus(tmp_path):
     from fake_logind import Logind, private_bus
     from gillete.desktop_session import SleepWatch

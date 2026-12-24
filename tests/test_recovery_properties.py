@@ -321,8 +321,18 @@ def sensitivity(scene, monkeypatch, tmp_path, request):
 
     def attempt(cut):
         return scene.attempt(cut, recovery.restore, device, path)
+
+    def restore_cut_off_between_the_writes(**settings):
+        """The original table is back and brought its 800 DPI, and the 2400 are only in the journal."""
+        for at in itertools.count(1):
+            original = cut_off(**settings)
+            assert not attempt(Cut('killed', at))
+            if mouse.state[STAGES] == original[STAGES]:
+                assert mouse.state[DPI] == dpi_raw(800, 800)
+                assert json.loads(path.read_text())['kept'] == {'dpi': dpi_raw(2400, 2400).hex()}
+                return original
     return SimpleNamespace(mouse=mouse, path=path, cut_off=cut_off, restore=lambda: recovery.restore(device, path),
-                           attempt=attempt)
+                           attempt=attempt, restore_cut_off_between_the_writes=restore_cut_off_between_the_writes)
 
 
 @pytest.mark.parametrize('trouble', TROUBLES)
@@ -368,6 +378,22 @@ def test_the_dpi_of_a_table_that_the_user_gave_up_again_does_not_come_back(sensi
             assert sensitivity.restore()['changed_since'] == [], at
         assert sensitivity.mouse.state == original, at
     assert kept_the_table
+
+
+def test_a_pick_other_than_the_dpi_of_the_active_stage_is_never_replaced(sensitivity):
+    original = sensitivity.restore_cut_off_between_the_writes(dpi=900)  # Set next to the active stage of 800.
+    sensitivity.mouse.state[DPI] = dpi_raw(900, 900)  # The table does not bring this one, so it was picked.
+    assert sensitivity.restore()['changed_since'] == [] and sensitivity.mouse.state == original
+
+
+@pytest.mark.parametrize('kept', [dpi_raw(50, 50), dpi_raw(60000, 60000), b'\1\3'])
+def test_a_kept_dpi_that_no_mouse_has_is_never_written(sensitivity, kept):
+    sensitivity.restore_cut_off_between_the_writes()
+    sensitivity.path.write_text(json.dumps(json.loads(sensitivity.path.read_text()) | {'kept': {'dpi': kept.hex()}}))
+    before, journal = dict(sensitivity.mouse.state), sensitivity.path.read_text()
+    with pytest.raises(ProtocolError, match='DPI'):
+        sensitivity.restore()
+    assert sensitivity.mouse.state == before and sensitivity.path.read_text() == journal
 
 
 def test_a_value_set_back_after_a_restore_was_cut_off_does_not_block_the_next_one(scene, monkeypatch, tmp_path):
