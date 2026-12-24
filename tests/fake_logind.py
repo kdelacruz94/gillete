@@ -44,7 +44,7 @@ class Logind:
     """Answers GetSession, Inhibit and the properties, and announces changes and suspends."""
 
     def __init__(self, address, path='/org/freedesktop/login1/session/_33'):
-        self.path, self.active = path, True
+        self.path, self.active, self.preparing = path, True, False
         self.calls = []
         self.delays = []  # The reading end of each sleep lock: at end of file once it is given back.
         self.connection = connect(address)
@@ -65,7 +65,7 @@ class Logind:
             reply.set_unix_fd_list(Gio.UnixFDList.new_from_array([writing]))
             body = GLib.Variant('(h)', (0,))
         elif arguments == (MANAGER, 'PreparingForSleep'):
-            body = GLib.Variant('(v)', (GLib.Variant('b', False),))
+            body = GLib.Variant('(v)', (GLib.Variant('b', self.preparing),))
         elif message.get_member() == 'GetSession':
             body = GLib.Variant('(o)', (self.path,))
         elif arguments == (SESSION, 'Id'):

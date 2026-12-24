@@ -13,6 +13,9 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   as soon as it is complete, and what was changed meanwhile is added to it.
 - **A DPI chosen after an interrupted change** was lost when restoring that change was
   interrupted as well, at the moment between its two writes.
+- **Mice left alone after a sleep.** When the system's login service (logind) was
+  restarted while the computer slept, Gillete kept waiting for the end of that sleep
+  until the next one. It now asks the new logind.
 
 ## Release 23 (2026-12-23)
 

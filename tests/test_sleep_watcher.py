@@ -281,6 +281,7 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
             assert not daemon.supervisor.snapshots
 
             # Ownership transfer on logind restart, old owner wake rejected, new owner wake accepted
+            monitor.preparing = True  # The new one is about to suspend as well.
             queue.put_nowait(NameOwnerChangedEvent(
                 sender=DBUS_BUS_NAME, path=DBUS_PATH, interface=DBUS_INTERFACE,
                 member=NAME_OWNER_CHANGED, params=(LOGIN1_BUS_NAME, ':1.7', ':1.8'),
@@ -398,6 +399,8 @@ async def main():
             original_call(conn, *bus, 'GetNameOwner', GLib.Variant('(s)', (BUS_NAME,)),
                           GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, 2000, None)
             return GLib.Variant('(v)', (GLib.Variant('b', True),))
+        if method == 'Get' and path == LOGIN1_PATH and destination == owner2.get_unique_name():
+            return GLib.Variant('(v)', (GLib.Variant('b', True),))  # The second owner is about to suspend as well.
         return original_call(conn, destination, path, interface, method, *args)
 
     Gio.DBusConnection.call_sync = call_with_transfer
@@ -592,6 +595,82 @@ def test_a_logind_that_was_restarted_is_asked_for_the_lock_again(tmp_path):
             second = Logind(address)
             await until(lambda: watch.ready and second.delays)
             assert not given_back(second.delays[0])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if second is not None:
+                second.close()
+    with private_bus(tmp_path) as address:
+        asyncio.run(check(address, Logind(address)))
+
+
+def owner_change(old, new):
+    return NameOwnerChangedEvent(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED, (LOGIN1_BUS_NAME, old, new))
+
+
+def sleep_signal(owner, starting):
+    return PrepareForSleepEvent(owner, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, PREPARE_FOR_SLEEP, (starting,))
+
+
+@pytest.mark.parametrize('asleep, still_preparing', [(True, False), (True, True), (False, True), (False, False)])
+def test_a_logind_that_was_restarted_is_asked_whether_the_computer_sleeps(tmp_path, asleep, still_preparing):
+    """The new one says nothing about a sleep that began before it: the mice were left alone until the next one."""
+    async def check():
+        daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+        model, monitor = MODELS[0], FakeSleepMonitor()
+        daemon.supervisor.requested.add(model)
+        daemon.sleep.factory = lambda: monitor
+        task = asyncio.create_task(daemon.sleep.run())
+        try:
+            monitor.queue.put_nowait(ReadyEvent(owner=':1.7'))
+            if asleep:
+                monitor.queue.put_nowait(sleep_signal(':1.7', True))
+            await until(lambda: daemon.sleep.ready and daemon.sleep.suspended is asleep)
+            daemon.supervisor.retries[model].at = 9999.0
+            monitor.preparing = still_preparing
+            monitor.queue.put_nowait(owner_change(':1.7', ''))
+            await until(lambda: not daemon.sleep.ready)
+            assert daemon.sleep.suspended is asleep and not monitor.asked  # Nobody there to ask.
+            locks = len(monitor.delays)
+            monitor.queue.put_nowait(owner_change('', ':1.8'))
+            await until(lambda: monitor.asked == [':1.8'] and daemon.sleep.suspended is still_preparing)
+            await until(lambda: still_preparing or len(monitor.delays) > locks and daemon.sleep.delay is not None)
+            assert daemon.sleep.ready
+            assert (daemon.supervisor.retries[model].at == 0) is (asleep and not still_preparing)  # Taken back at once.
+            # From here on its own announcements count again, in the state it is in.
+            for starting in ([False, True] if still_preparing else [True, False]):
+                monitor.queue.put_nowait(sleep_signal(':1.8', starting))
+                await until(lambda expected=starting: daemon.sleep.suspended is expected)
+        finally:
+            monitor.queue.put_nowait(ClosedEvent())
+            with pytest.raises(RuntimeError, match='Suspend monitor disconnected'):
+                await task
+    asyncio.run(check())
+
+
+def test_a_sleep_that_ended_while_logind_was_away_ends_on_a_real_bus(tmp_path):
+    from fake_logind import Logind, private_bus
+    from gillete.desktop_session import SleepWatch
+    from gillete.sleep_watcher import GioSleepMonitor
+
+    async def check(address, first):
+        resumed = []
+
+        async def on_suspend():
+            pass
+        watch = SleepWatch(on_suspend, lambda: resumed.append(1), lambda: None)
+        watch.factory = lambda: GioSleepMonitor(bus_address=address)
+        task = asyncio.create_task(watch.run())
+        second = None
+        try:
+            await until(lambda: watch.delay is not None)
+            first.prepare_for_sleep(True)
+            await until(lambda: watch.suspended)
+            first.close()
+            await until(lambda: not watch.ready)
+            second = Logind(address)
+            await until(lambda: watch.delay is not None)
+            assert resumed == [1] and watch.ready and not watch.suspended and second.delays
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
