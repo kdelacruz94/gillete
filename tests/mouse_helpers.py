@@ -142,7 +142,7 @@ class BindingMouse:
     def __init__(self):
         self.values = {Location(1, control, layer): bytes.fromhex('0202001e000000')
                        for control in CONTROL_IDS[MODELS[0]].values() for layer in (0, 1)}
-        self.flags = {control: 1 for control in CONTROL_IDS[MODELS[0]].values()}
+        self.flags = dict.fromkeys(CONTROL_IDS[MODELS[0]].values(), 1)
         self.serial = 'test-mouse'
         self.writes = []
 

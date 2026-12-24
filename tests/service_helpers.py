@@ -140,6 +140,7 @@ def fake_mouse(monkeypatch, daemon, tmp_path, model=MODELS[0], *, gate=None):
         def _exchange(self, command):
             if (command.category, command.operation) == (0, 0xB9): return b'\3'  # The 12-button side plate.
             self.mode = command.payload
+            return None
     class Output(RecordingOutput):
         def __init__(self, suffix, signature=None):
             super().__init__()
@@ -413,6 +414,7 @@ def sleepy(session, *, serial='test', slots=b'\1\1'):
         if io.lose_reply:
             io.lose_reply = False
             raise DeviceUnavailable('No matching completed reply; request was not resent')
+        return None
     io.execute, io._exchange, io.device_serial = execute, exchange, lambda: io.serial
     return io
 

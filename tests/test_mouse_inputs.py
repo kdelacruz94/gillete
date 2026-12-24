@@ -248,6 +248,6 @@ def test_a_mouse_without_a_usable_serial_is_not_programmed(monkeypatch, raw):
     monkeypatch.setattr(transport, 'execute', lambda _command: raw)
     with pytest.raises(ProtocolError, match='unique hardware serial'):
         transport.device_serial()
+    monkeypatch.setattr(transport, 'execute', lambda _command: b'\3\0')
     with pytest.raises(ProtocolError, match='requires normal mode'):
-        monkeypatch.setattr(transport, 'execute', lambda _command: b'\3\0')
         transport.require_normal_mode()

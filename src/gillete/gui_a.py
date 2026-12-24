@@ -162,15 +162,15 @@ class LayoutAWindow(EditorWindow):
         layout.setSpacing(12)
         layout.addWidget(text('Getting started', title=True))
         for heading, detail in (
-                ('1   Choose a mouse', 'Customize works offline. Select a profile to edit it. Saved changes '
-                 'take effect when the background service uses that profile.'),
-                ('2   Map a button', 'Choose Standard or HyperShift, then click a button. To use HyperShift, '
-                 'assign a Standard button to activate that layer. With software control on, hold it to preview '
-                 'HyperShift and release it to return to your chosen layer.'),
-                ('3   Start remapping', 'Pause any other remapper. Start the service in Settings, then enable '
-                 'the mouse on Status. Program rules switch profiles unless you pin one.'),
-                ('Mouse memory', 'Saving a Linux profile is separate from writing to the mouse. Review the '
-                 'onboard changes before saving them.')):
+                ('1   Choose a mouse', ('Customize works offline. Select a profile to edit it. Saved changes '
+                                        'take effect when the background service uses that profile.')),
+                ('2   Map a button', ('Choose Standard or HyperShift, then click a button. To use HyperShift, '
+                                      'assign a Standard button to activate that layer. With software control on, hold it to preview '
+                                      'HyperShift and release it to return to your chosen layer.')),
+                ('3   Start remapping', ('Pause any other remapper. Start the service in Settings, then enable '
+                                         'the mouse on Status. Program rules switch profiles unless you pin one.')),
+                ('Mouse memory', ('Saving a Linux profile is separate from writing to the mouse. Review the '
+                                  'onboard changes before saving them.'))):
             layout.addWidget(text(heading, heading=True))
             layout.addWidget(text(detail, muted=True, wrap=True))
         layout.addWidget(text('Keyboard shortcuts', heading=True))

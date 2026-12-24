@@ -10,7 +10,7 @@ from macro_helpers import first_save, second_save, transaction as setup
 
 
 def test_unchanged_save_reuses_every_object_without_any_setting_command(tmp_path):
-    mouse, first = first_save(tmp_path)
+    mouse, _first = first_save(tmp_path)
     prepared, path = second_save(mouse, tmp_path)
     preview = tx.validate(prepared)
     assert len(preview.assets) == 2 and not preview.uploads and preview.required_bytes == 0

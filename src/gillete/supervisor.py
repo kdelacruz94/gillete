@@ -269,7 +269,7 @@ class Supervisor:
         except Exception as error:
             # An exception escaping run() has no verified cleanup outcome.
             session.error, session.retryable = describe(error), False
-            logger.error('%s: session escaped its cleanup', model, exc_info=error)
+            logger.exception('%s: session escaped its cleanup', model)
         if not session.error:
             self.forget_outage(model)
             logger.info('%s: session stopped', model)

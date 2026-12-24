@@ -210,7 +210,7 @@ def test_controller_binds_commands_waits_for_profile_and_cleans_up(tmp_path, mon
     if failure in {'none', 'window_closed'}:
         asyncio.run(guided.run(directory, 30))
     else:
-        with pytest.raises((RuntimeError, OSError), match='different profile|Disk full'):
+        with pytest.raises((RuntimeError, OSError), match=r'different profile|Disk full'):
             asyncio.run(guided.run(directory, 30))
     assert pad.returncode is not None
     assert json.loads((directory / 'run/restoration.json').read_text())['stored_state_unchanged']

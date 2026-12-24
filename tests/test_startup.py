@@ -76,7 +76,7 @@ def test_desktop_exec_quoting_through_real_gio_launcher(tmp_path):
 
 @pytest.mark.parametrize('value', ['', 'line\nname', 'tab\tname', 'nul\0name'])
 def test_desktop_argument_rejects_invalid_paths(value):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='cannot be empty or contain control characters'):
         desktop_argument(value)
 
 
@@ -112,6 +112,6 @@ def test_a_path_the_launcher_cannot_hold_is_refused_only_when_it_is_switched_on(
     entry = AutostartEntry(tmp_path / profile / 'profiles.json', path=tmp_path / 'autostart/entry.desktop', executable=python)
     assert not entry.enabled()
     entry.set_enabled(False)
-    with pytest.raises(ValueError, match='control characters|containing ='):
+    with pytest.raises(ValueError, match=r'control characters|containing ='):
         entry.set_enabled(True)
     assert not entry.path.parent.exists()

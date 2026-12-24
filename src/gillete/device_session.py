@@ -374,7 +374,7 @@ class DeviceSession(SessionOutcome):
             # A button command may have waited behind a mode/readback query.
             # Recheck after acquiring the hardware lock, before admitting a SET.
             if generation is not None and not self.current_input(generation):
-                return
+                return None
             worker = asyncio.create_task(asyncio.to_thread(fn, *args))
             cancelled = None
             while not worker.done():

@@ -30,10 +30,20 @@ include = ["src/**/*.py", "tests/**/*.py", "tools/**/*.py", "packaging/**/*.py"]
 [tool.ruff.lint]
 # E9/PLE syntax, F pyflakes, B bugbear, C901 overly complex functions, E501 long lines, LOG logging
 # misuse, S110/S112 silently swallowed errors, PLW1510 unchecked subprocesses, UP outdated idioms,
-# PERF/PIE needless work, RUF100 suppressions that no longer apply.
-select = ["E9", "PLE", "F", "B", "C901", "E501", "LOG", "S110", "S112", "PLW1510", "UP", "PERF", "PIE", "RUF100"]
+# PERF/PIE/C4 needless work, RUF100/PGH suppressions that no longer apply or hide everything.
+# Mistakes that are easy to make here: ASYNC2 a blocking call on the event loop, RUF006 a task nobody
+# keeps, S602-S605 a shell between a profile and the program it starts, ISC a comma that is missing from a
+# list of texts, DTZ times without a zone, T10 a forgotten breakpoint, SIM115 a file nobody closes,
+# RUF012 a list all instances share, RET502/RET503 a value on some paths and none on others,
+# TRY201/TRY400 a lost traceback, RUF059 a name nobody reads.
+# Tests that pass for the wrong reason: PT011 any ValueError will do, RUF043 a message whose dots and brackets match anything.
+select = ["E9", "PLE", "F", "B", "C901", "E501", "LOG", "S110", "S112", "PLW1510", "UP", "PERF", "PIE", "C4", "RUF100", "PGH",
+          "ASYNC2", "RUF006", "S602", "S604", "S605", "ISC", "DTZ", "T10", "SIM115", "RUF012", "RET502", "RET503",
+          "TRY201", "TRY400", "RUF059", "PT011", "RUF043"]
 # zip() pairs of a different length are intended in places; the code that needs strictness asks for it.
-ignore = ["B905"]
+# dict(name=value) reads better than a literal where the names are the point. Resolving a path on the
+# event loop is too short to move to a thread.
+ignore = ["B905", "C408", "ASYNC240"]
 mccabe.max-complexity = 18
 
 [tool.ruff.format]
@@ -42,8 +52,8 @@ quote-style = "preserve"
 [tool.ruff.lint.per-file-ignores]
 # One-shot procedures that read top to bottom, in the order they touch the mouse.
 "src/gillete/lab/*" = ["C901"]
-# A test inspects the exit status itself.
-"tests/*" = ["C901", "PLW1510"]
+# A test inspects the exit status itself, has its event loop to itself, and lets its stand-ins share a list on purpose.
+"tests/*" = ["C901", "PLW1510", "ASYNC230", "RUF012"]
 
 [tool.ty.src]
 include = ["src", "tools"]

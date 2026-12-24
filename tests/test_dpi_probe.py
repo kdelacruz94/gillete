@@ -234,14 +234,14 @@ def test_journal_failure_before_write_prevents_mutation_and_after_write_still_re
     real = probe.durable_json
     def fail(path, document): raise OSError('Disk full')
     monkeypatch.setattr(probe, 'durable_json', fail)
-    with pytest.raises(OSError): probe.exercise(mouse, prepared, tmp_path / 'never.json', hold_seconds=0)
+    with pytest.raises(OSError, match=r'^Disk full$'): probe.exercise(mouse, prepared, tmp_path / 'never.json', hold_seconds=0)
     assert not mouse.writes
     def fail_update(path, document):
         if path.exists(): raise OSError('Disk full after write')
         real(path, document)
     monkeypatch.setattr(probe, 'durable_json', fail_update)
     path = tmp_path / 'retained.json'
-    with pytest.raises(OSError): probe.exercise(mouse, prepared, path, hold_seconds=0)
+    with pytest.raises(OSError, match='Disk full after write'): probe.exercise(mouse, prepared, path, hold_seconds=0)
     assert mouse_state.capture(mouse) == prepared['before'] and len(mouse.writes) == 2
     assert json.loads(path.read_text())['status'] == 'armed'
 
