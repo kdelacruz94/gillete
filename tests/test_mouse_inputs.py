@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import struct
 from types import SimpleNamespace
-from typing import ClassVar
 
 import pytest
 
@@ -18,7 +17,7 @@ V3 = 0xE8
 
 class Source:
     """An evdev node; `trouble` maps an operation to the error it raises."""
-    opened: ClassVar[list] = []
+    opened: list = []
 
     def __init__(self, path, *, vendor=0x1532, product=V3, held=(), trouble=None):
         self.path, self.held, self.trouble = path, held, trouble or {}

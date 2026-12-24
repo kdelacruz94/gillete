@@ -2,7 +2,6 @@ import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
-from typing import ClassVar
 import sys
 
 from evdev import ecodes
@@ -232,7 +231,7 @@ def test_mode_recovery_precedes_log_failure_and_uses_only_test_journals(tmp_path
                        'serial': before.serial, 'before': '0000', 'status': 'driver-mode-active'})
     class IO:
         product, mode = before.product, b'\3\0'
-        writes: ClassVar[list] = []
+        writes = []
         def __enter__(self): return self
         def __exit__(self, *_): pass
         def device_serial(self): return before.serial

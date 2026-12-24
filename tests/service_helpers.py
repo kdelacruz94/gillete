@@ -7,7 +7,6 @@ import signal
 import socket
 import struct
 from types import SimpleNamespace
-from typing import ClassVar
 
 from gillete.bindings import Location
 from gillete.compile_onboard import CONTROL_IDS
@@ -238,7 +237,7 @@ def dpi_raw(x, y):
 
 class SettingsMouse:
     """A receiver mouse in driver mode that stores DPI, stages and polling."""
-    GETTERS: ClassVar[dict] = {(4, 6): (4, 0x86), (4, 5): (4, 0x85), (0, 5): (0, 0x85)}
+    GETTERS = {(4, 6): (4, 0x86), (4, 5): (4, 0x85), (0, 5): (0, 0x85)}
 
     def __init__(self, product=0xB4, active=1, dpi=(400, 400), values=((400, 400), (800, 800), (1800, 1800))):
         self.product = product

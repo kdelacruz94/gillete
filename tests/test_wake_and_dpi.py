@@ -12,7 +12,6 @@ import os
 import struct
 import time
 from types import SimpleNamespace
-from typing import ClassVar
 
 import pytest
 
@@ -428,7 +427,7 @@ def test_a_sleeping_mouse_fails_the_cache_check_and_keeps_the_read_for_its_wake(
 
 class QuietSession(FakeSession):
     """A session that fails the way a sleeping mouse makes it fail."""
-    made: ClassVar[list] = []
+    made = []
 
     def __init__(self, device, *_a, pace='on-activity', **_kw):
         super().__init__(device, retry_reason='retry', error='Device timeout', retry_pace=QuietSession.pace)

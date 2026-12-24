@@ -52,8 +52,8 @@ quote-style = "preserve"
 [tool.ruff.lint.per-file-ignores]
 # One-shot procedures that read top to bottom, in the order they touch the mouse.
 "src/gillete/lab/*" = ["C901"]
-# A test inspects the exit status itself, and has its event loop to itself.
-"tests/*" = ["C901", "PLW1510", "ASYNC230"]
+# A test inspects the exit status itself, has its event loop to itself, and lets its stand-ins share a list on purpose.
+"tests/*" = ["C901", "PLW1510", "ASYNC230", "RUF012"]
 
 [tool.ty.src]
 include = ["src", "tools"]
