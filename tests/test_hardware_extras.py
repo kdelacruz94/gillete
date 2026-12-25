@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import errno
 from pathlib import Path
@@ -80,6 +81,20 @@ def test_every_setting_that_can_be_written_is_read_shown_and_offered(kind, read,
     assert seen <= {name for answer in answers for name in answer}
     assert seen <= {name for name, *_ in report}
     assert {option.setting for option in options} - {'preset', 'polling'} == settings  # polling is one of the DPI card's.
+
+
+def test_the_third_wheel_mode_is_precision_tactile_and_its_old_name_still_selects_it():
+    """Synapse: Tactile 0, FreeSpin 1, MicroTactile 2. Smart-Reel, its name up to release 23, is another register."""
+    assert [encode_field('wheel_mode', name) for name in ('tactile', 'free_spin', 'precision_tactile', 'smart_reel')] == [
+        bytes((1, 0)), bytes((1, 1)), bytes((1, 2)), bytes((1, 2))]
+    parser = argparse.ArgumentParser()
+    option = next(option for option in EXTRAS_OPTIONS if option.setting == 'wheel_mode')
+    option.add(parser)
+    assert [option.value(parser.parse_args(['--wheel-mode', name])) for name in ('precision_tactile', 'smart_reel')] == [
+        'precision_tactile'] * 2
+    assert 'smart_reel' not in parser.format_help()
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--wheel-mode', 'ratchet'])
 
 
 def test_every_power_register_that_is_written_may_be_read_back():
@@ -179,7 +194,7 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
 
     journal = tmp_path / 'extras.json'
     doc = ExtrasTransaction(io, journal, io.serial, mode=3).apply(ExtrasDraft(
-        wheel_mode='smart_reel',
+        wheel_mode='precision_tactile',
         smart_reel_auto=True,
         smart_reel_level=4,
         scroll_stage='smooth_scroll',
@@ -191,7 +206,7 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     ))
     assert doc['status'] == 'applied-readback-verified'
     updated = read_extras(io)
-    assert updated['wheel_mode'] == 'smart_reel'
+    assert updated['wheel_mode'] == 'precision_tactile'
     assert updated['smart_reel_auto'] is True
     assert updated['smart_reel_level'] == 4
     assert updated['scroll_stage']['name'] == 'smooth_scroll'
@@ -205,7 +220,7 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     # Unchanged draft skips all writes.
     writes_before = len(io.writes)
     assert ExtrasTransaction(io, tmp_path / 'noop.json', io.serial, mode=3).apply(
-        ExtrasDraft(wheel_mode='smart_reel', lift_off_distance='asymmetric_1_3'))['status'] == 'unchanged'
+        ExtrasDraft(wheel_mode='precision_tactile', lift_off_distance='asymmetric_1_3'))['status'] == 'unchanged'
     assert len(io.writes) == writes_before
 
     # Interrupted journal detection recognizes device-extras.
@@ -533,11 +548,11 @@ def test_the_cards_and_dialog_show_hardware_extras_and_side_plate_status(app, tm
         })
         assert v3_extras.apply_button.isEnabled()
         assert v3_extras.scroll_stage.currentData() == 'distinct'
-        v3_extras.wheel_mode.setCurrentIndex(v3_extras.wheel_mode.findData('smart_reel'))
+        v3_extras.wheel_mode.setCurrentIndex(v3_extras.wheel_mode.findData('precision_tactile'))
         v3_extras.lift_off.setCurrentIndex(v3_extras.lift_off.findData('low'))
         v3_extras.apply_current()
         assert ex_sent[-1] == ('extras-apply', {
-            'wheel_mode': 'smart_reel',
+            'wheel_mode': 'precision_tactile',
             'lift_off_distance': 'low',
         })
 

@@ -18,6 +18,9 @@ Releases are numbered by the Arch package release: `gillete --version` prints
 - **Mice left alone after a sleep.** When the system's login service (logind) was
   restarted while the computer slept, Gillete kept waiting for the end of that sleep
   until the next one. It now asks the new logind.
+- **The V3's third wheel mode had the wrong name.** The tray, the editor and `gillete extras`
+  called precision tactile "Smart-Reel", which is a separate setting. What is written to the
+  mouse is the same, and `--wheel-mode smart_reel` still works.
 
 ## Release 23 (2026-12-23)
 

@@ -13,6 +13,7 @@ import json
 from typing import Any
 
 from . import control_client
+from .hardware_extras import WHEEL_MODE_ALIASES, WHEEL_MODES
 from .mapping_view import MODEL_NAMES
 from .model import MODELS
 from .profile_transfer import visible
@@ -69,7 +70,9 @@ POWER_OPTIONS = (
     Option('--color', 'chroma_color', 'V3 Pro Chroma effect hex color (#RRGGBB)'),
 )
 EXTRAS_OPTIONS = (
-    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', choices=('tactile', 'free_spin', 'smart_reel')),
+    # argparse converts before it checks the choices, so the old name works without being offered.
+    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', type=lambda name: WHEEL_MODE_ALIASES.get(name, name),
+           choices=tuple(WHEEL_MODES.values())),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
     Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (1..5)', type=int, choices=LEVELS),
     Option('--scroll-stage', 'scroll_stage', 'V3 Pro HyperScroll haptic preset',

@@ -1264,10 +1264,10 @@ def test_the_tray_menu_sends_the_settings_it_names(editor, monkeypatch):
                 yield from entries(action.menu()) if action.menu() else [action]
     window.service.last = awake
     window.populate_tray_menu()
-    for name in ('Tactile', 'Free-spin', 'Smart-Reel', 'Apply max-battery preset'):
+    for name in ('Tactile', 'Free-spin', 'Precision tactile', 'Apply max-battery preset'):
         for action in [action for action in entries(window.tray_menu) if action.text() == name]:
             action.trigger()
-    assert sent == [*(('extras-apply', V3, {'wheel_mode': mode}, 'Wheel mode') for mode in ('tactile', 'free_spin', 'smart_reel')),
+    assert sent == [*(('extras-apply', V3, {'wheel_mode': mode}, 'Wheel mode') for mode in ('tactile', 'free_spin', 'precision_tactile')),
                     *(('power-apply', model, {'preset': 'max-battery'}, 'Max-battery preset') for model in MODELS)]
     awake['devices'][V3]['sleeping'] = True
     window.populate_tray_menu()

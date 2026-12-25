@@ -7,7 +7,7 @@ from .model import MODELS
 WHEEL_MODE_ITEMS = (
     ('Tactile', 'tactile'),
     ('Free-spin', 'free_spin'),
-    ('Smart-Reel', 'smart_reel'),
+    ('Precision tactile', 'precision_tactile'),
 )
 SCROLL_STAGE_ITEMS = (
     ('Standard', 'standard'),

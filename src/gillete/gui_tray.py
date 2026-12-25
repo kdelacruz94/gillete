@@ -16,6 +16,7 @@ from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
 from .battery import view as battery_view
+from .gui_a_extras import WHEEL_MODE_ITEMS
 from .gui_jobs import HardwareJob
 from .gui_widgets import empty_menu, literal, plain
 from .mapping_view import MODEL_NAMES
@@ -140,7 +141,7 @@ class TrayMenu(_TrayHost):
             if model == MODELS[1]:
                 wheel_menu = submenu.addMenu('Wheel mode')
                 awake.append(wheel_menu.menuAction())
-                for wlabel, wmode in (('Tactile', 'tactile'), ('Free-spin', 'free_spin'), ('Smart-Reel', 'smart_reel')):
+                for wlabel, wmode in WHEEL_MODE_ITEMS:
                     waction = wheel_menu.addAction(wlabel)
                     waction.triggered.connect(
                         lambda _checked=False, m=model, mode=wmode:
