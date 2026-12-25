@@ -2,7 +2,7 @@
 
 Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
 - V3 Scroll Wheel & HyperScroll Pro:
-  - wheel mode (02:B0/30: tactile, free_spin, smart_reel)
+  - wheel mode (02:B0/30: tactile, free_spin, precision_tactile; Synapse calls the last one MicroTactile)
   - Smart-Reel auto-switch (02:97/17) and Smart-Reel speed threshold (02:A3/23)
   - scroll virtual acceleration (02:96/16) and acceleration level (02:A2/22)
   - haptic scroll active stage (15:80/00), stage list (15:87), browsing mode (15:88/08)
@@ -26,8 +26,14 @@ WIRELESS_PRODUCTS = (0xB4, 0xE8)
 ALL_PRODUCTS = (0xB4, 0xE7, 0xE8)
 V3_PRODUCTS = (0xE7, 0xE8)
 
-WHEEL_MODES = {0: 'tactile', 1: 'free_spin', 2: 'smart_reel'}
+WHEEL_MODES = {0: 'tactile', 1: 'free_spin', 2: 'precision_tactile'}
+# Up to release 23 precision_tactile was called smart_reel, which is a setting of its own (02:17). An editor
+# or a script from then may still send that name.
+WHEEL_MODE_ALIASES = {'smart_reel': 'precision_tactile'}
 WHEEL_MODE_BY_NAME = {v: k for k, v in WHEEL_MODES.items()}
+
+# The levels the mouse can be set to. The V3 answers a Smart-Reel level of 5 with "Command rejected".
+SCROLL_LEVELS = {'smart_reel_level': range(5), 'scroll_accel_level': range(1, 6)}
 
 SCROLL_STAGES = {
     1: 'standard',
@@ -227,17 +233,19 @@ def requested_fields(draft: ExtrasDraft, product: int) -> list[str]:
 
 def encode_field(name: str, value, before: bytes | None = None) -> bytes:
     if name == 'wheel_mode':
-        if not isinstance(value, str) or value not in WHEEL_MODE_BY_NAME:
-            raise ProtocolError('Wheel mode must be one of: tactile, free_spin, smart_reel')
-        return bytes((1, WHEEL_MODE_BY_NAME[value]))
+        mode = WHEEL_MODE_ALIASES.get(value, value) if isinstance(value, str) else None
+        if mode not in WHEEL_MODE_BY_NAME:
+            raise ProtocolError('Wheel mode must be one of: tactile, free_spin, precision_tactile')
+        return bytes((1, WHEEL_MODE_BY_NAME[mode]))
     if name == 'smart_reel_auto':
         if type(value) is not bool:
             raise ProtocolError('Smart-Reel auto-switch must be true or false')
         prefix = before[0] if before and len(before) >= 2 else 1
         return bytes((prefix, 1 if value else 0))
-    if name in ('smart_reel_level', 'scroll_accel_level'):
-        if type(value) is not int or not 1 <= value <= 5:
-            raise ProtocolError(f'{name.replace("_", " ").capitalize()} must be an integer between 1 and 5')
+    if name in SCROLL_LEVELS:
+        levels = SCROLL_LEVELS[name]
+        if type(value) is not int or value not in levels:
+            raise ProtocolError(f'{name.replace("_", " ").capitalize()} must be an integer between {levels[0]} and {levels[-1]}')
         prefix = before[0] if before and len(before) == 2 else 1
         return bytes((prefix, value))
     if name == 'scroll_stage':

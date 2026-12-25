@@ -2,12 +2,13 @@
 
 from .gui_a_parts import labelled
 from .gui_a_settings_card import Field, SettingsCard, SettingSpin, check, combo, inside, reported, row
+from .hardware_extras import SCROLL_LEVELS
 from .model import MODELS
 
 WHEEL_MODE_ITEMS = (
     ('Tactile', 'tactile'),
     ('Free-spin', 'free_spin'),
-    ('Smart-Reel', 'smart_reel'),
+    ('Precision tactile', 'precision_tactile'),
 )
 SCROLL_STAGE_ITEMS = (
     ('Standard', 'standard'),
@@ -25,6 +26,11 @@ LIFT_OFF_ITEMS = (
     ('Asymmetric (land 1 / lift 3)', 'asymmetric_1_3'),
     ('Asymmetric (land 2 / lift 3)', 'asymmetric_2_3'),
 )
+
+
+def level_box(setting):
+    levels = SCROLL_LEVELS[setting]
+    return SettingSpin(levels[0], levels[-1])
 
 
 class HardwareExtrasCard(SettingsCard):
@@ -73,7 +79,7 @@ class HardwareExtrasCard(SettingsCard):
         labelled(wheel, 'Wheel mode', self.wheel_mode, 'V3 HyperScroll wheel mode')
         self.smart_reel_auto = check('Smart-Reel auto', 'V3 Smart-Reel automatic free-spin')
         wheel.addWidget(self.smart_reel_auto)
-        self.smart_reel_level = SettingSpin(1, 5)
+        self.smart_reel_level = level_box('smart_reel_level')
         labelled(wheel, 'Threshold', self.smart_reel_level, 'V3 Smart-Reel threshold level')
         wheel.addStretch(1)
         controls.addLayout(wheel)
@@ -83,7 +89,7 @@ class HardwareExtrasCard(SettingsCard):
         self.scroll_stage_label = labelled(feel, 'Scroll preset', self.scroll_stage, 'V3 HyperScroll haptic preset')
         self.scroll_accel = check('Scroll acceleration', 'V3 scroll acceleration')
         feel.addWidget(self.scroll_accel)
-        self.scroll_accel_level = SettingSpin(1, 5)
+        self.scroll_accel_level = level_box('scroll_accel_level')
         labelled(feel, 'Level', self.scroll_accel_level, 'V3 scroll acceleration level')
         self.browsing_mode = check('Browsing mode', 'V3 haptic browsing mode')
         feel.addWidget(self.browsing_mode)

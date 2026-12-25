@@ -13,12 +13,12 @@ import json
 from typing import Any
 
 from . import control_client
+from .hardware_extras import SCROLL_LEVELS, WHEEL_MODE_ALIASES, WHEEL_MODES
 from .mapping_view import MODEL_NAMES
 from .model import MODELS
 from .profile_transfer import visible
 
 SHORT_NAMES = dict(zip(('v2', 'v3'), MODELS, strict=True))
-LEVELS = (1, 2, 3, 4, 5)
 
 
 def add_model(parser, *, required=False, help=None):
@@ -69,13 +69,17 @@ POWER_OPTIONS = (
     Option('--color', 'chroma_color', 'V3 Pro Chroma effect hex color (#RRGGBB)'),
 )
 EXTRAS_OPTIONS = (
-    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', choices=('tactile', 'free_spin', 'smart_reel')),
+    # argparse converts before it checks the choices, so the old name works without being offered.
+    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', type=lambda name: WHEEL_MODE_ALIASES.get(name, name),
+           choices=tuple(WHEEL_MODES.values())),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
-    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (1..5)', type=int, choices=LEVELS),
+    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (0..4)', type=int,
+           choices=tuple(SCROLL_LEVELS['smart_reel_level'])),
     Option('--scroll-stage', 'scroll_stage', 'V3 Pro HyperScroll haptic preset',
            choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom')),
     Option('--scroll-accel', 'scroll_acceleration', 'V3 Pro scroll acceleration', on_off=True),
-    Option('--scroll-accel-level', 'scroll_accel_level', 'V3 Pro scroll acceleration level (1..5)', type=int, choices=LEVELS),
+    Option('--scroll-accel-level', 'scroll_accel_level', 'V3 Pro scroll acceleration level (1..5)', type=int,
+           choices=tuple(SCROLL_LEVELS['scroll_accel_level'])),
     Option('--browsing-mode', 'scroll_browsing_mode', 'V3 Pro haptic browsing mode', on_off=True),
     Option('--smart-tracking', 'smart_tracking', 'Optical sensor Smart Tracking', on_off=True),
     Option('--lift-off', 'lift_off_distance', 'Optical sensor lift-off / asymmetric cut-off distance',

@@ -32,6 +32,8 @@ own checks. The guides themselves are not stored in the repository.
 - **Behind the wheel:**
   - **scroll mode button** (Gillete `top_front`; stored action "Cycle wheel mode"), which
     cycles Tactile → Free-spinning → Precision Tactile;
+  - **Smart-Reel** has the levels 0 to 4. On 2026-12-25 the owner's mouse took 0, 1 and 4 and
+    rejected 5 (twice, in tactile and in free spin). Synapse starts at 2;
   - **AI Prompt Master button** (Gillete `top_rear`; its stored action is Disabled, and
     Razer's function needs Synapse).
 - **Right flank:** lockable **ring finger button** (Gillete `ring_finger`), which is Razer's
