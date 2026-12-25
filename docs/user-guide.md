@@ -398,7 +398,7 @@ extras` command read and change:
 | Setting | Command line | Mice |
 | --- | --- | --- |
 | Wheel mode: tactile, free spin or precision tactile (finer steps) | `--wheel-mode` | V3 |
-| Smart-Reel automatic switching and its threshold | `--smart-reel-auto`, `--smart-reel-level 1..5` | V3 |
+| Smart-Reel automatic switching and its threshold | `--smart-reel-auto`, `--smart-reel-level 0..4` | V3 |
 | Haptic scroll preset | `--scroll-stage` | V3 |
 | Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 1..5` | V3 |
 | Haptic browsing mode | `--browsing-mode` | V3 |

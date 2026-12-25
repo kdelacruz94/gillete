@@ -83,6 +83,8 @@ class FakeHardwareIO:
             (0x0B, 0x03): (0x0B, 0x83),
             (0x0B, 0x0B): (0x0B, 0x8B),
         }
+        if (cat, op) == (2, 0x23) and payload[1] > 4:
+            raise DeviceStatusError(3)  # As the V3 does.
         if (cat, op) == (2, 0x17):
             self.state[(2, 0x97)] = payload[:2]
             return payload[:2]

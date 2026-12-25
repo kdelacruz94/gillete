@@ -32,6 +32,9 @@ WHEEL_MODES = {0: 'tactile', 1: 'free_spin', 2: 'precision_tactile'}
 WHEEL_MODE_ALIASES = {'smart_reel': 'precision_tactile'}
 WHEEL_MODE_BY_NAME = {v: k for k, v in WHEEL_MODES.items()}
 
+# The levels the mouse can be set to. The V3 answers a Smart-Reel level of 5 with "Command rejected".
+SCROLL_LEVELS = {'smart_reel_level': range(5), 'scroll_accel_level': range(1, 6)}
+
 SCROLL_STAGES = {
     1: 'standard',
     2: 'distinct',
@@ -239,9 +242,10 @@ def encode_field(name: str, value, before: bytes | None = None) -> bytes:
             raise ProtocolError('Smart-Reel auto-switch must be true or false')
         prefix = before[0] if before and len(before) >= 2 else 1
         return bytes((prefix, 1 if value else 0))
-    if name in ('smart_reel_level', 'scroll_accel_level'):
-        if type(value) is not int or not 1 <= value <= 5:
-            raise ProtocolError(f'{name.replace("_", " ").capitalize()} must be an integer between 1 and 5')
+    if name in SCROLL_LEVELS:
+        levels = SCROLL_LEVELS[name]
+        if type(value) is not int or value not in levels:
+            raise ProtocolError(f'{name.replace("_", " ").capitalize()} must be an integer between {levels[0]} and {levels[-1]}')
         prefix = before[0] if before and len(before) == 2 else 1
         return bytes((prefix, value))
     if name == 'scroll_stage':

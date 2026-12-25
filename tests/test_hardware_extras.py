@@ -19,6 +19,8 @@ from gillete.device_action_support import support as device_action_support
 from gillete.device_controls import ButtonSetting, Controls
 from gillete.gui_action_dialog import ActionDialog
 from gillete.gui_a import LayoutAWindow
+from gillete.gui_a_extras import level_box
+from gillete.gui_a_settings_card import display, value_of
 from gillete.durable import read_journal
 from gillete.mouse_snapshot import Snapshot
 from gillete.hardware_extras import (
@@ -95,6 +97,21 @@ def test_the_third_wheel_mode_is_precision_tactile_and_its_old_name_still_select
     assert 'smart_reel' not in parser.format_help()
     with pytest.raises(SystemExit):
         parser.parse_args(['--wheel-mode', 'ratchet'])
+
+
+def test_smart_reel_has_the_five_levels_the_mouse_takes(app, tmp_path):
+    """0 to 4. It was offered as 1 to 5, of which the V3 rejects the 5."""
+    option = next(option for option in EXTRAS_OPTIONS if option.setting == 'smart_reel_level')
+    box = level_box('smart_reel_level')
+    assert option.choices == (0, 1, 2, 3, 4) == tuple(range(box.minimum(), box.maximum() + 1))
+    io = FakeHardwareIO(0xE8)
+    for level in option.choices:
+        ExtrasTransaction(io, tmp_path / f'{level}.json', io.serial, mode=3).apply(ExtrasDraft(smart_reel_level=level))
+        answer = read_extras(io)
+        assert answer['smart_reel_level'] == level and display(box, level) and value_of(box) == level
+    for level in (-1, 5, True, '2'):
+        with pytest.raises(ProtocolError, match='between 0 and 4'):
+            encode_field('smart_reel_level', level)
 
 
 def test_every_power_register_that_is_written_may_be_read_back():

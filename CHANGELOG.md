@@ -21,6 +21,8 @@ Releases are numbered by the Arch package release: `gillete --version` prints
 - **The V3's third wheel mode had the wrong name.** The tray, the editor and `gillete extras`
   called precision tactile "Smart-Reel", which is a separate setting. What is written to the
   mouse is the same, and `--wheel-mode smart_reel` still works.
+- **The V3's Smart-Reel levels are 0 to 4.** Gillete offered 1 to 5: the mouse rejected the 5,
+  and the 0 could not be chosen.
 
 ## Release 23 (2026-12-23)
 
