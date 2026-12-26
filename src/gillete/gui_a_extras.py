@@ -28,9 +28,8 @@ LIFT_OFF_ITEMS = (
 )
 
 
-def level_box(setting):
-    levels = SCROLL_LEVELS[setting]
-    return SettingSpin(levels[0], levels[-1])
+def level_box():
+    return SettingSpin(SCROLL_LEVELS[0], SCROLL_LEVELS[-1])
 
 
 class HardwareExtrasCard(SettingsCard):
@@ -79,7 +78,7 @@ class HardwareExtrasCard(SettingsCard):
         labelled(wheel, 'Wheel mode', self.wheel_mode, 'V3 HyperScroll wheel mode')
         self.smart_reel_auto = check('Smart-Reel auto', 'V3 Smart-Reel automatic free-spin')
         wheel.addWidget(self.smart_reel_auto)
-        self.smart_reel_level = level_box('smart_reel_level')
+        self.smart_reel_level = level_box()
         labelled(wheel, 'Threshold', self.smart_reel_level, 'V3 Smart-Reel threshold level')
         wheel.addStretch(1)
         controls.addLayout(wheel)
@@ -89,7 +88,7 @@ class HardwareExtrasCard(SettingsCard):
         self.scroll_stage_label = labelled(feel, 'Scroll preset', self.scroll_stage, 'V3 HyperScroll haptic preset')
         self.scroll_accel = check('Scroll acceleration', 'V3 scroll acceleration')
         feel.addWidget(self.scroll_accel)
-        self.scroll_accel_level = level_box('scroll_accel_level')
+        self.scroll_accel_level = level_box()
         labelled(feel, 'Level', self.scroll_accel_level, 'V3 scroll acceleration level')
         self.browsing_mode = check('Browsing mode', 'V3 haptic browsing mode')
         feel.addWidget(self.browsing_mode)

@@ -99,19 +99,20 @@ def test_the_third_wheel_mode_is_precision_tactile_and_its_old_name_still_select
         parser.parse_args(['--wheel-mode', 'ratchet'])
 
 
-def test_smart_reel_has_the_five_levels_the_mouse_takes(app, tmp_path):
-    """0 to 4. It was offered as 1 to 5, of which the V3 rejects the 5."""
-    option = next(option for option in EXTRAS_OPTIONS if option.setting == 'smart_reel_level')
-    box = level_box('smart_reel_level')
+@pytest.mark.parametrize('setting', ['smart_reel_level', 'scroll_accel_level'])
+def test_the_scroll_levels_are_the_five_the_mouse_takes(app, tmp_path, setting):
+    """0 to 4. They were offered as 1 to 5, of which the V3 rejects the 5."""
+    option = next(option for option in EXTRAS_OPTIONS if option.setting == setting)
+    box = level_box()
     assert option.choices == (0, 1, 2, 3, 4) == tuple(range(box.minimum(), box.maximum() + 1))
     io = FakeHardwareIO(0xE8)
     for level in option.choices:
-        ExtrasTransaction(io, tmp_path / f'{level}.json', io.serial, mode=3).apply(ExtrasDraft(smart_reel_level=level))
+        ExtrasTransaction(io, tmp_path / f'{level}.json', io.serial, mode=3).apply(ExtrasDraft(**{setting: level}))
         answer = read_extras(io)
-        assert answer['smart_reel_level'] == level and display(box, level) and value_of(box) == level
+        assert answer[setting] == level and display(box, level) and value_of(box) == level
     for level in (-1, 5, True, '2'):
         with pytest.raises(ProtocolError, match='between 0 and 4'):
-            encode_field('smart_reel_level', level)
+            encode_field(setting, level)
 
 
 def test_every_power_register_that_is_written_may_be_read_back():
