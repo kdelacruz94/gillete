@@ -23,6 +23,10 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   mouse is the same, and `--wheel-mode smart_reel` still works.
 - **The V3's Smart-Reel and scroll acceleration levels are 0 to 4.** Gillete offered 1 to 5: the
   mouse rejected the 5, and the 0 could not be chosen.
+- **The V3's wheel button could end Gillete's control of the mouse.** On the way from precision
+  tactile to tactile the mouse reports free spin for a moment. Gillete took that for a failed
+  change, and undoing it failed for the same reason. It now waits up to half a second for the
+  wheel mode to settle, also when the mode is chosen in the tray, the editor or `gillete extras`.
 
 ## Release 23 (2026-12-23)
 

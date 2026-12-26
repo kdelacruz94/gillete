@@ -241,3 +241,30 @@ def test_an_original_that_could_not_be_restored_is_never_overwritten(tmp_path):
     with pytest.raises(ProtocolError, match='No haptic scroll stages'):
         ExtrasTransaction(io, tmp_path / 'change.json', io.serial, mode=3).apply(ExtrasDraft(scroll_stage='distinct'))
     assert not io.sets and not (tmp_path / 'change.json').exists()
+
+
+def test_the_wheel_button_goes_all_the_way_round(tmp_path):
+    """From precision tactile to tactile the V3 reports free spin first. That ended the mouse's session."""
+    io = FakeHardwareIO(0xE8)
+    controls = Controls(io, SimpleNamespace(serial=io.serial, product=io.product), tmp_path)
+    modes = []
+    for _press in range(6):
+        controls.native('wheel_mode_cycle')
+        modes.append(io.state[(2, 0xB0)][1])
+    assert modes == [1, 2, 0, 1, 2, 0]
+    assert not scan_interrupted(tmp_path)
+
+
+def test_only_the_wheel_mode_is_waited_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(journaled_write, 'SETTLE_SECONDS', .05)
+    waits = []
+    monkeypatch.setattr(journaled_write, 'sleep', waits.append)
+    io = FakeHardwareIO(0xE8)
+    io.mismatch_setters = {(2, 0x16), (2, 0x30)}
+    with pytest.raises(ProtocolError, match='readback mismatch'):
+        ExtrasTransaction(io, tmp_path / 'other.json', io.serial, mode=3).apply(ExtrasDraft(scroll_acceleration=True))
+    assert not waits
+    with pytest.raises(ProtocolError, match='readback mismatch'):  # A mode that never comes is still a failure.
+        ExtrasTransaction(io, tmp_path / 'wheel.json', io.serial, mode=3).apply(ExtrasDraft(wheel_mode='free_spin'))
+    assert waits
+    assert json.loads((tmp_path / 'wheel.json').read_text())['status'] == 'rolled-back-readback-verified'
