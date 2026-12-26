@@ -76,7 +76,7 @@ EXTRAS_OPTIONS = (
     Option('--wheel-button-modes', 'wheel_button_modes', 'V3 Pro wheel modes that the button behind the wheel steps through, '
            f'with commas between them (all: {",".join(WHEEL_MODES.values())}). The others cannot be chosen at all'),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
-    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (0..4)', type=int,
+    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel sensitivity (0..4); higher spins free more easily', type=int,
            choices=tuple(SCROLL_LEVELS)),
     Option('--scroll-stage', 'scroll_stage', 'V3 Pro HyperScroll haptic preset',
            choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom')),

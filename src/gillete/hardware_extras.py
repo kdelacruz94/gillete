@@ -4,7 +4,7 @@ Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
 - V3 Scroll Wheel & HyperScroll Pro:
   - wheel mode (02:B0/30: tactile, free_spin, precision_tactile; Synapse calls the last one MicroTactile)
   - the wheel modes in use (15:8B/0B), which the button behind the wheel steps through
-  - Smart-Reel auto-switch (02:97/17) and Smart-Reel speed threshold (02:A3/23)
+  - Smart-Reel auto-switch (02:97/17) and Smart-Reel sensitivity (02:A3/23)
   - scroll virtual acceleration (02:96/16) and acceleration level (02:A2/22)
   - haptic scroll active stage (15:80/00), stage list (15:87), browsing mode (15:88/08)
 - V2 & V3 Optical Sensor Calibration (smartPixartCalibrationEngine):

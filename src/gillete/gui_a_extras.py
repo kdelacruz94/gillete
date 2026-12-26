@@ -141,7 +141,7 @@ class HardwareExtrasCard(SettingsCard):
         self.smart_reel_auto = check('Smart-Reel auto', 'V3 Smart-Reel automatic free-spin')
         wheel.addWidget(self.smart_reel_auto)
         self.smart_reel_level = level_box()
-        labelled(wheel, 'Threshold', self.smart_reel_level, 'V3 Smart-Reel threshold level')
+        labelled(wheel, 'Sensitivity', self.smart_reel_level, 'V3 Smart-Reel sensitivity')
         wheel.addStretch(1)
         controls.addLayout(wheel)
 
