@@ -207,8 +207,7 @@ def _target_bytes(draft: PowerDraft, before: dict[str, bytes]) -> dict[str, byte
             after[name] = bytes((profile, region, level))
     if draft.chroma_effect is not None:
         for name, region in V3_EFFECT_REGIONS:
-            profile = before[name][0] if len(before[name]) >= 6 else 1
-            after[name] = encode_chroma_effect(draft.chroma_effect, draft.chroma_color, region=region, profile=profile)
+            after[name] = encode_chroma_effect(draft.chroma_effect, draft.chroma_color, region=region)
     return after
 
 
@@ -220,6 +219,11 @@ class PowerTransaction(DraftWrite):
         if name.startswith('chroma_effect_') and len(raw) >= 6:
             raw = raw[:6 + raw[5] * 3]  # The reply is padded after the colors.
         return raw
+
+    def wire(self, name, value):
+        # The V3 answers a read of the stored effect with profile 0 in front. Written like that, the effect
+        # shows until the mouse restarts but is not stored. Journals of older releases hold it like that, too.
+        return b'\1' + value[1:] if name.startswith('chroma_effect_') else value
 
     def matches(self, actual, expected):
         return set(actual) == set(expected) and all(

@@ -363,9 +363,12 @@ that is everything, it writes nothing, says `changed-since-nothing-restored`, an
 journal is no longer listed. The same command once more overwrites these values, too: a journal
 that is not listed is restored completely.
 
-There is one exception. If a restore is itself cut off after it put the original DPI stages back, and
+There are two exceptions. If a restore is itself cut off after it put the original DPI stages back, and
 you then pick exactly the DPI of the active stage, the next restore brings back the DPI you had picked
 before that. The mouse looks the same in both cases. Pick the DPI once more after the restore.
+
+The same goes for the V3's lift-off distance after a change of Smart Tracking was cut off. The mouse goes to
+High by itself when Smart Tracking is turned off, so the restore does not take High for a choice of yours.
 
 A change the service makes by itself (a saved DPI put back, a profile's polling rate)
 is not listed when the mouse goes away in the middle: the next session makes it again.

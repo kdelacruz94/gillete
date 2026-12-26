@@ -12,7 +12,8 @@ the order of operations exists only here:
    RecoveryRequired names the journal, which still holds every original byte.
 
 A setter whose acknowledgement was lost may still have been applied, so it is
-never resent and always included in the rollback.
+never resent and always included in the rollback. The wheel mode is the one
+register that is sent again after it was acknowledged: see SETTLE_SECONDS.
 
 The restore of an interrupted change comes later, perhaps after the user has chosen
 another value: a register that holds neither its original nor what the change wrote
@@ -33,9 +34,11 @@ from .protocol import Command, ProtocolError, RecoveryRequired, WriteInterrupted
 
 NORMAL_MODE, DRIVER_MODE = 0, 3
 
-# From precision tactile to tactile the V3 reports free spin for its first 40 to 80 ms.
-# A wheel mode that is not there yet is read again for this long before it counts as a mismatch.
-SETTLE_SECONDS = .5
+# From precision tactile to tactile the V3 reports free spin for its first 40 to 80 ms. And for up to 0.2 s
+# after a change of the wheel mode it acknowledges the next one without doing it.
+# A wheel mode that is not there yet is read again for this long, and sent again at this interval, before it
+# counts as a mismatch.
+SETTLE_SECONDS, RESEND_SECONDS = .5, .15
 
 
 class ModeChanged(ProtocolError):
@@ -91,6 +94,10 @@ class JournaledWrite:
     def wire(self, name: str, value: bytes) -> bytes:
         return value
 
+    def send(self, name: str, value: bytes):
+        category, setter = self.specs[name][:2]
+        self.io._exchange(Command(category, setter, self.wire(name, value)))
+
     def matches(self, actual: dict[str, bytes], expected: dict[str, bytes]) -> bool:
         return actual == expected
 
@@ -140,15 +147,20 @@ class JournaledWrite:
         return {name: self.get(name) for name in self.specs if name in wanted}
 
     def write(self, values: dict[str, bytes], selected=None):
-        for name, (category, setter, *_rest) in self.specs.items():
-            if name in values and (selected is None or name in selected):
-                self.io._exchange(Command(category, setter, self.wire(name, values[name])))
+        sent = [name for name in self.specs if name in values and (selected is None or name in selected)]
+        for name in sent:
+            self.send(name, values[name])
         # Check the entire group after the last write, not only the ACK or each
         # immediate response. A later command may alter an earlier one.
-        deadline = monotonic() + (SETTLE_SECONDS if 'wheel_mode' in values else 0)
+        began = monotonic()
+        deadline, resend = began + (SETTLE_SECONDS if 'wheel_mode' in sent else 0), began + RESEND_SECONDS
         while not self.matches(self.read(values), values):
-            if monotonic() >= deadline:
+            now = monotonic()
+            if now >= deadline:
                 raise ProtocolError(f'{self.label} readback mismatch')
+            if now >= resend:
+                self.send('wheel_mode', values['wheel_mode'])
+                resend = now + RESEND_SECONDS
             sleep(.02)
 
     def record(self, document: dict, status: str):
@@ -248,11 +260,11 @@ class DraftWrite(JournaledWrite):
             before = self.read(names)
             after = self.encode(draft, before)
             # Only changed registers are journaled, so a rollback touches nothing else.
-            changed = [name for name in names
-                       if not self.matches({name: before[name]}, {name: after[name]})]
+            changed = self.together({name for name in names
+                                     if not self.matches({name: before[name]}, {name: after[name]})})
             if not changed:
                 return {'status': 'unchanged'}
-            before, after = ({name: values[name] for name in changed} for values in (before, after))
+            before, after = ({name: values[name] for name in names if name in changed} for values in (before, after))
             # An original that restore() would refuse to write back is never overwritten.
             self.validate(before)
             self.validate(after)

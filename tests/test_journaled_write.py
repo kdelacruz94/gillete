@@ -255,6 +255,27 @@ def test_the_wheel_button_goes_all_the_way_round(tmp_path):
     assert not scan_interrupted(tmp_path)
 
 
+@pytest.mark.parametrize('drops, ends_as', [(1, 1), (2, 1), (1000, 0)])
+def test_a_wheel_mode_that_was_acknowledged_but_not_set_is_sent_again(tmp_path, monkeypatch, drops, ends_as):
+    """The V3 does that for up to 0.2 s after a change, which undid the change and could end the mouse's session."""
+    monkeypatch.setattr(journaled_write, 'SETTLE_SECONDS', .1)
+    monkeypatch.setattr(journaled_write, 'RESEND_SECONDS', .02)
+    monkeypatch.setattr(journaled_write, 'sleep', lambda _seconds: None)
+    io = FakeHardwareIO(0xE8)
+    io.wheel_drops = drops
+    if ends_as:
+        extras_of(io, tmp_path).apply(ExtrasDraft(wheel_mode='free_spin'))
+        assert io.writes == [(2, 0x30, b'\1\1')] * (drops + 1)
+    else:
+        with pytest.raises(ProtocolError, match='readback mismatch'):
+            extras_of(io, tmp_path).apply(ExtrasDraft(wheel_mode='free_spin'))
+    assert io.state[(2, 0xB0)] == bytes((1, ends_as)) and not scan_interrupted(tmp_path)
+
+
+def extras_of(io, folder):
+    return ExtrasTransaction(io, folder / 'change.json', io.serial, mode=3)
+
+
 def test_only_the_wheel_mode_is_waited_for(tmp_path, monkeypatch):
     monkeypatch.setattr(journaled_write, 'SETTLE_SECONDS', .05)
     waits = []

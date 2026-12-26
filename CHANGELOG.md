@@ -27,6 +27,17 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   tactile to tactile the mouse reports free spin for a moment. Gillete took that for a failed
   change, and undoing it failed for the same reason. It now waits up to half a second for the
   wheel mode to settle, also when the mode is chosen in the tray, the editor or `gillete extras`.
+- **A second change of the V3's wheel mode right after the first could get lost.** For up to
+  0.2 seconds the mouse confirms the next change without making it. Gillete sends it again now.
+- **The V3's lighting effects could not be set.** Gillete wrote them to the place for temporary
+  effects, saw that nothing was stored, and undid the change. They are stored on the mouse now.
+- **Separate lift-off and landing distances on the V3.** The three asymmetric choices are the
+  V2's; the V3 rejects them. It now has what Synapse offers: a lift-off distance of 2 to 26 and a
+  lower landing distance of 1 to 25. They need Smart Tracking, so choosing them turns it on.
+- **Turning the V3's Smart Tracking off** also set the lift-off distance to High, because the
+  mouse does that by itself. Your distance is put back now.
+- **Settings the V3's wheel does not have** are no longer offered: the browsing mode, which the
+  mouse confirmed but never kept, and buttons for the next or previous HyperScroll preset.
 
 ## Release 23 (2026-12-23)
 

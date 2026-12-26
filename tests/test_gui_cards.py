@@ -148,13 +148,34 @@ def test_a_v3_on_its_cable_is_shown_but_never_written(window, monkeypatch, name)
     assert asked == []
 
 
+def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monkeypatch):
+    card = window.mice[V3].extras_card
+    separate = {'product': 0xE8, 'smart_tracking': True, 'lift_off_distance': {'distance': 'separate', 'lift': 20, 'landing': 5}}
+    asked = service(monkeypatch, lambda *_: separate)
+    card.show_view({'product': 0xE8, 'smart_tracking': False, 'lift_off_distance': {'distance': 'medium'}})
+    steps = card.lift_steps, card.landing_steps
+    assert not any(box.isEnabled() for box in steps)
+    card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
+    assert all(box.isEnabled() for box in steps) and card.changes() == {'lift_off_distance': 'separate'}
+    card.lift_steps.setValue(20)
+    card.lift_off.setCurrentIndex(card.lift_off.findData('low'))
+    assert card.changes() == {'lift_off_distance': 'low'}
+    card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
+    card.apply_button.click()
+    assert wait_for(lambda: card.job is None)
+    assert asked == [('extras-apply', V3, {'lift_off_distance': 'separate', 'lift_off_steps': 20})]
+    assert card.summary.text() == 'Now: Smart Tracking on · lift-off 20, landing 5' and not card.edited()
+    assert [box.value() for box in steps] == [20, 5]
+    assert window.mice[V2].extras_card.lift_off.findData('separate') < 0 <= window.mice[V2].extras_card.lift_off.findData('asymmetric_1_2')
+
+
 def test_a_value_the_card_cannot_represent_is_left_alone(window):
     card = window.mice[V3].extras_card
     card.show_view({'product': 0xE8, 'wheel_mode': 'new_mode', 'smart_reel_level': 9, 'smart_tracking': 1,
                     'scroll_stage': {'name': 'unknown'}, 'lift_off_distance': {'distance': 'low'}})
-    assert card.baseline == {'lift_off_distance': 'low'}
+    assert card.baseline == {'lift_off_distance': 'low', 'lift_off_steps': 13, 'landing_steps': 12}
     assert not card.wheel_mode.isEnabled() and card.lift_off.isEnabled()
-    assert not card.scroll_stage.isVisibleTo(card.frame) and not card.scroll_stage_label.isVisibleTo(card.frame)
+    assert not any(widget.isVisibleTo(card.frame) for widget in (card.scroll_stage, card.scroll_stage_label, card.browsing_mode))
     card.smart_reel_level.setValue(2)
     assert card.changes() == {}
     card.show_view({'product': 0xE8})

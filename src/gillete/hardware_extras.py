@@ -8,8 +8,12 @@ Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
   - haptic scroll active stage (15:80/00), stage list (15:87), browsing mode (15:88/08)
 - V2 & V3 Optical Sensor Calibration (smartPixartCalibrationEngine):
   - Smart Tracking state (0B:83/03)
-  - Lift-off & asymmetric cut-off setting (0B:8B/0B: symmetric low/medium/high and
+  - Lift-off & asymmetric cut-off setting (0B:8B/0B: symmetric low/medium/high; on the V2 also
     asymmetric landing/lift-off pairs 1-2, 1-3, 2-3)
+  - separate lift-off and landing distances of the V3 (mode 4 of 0B:8B/0B, with the steps in 0B:85/05)
+
+Measured on the V3 on 2026-12-26: it rejects the asymmetric pairs. Mode 4 needs Smart Tracking, and turning
+Smart Tracking off sets the lift-off distance to high, whatever it was.
 
 Wired V3 (0xE7) writes remain gated pending separate physical retention validation.
 """
@@ -55,7 +59,9 @@ SCROLL_STAGE_TYPES = {
 
 # Synapse 4 smartPixartCalibrationEngine liftMode / liftHeight encoding (0B:8B / 0B:0B):
 # - liftMode 1 (symmetric Smart Tracking): height 0=low (1mm), 1=medium (2mm), 2=high (3mm)
-# - liftMode 2 (asymmetric Smart Tracking): height 0=1-2, 1=1-3, 2=2-3 (landing/lift-off)
+# - liftMode 2 (asymmetric Smart Tracking): height 0=1-2, 1=1-3, 2=2-3 (landing/lift-off); not on the V3
+# - liftMode 4 (separate distances): height 0, and lift-off and landing in steps in 0B:85 / 0B:05; only on the V3
+SEPARATE_MODE = 4
 LIFT_SETTINGS = {
     (1, 0): 'low',
     (1, 1): 'medium',
@@ -63,12 +69,19 @@ LIFT_SETTINGS = {
     (2, 0): 'asymmetric_1_2',
     (2, 1): 'asymmetric_1_3',
     (2, 2): 'asymmetric_2_3',
+    (SEPARATE_MODE, 0): 'separate',
 }
 LIFT_SETTING_BY_NAME = {name: pair for pair, name in LIFT_SETTINGS.items()}
 
 # PixArt optical proximity sensor addressing verified from Synapse 4 middleware.
 PROXIMITY_CLASS = 0
 PROXIMITY_SENSOR = 4
+FORCED_LIFT = bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR, 1, 2))  # What the V3 has after turning Smart Tracking off.
+
+# The steps Synapse offers for the separate distances, and what it starts with. Landing is always the lower one.
+LIFT_STEPS, LANDING_STEPS = range(2, 27), range(1, 26)
+DEFAULT_LIFT, DEFAULT_LANDING = 13, 12
+STEPS_QUERY = Command(0x0B, 0x85, bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR)) + bytes(8))
 
 # (category, setter, getter, query_payload, allowed_write_products)
 EXTRAS_SPECS = {
@@ -90,6 +103,7 @@ EXTRAS_GETTERS = frozenset({
     (2, 0xA3),
     (2, 0xB0),
     (0x0B, 0x83),
+    (0x0B, 0x85),
     (0x0B, 0x8B),
     (0x15, 0x80),
     (0x15, 0x87),
@@ -166,12 +180,21 @@ def decode_smart_tracking(raw: bytes) -> bool:
     return bool(raw[2])
 
 
+def with_steps(raw: bytes, steps: bytes) -> bytes:
+    """The V3's lift-off setting as Gillete keeps it: the separate distances behind the mode, also while it does not use them.
+
+    The reply has the height of the single distance in front of them; the setter takes them without it.
+    """
+    return raw + steps[3:5] if len(steps) == 10 else raw
+
+
 def decode_lift_off(raw: bytes) -> dict:
-    if len(raw) != 4:
+    if len(raw) not in (4, 6):
         raise ProtocolError('Unrecognized optical sensor lift-off response')
     lift_mode, lift_height = raw[2], raw[3]
     distance = LIFT_SETTINGS.get((lift_mode, lift_height), f'custom({lift_mode}:{lift_height})')
-    return {'mode': lift_mode, 'height': lift_height, 'asymmetric': lift_mode == 2, 'distance': distance}
+    steps = {'lift': raw[4] + 1, 'landing': raw[5] + 1} if len(raw) == 6 and lift_mode == SEPARATE_MODE else {}
+    return {'mode': lift_mode, 'height': lift_height, 'asymmetric': lift_mode in (2, SEPARATE_MODE), 'distance': distance, **steps}
 
 
 def read_extras(io) -> dict:
@@ -204,9 +227,17 @@ def read_extras(io) -> dict:
         record('scroll_acceleration', Command(2, 0x96, bytes((1, 0))), decode_scroll_acceleration)
         record('scroll_accel_level', Command(2, 0xA2, bytes((1, 0))), decode_scroll_level)
         record('scroll_browsing_mode', Command(0x15, 0x88, bytes(1)), decode_scroll_browsing)
+        if 'scroll_stage' in report['unsupported'] and report.pop('scroll_browsing_mode', None) is not None:
+            # A wheel without presets acknowledges the browsing mode and stays without it.
+            report['unsupported']['scroll_browsing_mode'] = report['unsupported']['scroll_stage']
 
     record('smart_tracking', Command(0x0B, 0x83, bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR, 0))), decode_smart_tracking)
-    record('lift_off_distance', Command(0x0B, 0x8B, bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR, 0, 0))), decode_lift_off)
+    lift = record('lift_off_distance', Command(0x0B, 0x8B, bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR, 0, 0))), decode_lift_off)
+    if lift is not None and lift['mode'] == SEPARATE_MODE:
+        steps, error = _try_query(io, STEPS_QUERY)
+        if error is None:
+            raw = with_steps(bytes.fromhex(report['raw']['lift_off_distance']), steps)
+            report['raw']['lift_off_distance'], report['lift_off_distance'] = raw.hex(), decode_lift_off(raw)
     return report
 
 
@@ -221,14 +252,29 @@ class ExtrasDraft:
     scroll_browsing_mode: bool | None = None
     smart_tracking: bool | None = None
     lift_off_distance: str | None = None
+    lift_off_steps: int | None = None  # These two are parts of the lift-off distance 'separate'.
+    landing_steps: int | None = None
+
+    @property
+    def steps(self):
+        return self.lift_off_steps is not None or self.landing_steps is not None
 
 
 def requested_fields(draft: ExtrasDraft, product: int) -> list[str]:
-    names = [name for name in EXTRAS_SPECS if getattr(draft, name) is not None]
+    names = {name for name in EXTRAS_SPECS if getattr(draft, name) is not None}
     for name in names:
         if product not in EXTRAS_SPECS[name][4]:
             raise ProtocolError(f'{name.replace("_", " ").capitalize()} is supported only on the wireless V3 Pro')
-    return names
+    if product in V3_PRODUCTS:
+        if str(draft.lift_off_distance).startswith('asymmetric'):
+            raise ProtocolError('The V3 has no asymmetric lift-off pairs. Choose separate distances instead')
+        if draft.steps:
+            names.add('lift_off_distance')
+        if names & {'smart_tracking', 'lift_off_distance'}:
+            names |= {'smart_tracking', 'lift_off_distance'}  # On the V3 each has a say in the other.
+    elif draft.steps or draft.lift_off_distance == 'separate':
+        raise ProtocolError('Separate lift-off and landing distances are supported only on the wireless V3 Pro')
+    return [name for name in EXTRAS_SPECS if name in names]
 
 
 def encode_field(name: str, value, before: bytes | None = None) -> bytes:
@@ -270,12 +316,32 @@ def encode_field(name: str, value, before: bytes | None = None) -> bytes:
         return bytes((c, s, 1 if value else 0))
     if name == 'lift_off_distance':
         if not isinstance(value, str) or value not in LIFT_SETTING_BY_NAME:
-            raise ProtocolError('Lift-off distance must be one of: low, medium, high, asymmetric_1_2, asymmetric_1_3, asymmetric_2_3')
-        c = before[0] if before and len(before) == 4 else PROXIMITY_CLASS
-        s = before[1] if before and len(before) == 4 else PROXIMITY_SENSOR
-        lift_mode, lift_height = LIFT_SETTING_BY_NAME[value]
-        return bytes((c, s, lift_mode, lift_height))
+            raise ProtocolError(f'Lift-off distance must be one of: {", ".join(LIFT_SETTING_BY_NAME)}')
+        c = before[0] if before and len(before) >= 4 else PROXIMITY_CLASS
+        s = before[1] if before and len(before) >= 4 else PROXIMITY_SENSOR
+        return bytes((c, s, *LIFT_SETTING_BY_NAME[value]))
     raise ProtocolError(f'Unknown hardware-extras field: {name}')
+
+
+def encode_lift_off(draft: ExtrasDraft, before: bytes) -> bytes:
+    """The whole lift-off setting, with the separate distances behind the mode when the draft uses them."""
+    distance = draft.lift_off_distance or ('separate' if draft.steps else None)
+    if distance is None:
+        return before
+    raw = encode_field('lift_off_distance', distance, before)
+    if distance != 'separate':
+        if draft.steps:
+            raise ProtocolError('Lift-off and landing steps belong to separate distances, not to one lift-off distance')
+        return raw + before[4:]
+    now = decode_lift_off(before)
+    lift = now.get('lift', DEFAULT_LIFT) if draft.lift_off_steps is None else draft.lift_off_steps
+    landing = now.get('landing', DEFAULT_LANDING) if draft.landing_steps is None else draft.landing_steps
+    for what, step, steps in (('Lift-off', lift, LIFT_STEPS), ('Landing', landing, LANDING_STEPS)):
+        if type(step) is not int or step not in steps:
+            raise ProtocolError(f'{what} steps must be an integer between {steps[0]} and {steps[-1]}')
+    if landing >= lift:
+        raise ProtocolError(f'The landing distance ({landing}) must be lower than the lift-off distance ({lift})')
+    return raw + bytes((lift - 1, landing - 1))
 
 
 def validate_field_bytes(name: str, raw: bytes, product: int):
@@ -300,11 +366,26 @@ class ExtrasTransaction(DraftWrite):
 
     def get(self, name):
         raw = super().get(name)
+        if name == 'lift_off_distance' and self.io.product in V3_PRODUCTS:
+            steps, _ = _try_query(self.io, STEPS_QUERY)
+            return raw if steps is None else with_steps(raw, steps)
         return raw[:2] if name == 'smart_reel_auto' else raw
+
+    def send(self, name, value):
+        super().send(name, value[:4] if name == 'lift_off_distance' else value)
+        if name == 'lift_off_distance' and value[2] == SEPARATE_MODE and value[4:]:
+            self.io._exchange(Command(0x0B, 0x05, value[:2] + value[4:]))  # Rejected in any other mode.
 
     def wire(self, name, value):
         # This one setter takes a full-length payload; the value is its first two bytes.
         return value.ljust(80, b'\0') if name == 'smart_reel_auto' else value
+
+    def matches(self, actual, expected):
+        def same(name, now, raw):
+            # The steps count only in their mode, and a journal of an older release has the mode without them.
+            used = min(len(raw), 6 if raw[2] == SEPARATE_MODE else 4) if name == 'lift_off_distance' else None
+            return now[:used] == raw[:used]
+        return set(actual) == set(expected) and all(same(name, actual[name], raw) for name, raw in expected.items())
 
     def validate(self, values):
         for name, raw in values.items():
@@ -314,4 +395,41 @@ class ExtrasTransaction(DraftWrite):
         return requested_fields(draft, self.io.product)
 
     def encode(self, draft, before):
-        return {name: encode_field(name, getattr(draft, name), raw) for name, raw in before.items()}
+        after = {name: raw if (value := getattr(draft, name)) is None else encode_field(name, value, raw)
+                 for name, raw in before.items()}
+        if 'scroll_browsing_mode' in before:
+            decode_scroll_stage(super().get('scroll_stage'))  # Refused here on a wheel without presets.
+        if 'lift_off_distance' in before:
+            after['lift_off_distance'] = lift = encode_lift_off(draft, before['lift_off_distance'])
+            if lift[2] == SEPARATE_MODE:
+                if draft.smart_tracking is False:
+                    raise ProtocolError('Separate lift-off and landing distances need Smart Tracking. '
+                                        'Choose low, medium or high to turn it off')
+                after['smart_tracking'] = encode_field('smart_tracking', True, before['smart_tracking'])
+        return after
+
+    def together(self, names):
+        return names | {'lift_off_distance'} if 'smart_tracking' in names and self.io.product in V3_PRODUCTS else names
+
+    def forced_lift(self, current):
+        """Whether the lift-off distance can be the one the V3 goes to when Smart Tracking is turned off.
+
+        The change or its restore did that. When it was cut off next, nobody chose this distance.
+        """
+        return ('smart_tracking' in current and current.get('lift_off_distance', b'')[:4] == FORCED_LIFT
+                and self.io.product in V3_PRODUCTS)
+
+    def changed_since(self, before, after, current):
+        newer = super().changed_since(before, after, current)
+        if 'lift_off_distance' in newer:
+            now, then = current['lift_off_distance'], before['lift_off_distance']
+            separate = now[2] == SEPARATE_MODE
+            if self.forced_lift(current) or separate and then[2] != SEPARATE_MODE and now[4:] == then[4:]:
+                newer.discard('lift_off_distance')  # The change was cut off between the mode and its new steps.
+            elif separate and 'smart_tracking' in before:
+                newer.add('smart_tracking')  # Separate distances cannot be kept without it.
+        return newer
+
+    def overwritten(self, names, current, before):
+        """The lift-off distance, if turning Smart Tracking off again may have replaced it."""
+        return names & {'lift_off_distance'} if self.forced_lift(current) else set()

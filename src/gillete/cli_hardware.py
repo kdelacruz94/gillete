@@ -13,7 +13,8 @@ import json
 from typing import Any
 
 from . import control_client
-from .hardware_extras import SCROLL_LEVELS, WHEEL_MODE_ALIASES, WHEEL_MODES
+from .hardware_extras import (LANDING_STEPS, LIFT_SETTING_BY_NAME, LIFT_STEPS, SCROLL_LEVELS, WHEEL_MODE_ALIASES,
+                              WHEEL_MODES)
 from .mapping_view import MODEL_NAMES
 from .model import MODELS
 from .profile_transfer import visible
@@ -82,8 +83,13 @@ EXTRAS_OPTIONS = (
            choices=tuple(SCROLL_LEVELS)),
     Option('--browsing-mode', 'scroll_browsing_mode', 'V3 Pro haptic browsing mode', on_off=True),
     Option('--smart-tracking', 'smart_tracking', 'Optical sensor Smart Tracking', on_off=True),
-    Option('--lift-off', 'lift_off_distance', 'Optical sensor lift-off / asymmetric cut-off distance',
-           choices=('low', 'medium', 'high', 'asymmetric_1_2', 'asymmetric_1_3', 'asymmetric_2_3')),
+    Option('--lift-off', 'lift_off_distance',
+           'Optical sensor lift-off distance. The asymmetric pairs are for the V2. Separate distances for lift-off '
+           'and landing are for the V3 Pro, and turn Smart Tracking on', choices=tuple(LIFT_SETTING_BY_NAME)),
+    Option('--lift-off-steps', 'lift_off_steps', 'V3 Pro separate lift-off distance (2..26)', type=int,
+           choices=tuple(LIFT_STEPS)),
+    Option('--landing-steps', 'landing_steps', 'V3 Pro separate landing distance (1..25), lower than the lift-off one',
+           type=int, choices=tuple(LANDING_STEPS)),
 )
 
 
@@ -280,7 +286,8 @@ EXTRAS_REPORT = (
     ('scroll_accel_level', 'Scroll accel level', lambda v, info: None if 'scroll_acceleration' in info else v),
     ('scroll_browsing_mode', 'Browsing mode', lambda v, _: on_off(v)),
     ('smart_tracking', 'Smart Tracking', lambda v, _: on_off(v)),
-    ('lift_off_distance', 'Lift-off distance', lambda v, _: v['distance']),
+    ('lift_off_distance', 'Lift-off distance',
+     lambda v, _: v['distance'] + (f" (lift-off {v['lift']}, landing {v['landing']})" if 'lift' in v else '')),
     ('outcome', 'Outcome', lambda v, _: v),
     ('unsupported', 'Unavailable', lambda v, _: ', '.join(sorted(v))),
 )

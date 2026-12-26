@@ -54,7 +54,7 @@ ANOTHER_VALUE = {  # Of every setting, than the one FakeHardwareIO starts with.
                  'led_max_battery_brightness': 20, 'smart_illumination': 'half', 'rgb_brightness': 60, 'chroma_effect': 'spectrum'},
     ExtrasDraft: {'wheel_mode': 'free_spin', 'smart_reel_auto': True, 'smart_reel_level': 4, 'scroll_stage': 'distinct',
                   'scroll_acceleration': True, 'scroll_accel_level': 4, 'scroll_browsing_mode': True, 'smart_tracking': False,
-                  'lift_off_distance': 'low'},
+                  'lift_off_distance': 'low', 'lift_off_steps': 20, 'landing_steps': 5},
 }
 
 
@@ -69,7 +69,8 @@ def test_every_setting_that_can_be_asked_for_is_written(tmp_path, kind, transact
         assert done['status'] == 'applied-readback-verified' and io.writes, name
 
 
-READ_AS = {'rgb_brightness': 'chroma_brightness', 'chroma_effect': 'chroma_effects', 'chroma_color': 'chroma_effects'}
+READ_AS = {'rgb_brightness': 'chroma_brightness', 'chroma_effect': 'chroma_effects', 'chroma_color': 'chroma_effects',
+           'lift_off_steps': 'lift_off_distance', 'landing_steps': 'lift_off_distance'}
 
 
 @pytest.mark.parametrize('kind, read, options, report', [
@@ -183,6 +184,14 @@ def test_v3_chroma_effects_read_apply_restore_and_gates(tmp_path):
     assert restored['status'] == 'restored-readback-verified'
     assert read_power(io)['chroma_effects']['scroll_wheel']['colors'] == ['#00ff00']
 
+    # Journals of older releases have the 0 that the V3 answers with where its setter wants the profile.
+    document = read_journal(journal)
+    assert document['before']['chroma_effect_logo'].startswith('0004')
+    PowerTransaction(io, tmp_path / 'off.json', io.serial, mode=3).apply(PowerDraft(chroma_effect='off'))
+    PowerTransaction(io, journal, io.serial, mode=3).restore(document)
+    assert read_power(io)['chroma_effects']['logo']['effect'] == 'static'
+    assert all(payload[0] == 1 for category, setter, payload in io.writes if (category, setter) == (15, 2))
+
     # V2 and wired V3 (0xE7) refuse Chroma effect writes.
     v2_io = FakeHardwareIO(0xB4, mode=3)
     with pytest.raises(ProtocolError, match='V3'):
@@ -220,7 +229,7 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
         scroll_accel_level=3,
         scroll_browsing_mode=True,
         smart_tracking=False,
-        lift_off_distance='asymmetric_1_3',
+        lift_off_distance='low',
     ))
     assert doc['status'] == 'applied-readback-verified'
     updated = read_extras(io)
@@ -232,13 +241,12 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     assert updated['scroll_accel_level'] == 3
     assert updated['scroll_browsing_mode'] is True
     assert updated['smart_tracking'] is False
-    assert updated['lift_off_distance']['distance'] == 'asymmetric_1_3'
-    assert updated['lift_off_distance']['asymmetric'] is True
+    assert updated['lift_off_distance']['distance'] == 'low'
 
     # Unchanged draft skips all writes.
     writes_before = len(io.writes)
     assert ExtrasTransaction(io, tmp_path / 'noop.json', io.serial, mode=3).apply(
-        ExtrasDraft(wheel_mode='precision_tactile', lift_off_distance='asymmetric_1_3'))['status'] == 'unchanged'
+        ExtrasDraft(wheel_mode='precision_tactile', lift_off_distance='low'))['status'] == 'unchanged'
     assert len(io.writes) == writes_before
 
     # Interrupted journal detection recognizes device-extras.
@@ -254,7 +262,7 @@ def test_extras_v3_read_apply_rollback_restore_and_journal_scan(tmp_path):
     with pytest.raises(ProtocolError, match='readback mismatch'):
         ExtrasTransaction(io, bad, io.serial, mode=3).apply(ExtrasDraft(lift_off_distance='high'))
     assert read_journal(bad)['status'] == 'rolled-back-readback-verified'
-    assert read_extras(io)['lift_off_distance']['distance'] == 'asymmetric_1_3'
+    assert read_extras(io)['lift_off_distance']['distance'] == 'low'
     io.mismatch_setters.clear()
 
     # Restore reverts all modified registers back to baseline.
@@ -300,6 +308,96 @@ def test_extras_v2_and_wired_v3_boundaries(tmp_path):
     partial = read_extras(v2_io)
     assert 'lift_off_distance' in partial['unsupported']
     assert partial['smart_tracking'] is False
+
+
+def change(io, folder, **settings):
+    path = folder / f'{len(list(folder.iterdir()))}.json'
+    return path, ExtrasTransaction(io, path, io.serial, mode=3).apply(ExtrasDraft(**settings))['status']
+
+
+def lift_off(io):
+    return read_extras(io)['lift_off_distance']
+
+
+def test_the_v3_takes_separate_lift_off_and_landing_distances(tmp_path, capsys):
+    io = FakeHardwareIO(0xE8)
+    change(io, tmp_path, smart_tracking=False)
+    first, status = change(io, tmp_path, lift_off_distance='separate')
+    assert status == 'applied-readback-verified' and lift_off(io) == {
+        'mode': 4, 'height': 0, 'asymmetric': True, 'distance': 'separate', 'lift': 13, 'landing': 12}
+    assert read_extras(io)['smart_tracking'] is True  # They do not work without it.
+    change(io, tmp_path, lift_off_steps=26, landing_steps=1)
+    change(io, tmp_path, landing_steps=25)
+    assert (lift_off(io)['lift'], lift_off(io)['landing']) == (26, 25)
+    assert io.writes[-2:] == [(0x0B, 0x0B, b'\0\4\4\0'), (0x0B, 0x05, b'\0\4\x19\x18')]
+    assert change(io, tmp_path, lift_off_distance='separate')[1] == 'unchanged'  # It keeps the steps that are there.
+    print_extras_report({V3: read_extras(io)}, MODEL_NAMES)
+    assert 'Lift-off distance:  separate (lift-off 26, landing 25)' in capsys.readouterr().out
+    other, _ = change(io, tmp_path, lift_off_distance='low')
+    assert lift_off(io)['distance'] == 'low'
+    ExtrasTransaction(io, other, io.serial, mode=3).restore(read_journal(other))
+    assert (lift_off(io)['lift'], lift_off(io)['landing']) == (26, 25)
+    ExtrasTransaction(io, first, io.serial, mode=3).restore(read_journal(first))
+    assert lift_off(io)['distance'] == 'medium' and read_extras(io)['smart_tracking'] is False
+
+
+@pytest.mark.parametrize('settings, why', [
+    ({'lift_off_steps': 5, 'landing_steps': 5}, 'must be lower'), ({'lift_off_steps': 12}, 'must be lower'),
+    ({'lift_off_steps': 27}, 'between 2 and 26'), ({'landing_steps': 0}, 'between 1 and 25'), ({'lift_off_steps': True}, 'between'),
+    ({'lift_off_distance': 'low', 'lift_off_steps': 5}, 'belong to separate'),
+    ({'lift_off_distance': 'separate', 'smart_tracking': False}, 'need Smart Tracking'),
+    ({'lift_off_distance': 'asymmetric_1_2'}, 'no asymmetric')])
+def test_lift_off_distances_the_v3_does_not_have_are_refused(tmp_path, settings, why):
+    io = FakeHardwareIO(0xE8)
+    with pytest.raises(ProtocolError, match=why):
+        change(io, tmp_path, **settings)
+    assert not io.writes and not list(tmp_path.glob('*.json'))
+
+
+def test_the_v2_keeps_its_asymmetric_pairs_and_has_no_separate_distances(tmp_path):
+    io = FakeHardwareIO(0xB4)
+    change(io, tmp_path, lift_off_distance='asymmetric_1_3')
+    assert lift_off(io)['distance'] == 'asymmetric_1_3' and [write[:2] for write in io.writes] == [(0x0B, 0x0B)]
+    for settings in ({'lift_off_distance': 'separate'}, {'lift_off_steps': 9}):
+        with pytest.raises(ProtocolError, match='only on the wireless V3'):
+            change(io, tmp_path, **settings)
+
+
+def test_turning_smart_tracking_off_keeps_the_lift_off_distance(tmp_path):
+    """The V3 goes to high by itself. That was not noticed, because only what was asked for was read back."""
+    io = FakeHardwareIO(0xE8)
+    path, _ = change(io, tmp_path, smart_tracking=False)
+    assert (read_extras(io)['smart_tracking'], lift_off(io)['distance']) == (False, 'medium')
+    ExtrasTransaction(io, path, io.serial, mode=3).restore(read_journal(path))
+    assert (read_extras(io)['smart_tracking'], lift_off(io)['distance']) == (True, 'medium')
+    change(io, tmp_path, lift_off_distance='separate')
+    with pytest.raises(ProtocolError, match='Choose low, medium or high'):
+        change(io, tmp_path, smart_tracking=False)
+    change(io, tmp_path, smart_tracking=False, lift_off_distance='low')
+    assert (read_extras(io)['smart_tracking'], lift_off(io)['distance']) == (False, 'low')
+
+
+def test_a_journal_of_an_older_release_restores_separate_distances(tmp_path):
+    """It has their mode, set by Synapse, but not the steps, which that release left as they were."""
+    io = FakeHardwareIO(0xE8)
+    change(io, tmp_path, lift_off_steps=20, landing_steps=5)
+    path, _ = change(io, tmp_path, lift_off_distance='low')
+    document = read_journal(path)
+    document['before']['lift_off_distance'] = document['before']['lift_off_distance'][:8]
+    assert ExtrasTransaction(io, path, io.serial, mode=3).restore(document)['status'] == 'restored-readback-verified'
+    assert (lift_off(io)['lift'], lift_off(io)['landing']) == (20, 5)
+
+
+def test_a_wheel_without_presets_has_no_browsing_mode(tmp_path):
+    """As the V3's: it acknowledges the setting and stays without it."""
+    io = FakeHardwareIO(0xE8)
+    io.state |= {(0x15, 0x80): bytes((1, 0)), (0x15, 0x87): bytes((1,)) + bytes(8)}
+    answer = read_extras(io)
+    assert {'scroll_stage', 'scroll_stage_info', 'scroll_browsing_mode'} == set(answer['unsupported'])
+    assert 'scroll_browsing_mode' not in answer
+    with pytest.raises(ProtocolError, match='No haptic scroll stages'):
+        change(io, tmp_path, scroll_browsing_mode=True)
+    assert not io.writes and not list(tmp_path.glob('*.json'))
 
 
 def test_protocol_variable_length_chroma_and_smart_reel_replies():
@@ -479,7 +577,11 @@ def test_the_cards_and_dialog_show_hardware_extras_and_side_plate_status(app, tm
     cfg = Configuration()
     store.save(cfg, expected_revision=cfg.revision)
 
-    # 1. ActionDialog exposes HyperScroll preset actions for software mode, hides them for standalone.
+    # 1. ActionDialog shows HyperScroll preset actions only for an assignment that has one: the V3's wheel has no presets.
+    dlg = ActionDialog(Action('device', target='wheel_mode_cycle'), cfg.profiles, model=V3)
+    assert [dlg.device_action.itemData(index) for index in range(dlg.device_action.count())] == [
+        'wheel_mode_cycle', 'onboard_profile_cycle']
+    dlg.close()
     dlg = ActionDialog(Action('device', target='scroll_stage_up'), cfg.profiles, model=V3)
     assert dlg.device_action.findData('scroll_stage_up') >= 0
     assert dlg.device_action.findData('scroll_stage_down') >= 0
