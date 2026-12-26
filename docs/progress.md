@@ -5,18 +5,21 @@ hardware evidence is hard to repeat. Entries say what was true on their date and
 are not updated. For what is true now, read the [README](../README.md), the
 [architecture](architecture.md) and the [changelog](../CHANGELOG.md).
 
-## Current state (2026-12-23)
+## Current state (2026-12-26)
 
-- **Installed:** release 22, built from commit 66f9718 and running as the user
-  unit `gillete.service`. `main` is one merge ahead (the logind sleep watcher and
-  type checking).
-- **Packaged, not installed:** release 23, with that merge and the fixes from the
-  2026-12-22 review. The change to waking and the suspend lock have passed tests with
-  simulated mice and a private message bus, not with the real mice.
+- **Installed:** release 23, built from commit 82c3791 (pull request #9, not merged).
+- **Packaged:** release 24, a trial build of the open pull requests #9 and #13 to #18.
+- **Compared with Razer Synapse (2026-12-26):** Synapse 4.0.86 in a Windows virtual machine with the
+  V3's receiver passed through and its USB traffic recorded, next to every value of every V3 setting
+  written through Gillete's own code. Found broken in release 23 and fixed in release 24: lighting
+  effects, separate lift-off and landing distances, the lift-off distance after turning Smart Tracking
+  off, and quick changes of the wheel mode. The V3 was restored to its backup afterwards.
+- **Seen on the real V3 with release 23 (2026-12-26):** a press of the wheel button failed its readback
+  and was undone. Release 24 waits for the wheel mode and sends it again; a press with it is not tried yet.
 - **Seen on the real V3 with release 22 (2026-12-23):** its receiver dropped off USB
   and came back within a second, the service was refused access to the new node
-  ("Permission denied") and gave the mouse up until it was enabled by hand. Release
-  23 waits for the access; a replug of the real receiver has not been tried with it.
+  ("Permission denied") and gave the mouse up until it was enabled by hand. Since release
+  23 it waits for the access; a replug of the real receiver has not been tried with it.
 - **Still open on hardware:** a replug of each receiver; a sleep and wake of each
   mouse with the new wake path; a computer suspend with both mice taken over; the
   V2's DPI coming back after a power cycle; repeating the wired V3 retention test;

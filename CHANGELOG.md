@@ -1,9 +1,12 @@
 # Changelog
 
 Releases are numbered by the Arch package release: `gillete --version` prints
-`0.1.0-23 (<commit>)` for release 23. Newest first.
+`0.1.0-24 (<commit>)` for release 24. Newest first.
 
-## Unreleased
+## Release 24 (2026-12-26)
+
+The changes to the V3's settings were tried on the real mouse before this was packaged. The
+ones to saved DPI, interrupted changes and the computer's sleep were not.
 
 ### Added
 
