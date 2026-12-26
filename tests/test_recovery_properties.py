@@ -25,7 +25,7 @@ from gillete.device_controls import ButtonSetting
 from gillete.devices import Device
 from gillete.driver_mode import ModeLease, recover_leases, UNFINISHED
 from gillete.focus import ProfileCoordinator
-from gillete.hardware_extras import ExtrasDraft, ExtrasTransaction
+from gillete.hardware_extras import ExtrasDraft, ExtrasTransaction, decode_wheel_button_modes
 from gillete.journals import new_journal, scan_interrupted
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.onboard import Programmer
@@ -77,7 +77,7 @@ class Scene:
     """The cut that both the mouse and the disk go by."""
 
     def __init__(self, monkeypatch):
-        self.cut = Cut()
+        self.cut, self.mouse = Cut(), None
         replace = os.replace  # The last step of durable.write_atomic, which writes every file.
         monkeypatch.setattr(os, 'replace', lambda written, path: self.cut.file(lambda: replace(written, path)))
         # Flushing guards against a power failure, which is not played here, and takes most of the time.
@@ -93,6 +93,8 @@ class Scene:
             return False
         finally:
             self.cut = Cut()
+            if self.mouse is not None:
+                self.mouse.wheel_in_between = False  # That is over long before anyone comes back to the mouse.
 
 
 @pytest.fixture
@@ -104,7 +106,7 @@ def scene(monkeypatch):
 
 STAGES, DPI, POLLING = (4, 0x86), (4, 0x85), (0, 0x85)
 SLEEP, LOW_POWER, WHEEL = (7, 0x83), (7, 0x81), (2, 0xB0)
-TRACKING, LIFT, STEPS = (0x0B, 0x83), (0x0B, 0x8B), (0x0B, 0x85)
+MODES, TRACKING, LIFT, STEPS = (0x15, 0x8B), (0x0B, 0x83), (0x0B, 0x8B), (0x0B, 0x85)
 BUTTONS = (0x40, 0x41, 0x42)
 
 
@@ -113,7 +115,7 @@ class Registers(FakeHardwareIO):
 
     def __init__(self, scene):
         super().__init__(0xE8, mode=0)
-        self.scene = scene
+        self.scene, scene.mouse = scene, self
         self.state |= {(5, 0x84): b'\1', (2, 0x84): bytes((len(BUTTONS), *BUTTONS)),
                        **{(button, layer): bytes((2, 2, 0, button, layer, 0, 0)) for button in BUTTONS for layer in (0, 1)},
                        **{(button, 'flag'): b'\0' for button in BUTTONS}}
@@ -231,6 +233,27 @@ class Wheel(Family):
         return [WHEEL]
 
 
+class WheelButton(Family):
+    """Which wheel modes are in use, and the one that is chosen. The mouse leaves one that is not in use."""
+
+    def __init__(self, mouse, chance):
+        before, after, self.other = chance.sample(range(1, 8), 3)
+        mouse.state |= {MODES: bytes((1, before)), WHEEL: self.one_of(before, chance)}
+        modes = decode_wheel_button_modes(bytes((1, after)))
+        self.draft = ExtrasDraft(wheel_button_modes=modes, wheel_mode=chance.choice([None, chance.choice(modes.split(','))]))
+
+    @staticmethod
+    def one_of(modes, chance):
+        return bytes((1, chance.choice([mode for mode in range(3) if modes >> mode & 1])))
+
+    def change(self, mouse, path):
+        ExtrasTransaction(mouse, path, mouse.serial).apply(self.draft)
+
+    def choose(self, mouse, chance):
+        mouse.state |= {MODES: bytes((1, self.other)), WHEEL: self.one_of(self.other, chance)}
+        return [MODES, WHEEL]
+
+
 class Sensor(Family):
     """Smart Tracking and the lift-off distance. Turning the one off sets the other to high."""
 
@@ -284,7 +307,7 @@ class Assignments(Family):
         return [(button, 0), (button, 1), (button, 'flag')]
 
 
-FAMILIES = [Power, Sensitivity, Wheel, Sensor, Assignments]
+FAMILIES = [Power, Sensitivity, Wheel, WheelButton, Sensor, Assignments]
 
 
 def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):

@@ -10,6 +10,15 @@ WHEEL_MODE_ITEMS = (
     ('Free-spin', 'free_spin'),
     ('Precision tactile', 'precision_tactile'),
 )
+WHEEL_BUTTON_ITEMS = (
+    ('All three modes', 'tactile,free_spin,precision_tactile'),
+    ('Tactile and free-spin', 'tactile,free_spin'),
+    ('Tactile and precision tactile', 'tactile,precision_tactile'),
+    ('Free-spin and precision tactile', 'free_spin,precision_tactile'),
+    ('Only tactile', 'tactile'),
+    ('Only free-spin', 'free_spin'),
+    ('Only precision tactile', 'precision_tactile'),
+)
 SCROLL_STAGE_ITEMS = (
     ('Standard', 'standard'),
     ('Distinct', 'distinct'),
@@ -122,6 +131,13 @@ class HardwareExtrasCard(SettingsCard):
         wheel = row()
         self.wheel_mode = combo(WHEEL_MODE_ITEMS)
         labelled(wheel, 'Wheel mode', self.wheel_mode, 'V3 HyperScroll wheel mode')
+        self.wheel_button_modes = combo(WHEEL_BUTTON_ITEMS)
+        self.wheel_button_modes_label = labelled(wheel, 'Wheel button uses', self.wheel_button_modes,
+                                                 'V3 wheel modes that the button behind the wheel steps through')
+        wheel.addStretch(1)
+        controls.addLayout(wheel)
+
+        wheel = row()
         self.smart_reel_auto = check('Smart-Reel auto', 'V3 Smart-Reel automatic free-spin')
         wheel.addWidget(self.smart_reel_auto)
         self.smart_reel_level = level_box()
@@ -143,6 +159,9 @@ class HardwareExtrasCard(SettingsCard):
         self.fields += [
             Field('wheel_mode', self.wheel_mode, reported('wheel_mode', str),
                   lambda mode: f"wheel {mode.replace('_', ' ')}"),
+            Field('wheel_button_modes', self.wheel_button_modes, reported('wheel_button_modes', str),
+                  lambda modes: '' if modes == WHEEL_BUTTON_ITEMS[0][1] else
+                  f"wheel button {modes.replace(',', ' and ').replace('_', ' ')}", label=self.wheel_button_modes_label),
             Field('smart_reel_auto', self.smart_reel_auto, reported('smart_reel_auto', bool),
                   lambda on: 'Smart-Reel auto on' if on else ''),
             Field('smart_reel_level', self.smart_reel_level, reported('smart_reel_level', int)),

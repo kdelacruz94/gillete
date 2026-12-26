@@ -3,6 +3,7 @@
 Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
 - V3 Scroll Wheel & HyperScroll Pro:
   - wheel mode (02:B0/30: tactile, free_spin, precision_tactile; Synapse calls the last one MicroTactile)
+  - the wheel modes in use (15:8B/0B), which the button behind the wheel steps through
   - Smart-Reel auto-switch (02:97/17) and Smart-Reel speed threshold (02:A3/23)
   - scroll virtual acceleration (02:96/16) and acceleration level (02:A2/22)
   - haptic scroll active stage (15:80/00), stage list (15:87), browsing mode (15:88/08)
@@ -13,7 +14,8 @@ Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
   - separate lift-off and landing distances of the V3 (mode 4 of 0B:8B/0B, with the steps in 0B:85/05)
 
 Measured on the V3 on 2026-12-26: it rejects the asymmetric pairs. Mode 4 needs Smart Tracking, and turning
-Smart Tracking off sets the lift-off distance to high, whatever it was.
+Smart Tracking off sets the lift-off distance to high, whatever it was. A wheel mode that is not in use is
+acknowledged and not set, and taking the current one out of use makes the wheel go to another by itself.
 
 Wired V3 (0xE7) writes remain gated pending separate physical retention validation.
 """
@@ -35,6 +37,7 @@ WHEEL_MODES = {0: 'tactile', 1: 'free_spin', 2: 'precision_tactile'}
 # or a script from then may still send that name.
 WHEEL_MODE_ALIASES = {'smart_reel': 'precision_tactile'}
 WHEEL_MODE_BY_NAME = {v: k for k, v in WHEEL_MODES.items()}
+ALL_WHEEL_MODES = 0b111  # In 15:8B / 0B, bit n stands for wheel mode n.
 
 # The levels Smart-Reel and scroll acceleration can be set to. The V3 answers a 5 with "Command rejected".
 SCROLL_LEVELS = range(5)
@@ -85,6 +88,7 @@ STEPS_QUERY = Command(0x0B, 0x85, bytes((PROXIMITY_CLASS, PROXIMITY_SENSOR)) + b
 
 # (category, setter, getter, query_payload, allowed_write_products)
 EXTRAS_SPECS = {
+    'wheel_button_modes': (0x15, 0x0B, 0x8B, bytes((1, 0)), (0xE8,)),
     'wheel_mode': (2, 0x30, 0xB0, bytes((1, 0)), (0xE8,)),
     'smart_reel_auto': (2, 0x17, 0x97, bytes((1,)) + bytes(79), (0xE8,)),
     'smart_reel_level': (2, 0x23, 0xA3, bytes((1, 0)), (0xE8,)),
@@ -108,6 +112,7 @@ EXTRAS_GETTERS = frozenset({
     (0x15, 0x80),
     (0x15, 0x87),
     (0x15, 0x88),
+    (0x15, 0x8B),
 })
 
 
@@ -126,6 +131,24 @@ def decode_wheel_mode_name(raw: bytes) -> str:
     if len(raw) != 2 or raw[0] != 1 or raw[1] not in WHEEL_MODES:
         raise ProtocolError('Unrecognized wheel-mode response')
     return WHEEL_MODES[raw[1]]
+
+
+def decode_wheel_button_modes(raw: bytes) -> str:
+    if len(raw) != 2 or raw[0] != 1 or not 0 < raw[1] <= ALL_WHEEL_MODES:
+        raise ProtocolError('Unrecognized wheel modes response')
+    return ','.join(name for mode, name in WHEEL_MODES.items() if raw[1] >> mode & 1)
+
+
+def wheel_modes_in_use(io) -> int:
+    """The bits of 15:8B. A mouse that does not say uses all of them."""
+    category, _setter, getter, payload = EXTRAS_SPECS['wheel_button_modes'][:4]
+    raw, _ = _try_query(io, Command(category, getter, payload))
+    return raw[1] if raw is not None and len(raw) == 2 and 0 < raw[1] <= ALL_WHEEL_MODES else ALL_WHEEL_MODES
+
+
+def next_wheel_mode(mode: int, in_use: int) -> int:
+    """The mode after this one that is in use: the same one when it is the only one."""
+    return next(after for step in (1, 2, 3) if in_use >> (after := (mode + step) % 3) & 1)
 
 
 def decode_smart_reel_auto(raw: bytes) -> bool:
@@ -220,6 +243,7 @@ def read_extras(io) -> dict:
 
     if product in V3_PRODUCTS:
         record('wheel_mode', Command(2, 0xB0, bytes((1, 0))), decode_wheel_mode_name)
+        record('wheel_button_modes', Command(0x15, 0x8B, bytes((1, 0))), decode_wheel_button_modes)
         record('smart_reel_auto', Command(2, 0x97, bytes((1,)) + bytes(79)), decode_smart_reel_auto)
         record('smart_reel_level', Command(2, 0xA3, bytes((1, 0))), decode_scroll_level)
         record('scroll_stage', Command(0x15, 0x80, bytes((1, 0))), decode_scroll_stage)
@@ -244,6 +268,7 @@ def read_extras(io) -> dict:
 @dataclass(frozen=True)
 class ExtrasDraft:
     wheel_mode: str | None = None
+    wheel_button_modes: str | None = None  # Names with commas between them.
     smart_reel_auto: bool | None = None
     smart_reel_level: int | None = None
     scroll_stage: str | None = None
@@ -265,6 +290,8 @@ def requested_fields(draft: ExtrasDraft, product: int) -> list[str]:
     for name in names:
         if product not in EXTRAS_SPECS[name][4]:
             raise ProtocolError(f'{name.replace("_", " ").capitalize()} is supported only on the wireless V3 Pro')
+    if 'wheel_button_modes' in names:
+        names.add('wheel_mode')  # It changes by itself when it is not in use any more.
     if product in V3_PRODUCTS:
         if str(draft.lift_off_distance).startswith('asymmetric'):
             raise ProtocolError('The V3 has no asymmetric lift-off pairs. Choose separate distances instead')
@@ -277,12 +304,22 @@ def requested_fields(draft: ExtrasDraft, product: int) -> list[str]:
     return [name for name in EXTRAS_SPECS if name in names]
 
 
+def encode_wheel_button_modes(value) -> bytes:
+    modes = set(value.split(',')) if isinstance(value, str) else set()
+    if not modes or not modes <= WHEEL_MODE_BY_NAME.keys():
+        raise ProtocolError('Wheel button modes must be one or more of: tactile, free_spin, precision_tactile, '
+                            'with commas between them')
+    return bytes((1, sum(1 << WHEEL_MODE_BY_NAME[mode] for mode in modes)))
+
+
 def encode_field(name: str, value, before: bytes | None = None) -> bytes:
     if name == 'wheel_mode':
         mode = WHEEL_MODE_ALIASES.get(value, value) if isinstance(value, str) else None
         if mode not in WHEEL_MODE_BY_NAME:
             raise ProtocolError('Wheel mode must be one of: tactile, free_spin, precision_tactile')
         return bytes((1, WHEEL_MODE_BY_NAME[mode]))
+    if name == 'wheel_button_modes':
+        return encode_wheel_button_modes(value)
     if name == 'smart_reel_auto':
         if type(value) is not bool:
             raise ProtocolError('Smart-Reel auto-switch must be true or false')
@@ -348,6 +385,7 @@ def validate_field_bytes(name: str, raw: bytes, product: int):
     if name not in EXTRAS_SPECS or product not in EXTRAS_SPECS[name][4]:
         raise ProtocolError(f'Setting {name} is not supported on this mouse')
     decoders = {
+        'wheel_button_modes': decode_wheel_button_modes,
         'wheel_mode': decode_wheel_mode_name,
         'smart_reel_auto': decode_smart_reel_auto,
         'smart_reel_level': decode_scroll_level,
@@ -397,6 +435,14 @@ class ExtrasTransaction(DraftWrite):
     def encode(self, draft, before):
         after = {name: raw if (value := getattr(draft, name)) is None else encode_field(name, value, raw)
                  for name, raw in before.items()}
+        if 'wheel_mode' in before:
+            in_use = after['wheel_button_modes'][1] if 'wheel_button_modes' in after else wheel_modes_in_use(self.io)
+            mode = after['wheel_mode'][1]
+            if not in_use >> mode & 1:
+                if draft.wheel_mode is not None:
+                    raise ProtocolError(f'The wheel button skips {WHEEL_MODES[mode].replace("_", " ")}, and the V3 does not '
+                                        'switch to a mode that it skips. Add it to the modes of the wheel button first')
+                after['wheel_mode'] = bytes((1, next_wheel_mode(mode, in_use)))
         if 'scroll_browsing_mode' in before:
             decode_scroll_stage(super().get('scroll_stage'))  # Refused here on a wheel without presets.
         if 'lift_off_distance' in before:
@@ -409,7 +455,9 @@ class ExtrasTransaction(DraftWrite):
         return after
 
     def together(self, names):
-        return names | {'lift_off_distance'} if 'smart_tracking' in names and self.io.product in V3_PRODUCTS else names
+        if 'smart_tracking' in names and self.io.product in V3_PRODUCTS:
+            names = names | {'lift_off_distance'}
+        return names | {'wheel_mode'} if 'wheel_button_modes' in names else names
 
     def forced_lift(self, current):
         """Whether the lift-off distance can be the one the V3 goes to when Smart Tracking is turned off.
@@ -428,6 +476,10 @@ class ExtrasTransaction(DraftWrite):
                 newer.discard('lift_off_distance')  # The change was cut off between the mode and its new steps.
             elif separate and 'smart_tracking' in before:
                 newer.add('smart_tracking')  # Separate distances cannot be kept without it.
+        if 'wheel_button_modes' in newer:
+            newer.add('wheel_mode')  # The original may be one that is not in use now.
+        elif 'wheel_button_modes' in before:
+            newer.discard('wheel_mode')  # The wheel may have gone there by itself.
         return newer
 
     def overwritten(self, names, current, before):

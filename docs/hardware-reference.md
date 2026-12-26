@@ -39,6 +39,10 @@ own checks. The guides themselves are not stored in the repository.
     has the same levels: on 2026-12-26 the mouse took 0 and rejected 5;
   - for up to 0.2 s after a change of the wheel mode, the mouse confirms the next change without
     making it (2026-12-26, longest after switching to free spin);
+  - the **modes in use** are a register of their own (`15:8B/0B`, bit 0 tactile, 1 free spin,
+    2 precision tactile). The mouse confirms a mode that is not in use without switching to it, and
+    leaves the current one by itself when it is taken out of use. It takes a value with no mode at
+    all, which Gillete never writes (measured 2026-12-26);
   - the wheel has **no haptic presets**: the stage registers (`15:80`, `15:87`) are empty, and the
     browsing mode (`15:08`) is confirmed but not kept;
   - **AI Prompt Master button** (Gillete `top_rear`; its stored action is Disabled, and
