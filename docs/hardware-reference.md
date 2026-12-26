@@ -36,7 +36,8 @@ own checks. The guides themselves are not stored in the repository.
     Smart-Reel on and off), so a readback right after the write can be wrong;
   - **Smart-Reel** has the levels 0 to 4. On 2026-12-25 the owner's mouse took 0, 1 and 4 and
     rejected 5 (twice, in tactile and in free spin). Synapse starts at 2. **Scroll acceleration**
-    has the same levels: on 2026-12-26 the mouse took 0 and rejected 5;
+    has the same levels: on 2026-12-26 the mouse took 0 and rejected 5. By hand, Smart-Reel
+    went into free spin more easily at level 4 than at level 1;
   - for up to 0.2 s after a change of the wheel mode, the mouse confirms the next change without
     making it (2026-12-26, longest after switching to free spin);
   - the wheel has **no haptic presets**: the stage registers (`15:80`, `15:87`) are empty, and the

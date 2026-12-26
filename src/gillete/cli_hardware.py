@@ -74,7 +74,7 @@ EXTRAS_OPTIONS = (
     Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', type=lambda name: WHEEL_MODE_ALIASES.get(name, name),
            choices=tuple(WHEEL_MODES.values())),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
-    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (0..4)', type=int,
+    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel sensitivity (0..4); higher spins free more easily', type=int,
            choices=tuple(SCROLL_LEVELS)),
     Option('--scroll-stage', 'scroll_stage', 'V3 Pro HyperScroll haptic preset',
            choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom')),
