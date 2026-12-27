@@ -54,6 +54,8 @@ Releases are numbered by the Arch package release: `gillete --version` prints
 - **Smart Tracking was off after you switched the mouse off and on**, on both mice, and the separate
   lift-off and landing distances need it. The service now sets what you chose in Gillete again when
   the mouse is back. If you turned Smart Tracking on with an earlier release, choose it once more.
+- **HyperShift went off while you held its button** when another window got the focus. A button that
+  switches workspaces on that layer worked once per hold. HyperShift stays on now until you let go.
 - **Settings the V3's wheel does not have** are no longer offered: the browsing mode, which the
   mouse confirmed but never kept, and buttons for the next or previous HyperScroll preset.
 

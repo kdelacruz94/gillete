@@ -491,7 +491,8 @@ service does not answer, nothing is changed.
   the mouse.
 - When another window gets the focus, macros and turbo stop and a HyperShift layer that
   was toggled on goes off, also when both windows use the same profile. Dragging with an
-  unchanged button goes on. Until the new window is known, the
+  unchanged button goes on, and so does HyperShift while you hold its button, unless the new
+  profile uses that button for something else. Until the new window is known, the
   pointer moves and releases pass, but a button pressed in between does nothing
   until it is pressed again.
 - A window that only changes its title keeps macros running when the profile stays
