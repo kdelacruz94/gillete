@@ -85,12 +85,15 @@ class HyperShiftMonitor(QObject):
                 reply = json.loads(bytes(self.socket.readLine().data()))
                 models = reply.get('result') if isinstance(reply, dict) and reply.get('ok') else None
                 if not isinstance(models, list) or any(model not in MODELS for model in models):
-                    return self.stop()
+                    self.stop()
+                    return
                 latest = set(models)
             except (ValueError, RecursionError):
-                return self.stop()
+                self.stop()
+                return
         if self.socket.bytesAvailable() >= self.socket.readBufferSize():
-            return self.stop()
+            self.stop()
+            return
         if latest is not None:
             self.update_held(latest)
 

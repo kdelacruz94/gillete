@@ -181,7 +181,7 @@ def run(directory,*,recover=False):
             durable_json(root/'recovery.json',{'version':1,'normal_mode_verified':True,
                          'saved_state_unchanged':after==prepared['before'],'after':after})
             if after != prepared['before']: raise ProtocolError('Recovery readback differs; current unrelated state preserved')
-            return
+            return None
         with WiredObserver(device) as observer:
             def ready():
                 observer.arm()

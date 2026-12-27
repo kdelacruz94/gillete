@@ -206,21 +206,21 @@ def test_package_check_refuses_a_bumped_pkgrel_that_was_not_rebuilt(tmp_path):
 
 def test_package_check_refuses_a_build_from_an_older_commit(tmp_path):
     built(tmp_path, commit='a' * 40)
-    with pytest.raises(SystemExit, match='made from commit a{40}, not HEAD'):
+    with pytest.raises(SystemExit, match=r'made from commit a{40}, not HEAD'):
         check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
 
 
 def test_package_check_refuses_a_replaced_or_missing_file_and_a_missing_manifest(tmp_path):
     _, wheel, package = built(tmp_path)
     wheel.write_bytes(b'another wheel')
-    with pytest.raises(SystemExit, match='-py3-none-any.whl is not the file that was built'):
+    with pytest.raises(SystemExit, match=r'-py3-none-any\.whl is not the file that was built'):
         check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
     built(tmp_path)
     package.unlink()
-    with pytest.raises(SystemExit, match='any.pkg.tar.zst from the build manifest is missing'):
+    with pytest.raises(SystemExit, match=r'any\.pkg\.tar\.zst from the build manifest is missing'):
         check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
     (tmp_path / 'build-manifest.json').unlink()
-    with pytest.raises(SystemExit, match='run tools/build_arch.py first'):
+    with pytest.raises(SystemExit, match=r'run tools/build_arch\.py first'):
         check_package.verified_artifacts(tmp_path, 'c' * 40, '9.9.9', '5')
 
 
@@ -261,7 +261,7 @@ def test_an_artifact_missing_a_committed_module_or_image_is_refused():
     committed = ['src/gillete/cli.py', 'src/gillete/lab/control_pad.py', 'src/gillete/images/tick.png']
     shipped = ['gillete/cli.py', 'gillete/lab/control_pad.py', 'gillete/images/tick.png', 'gillete-1.dist-info/METADATA']
     check_package.require_committed_files('wheel', shipped, committed)
-    with pytest.raises(SystemExit, match='The wheel lacks committed files: gillete/lab/control_pad.py$'):
+    with pytest.raises(SystemExit, match=r'The wheel lacks committed files: gillete/lab/control_pad\.py$'):
         check_package.require_committed_files('wheel', shipped[:1] + shipped[2:], committed)
 
 
@@ -273,13 +273,13 @@ def test_a_build_never_replaces_a_package_of_another_commit(tmp_path):
     *_, package = built(dist)
     check('5', 'c' * 40)  # The same build again.
     check('6', 'd' * 40)  # A new release.
-    with pytest.raises(SystemExit, match='was built from another commit. Raise pkgrel'):
+    with pytest.raises(SystemExit, match=r'was built from another commit\. Raise pkgrel'):
         check('5', 'd' * 40)
     (dist / package.name.replace('-5-', '-6-')).write_bytes(b'an older build')  # The manifest is about release 5.
-    with pytest.raises(SystemExit, match='-6-any.pkg.tar.zst is not the one build-manifest.json describes. Raise pkgrel'):
+    with pytest.raises(SystemExit, match=r'-6-any\.pkg\.tar\.zst is not the one build-manifest\.json describes\. Raise pkgrel'):
         check('6', 'c' * 40)
     (dist / 'build-manifest.json').unlink()
-    with pytest.raises(SystemExit, match='nothing says which commit it was built from. Raise pkgrel'):
+    with pytest.raises(SystemExit, match=r'nothing says which commit it was built from\. Raise pkgrel'):
         check('5', 'c' * 40)
     assert package.read_bytes() == package.name.encode()
 

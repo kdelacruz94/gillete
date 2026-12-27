@@ -77,7 +77,7 @@ def test_a_chord_that_another_program_took_gives_the_mice_back_for_good(monkeypa
 def test_a_chord_that_hyprland_keeps_refusing_gives_the_mice_back_until_it_is_bound(monkeypatch, tmp_path, caplog):
     async def check():
         async with remapped_mouse(monkeypatch, tmp_path) as (daemon, mouse, desktop, toasts):
-            first, writer = mouse.made[0]
+            first, _writer = mouse.made[0]
             desktop.bindings.clear()
             desktop.fail = RuntimeError('Hyprland did not answer in time')
             daemon.emergency.wake.set()

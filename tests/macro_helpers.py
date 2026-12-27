@@ -147,6 +147,7 @@ class MacroMouse(DpiMouse):
                 self.macros.pop(identifier)
             else: raise AssertionError('Unexpected macro setter')
         self.fail()
+        return None
 
 
 def first_save(tmp_path):
@@ -183,7 +184,7 @@ def inputs():
 
 
 def fixture():
-    mouse, prepared, snapshot, device = inputs()
+    mouse, prepared, _snapshot, device = inputs()
     mouse.firmware = b'\1\1'
     source = Profile.parse(prepared['profile'])
     for control in ('side_11', 'side_12'):

@@ -129,7 +129,7 @@ def test_receiver_or_other_model_is_rejected_before_input_ownership(accepted, mo
 
 
 def test_prepared_snapshot_rejects_dpi_drift_before_opening_a_window(accepted, monkeypatch):
-    device, mouse, proof, directory, hardware = accepted
+    _device, mouse, proof, directory, hardware = accepted
     monkeypatch.setattr(acceptance, 'proof_from', lambda _: proof)
     monkeypatch.setattr(guided, 'socket_path', lambda: directory / 'absent.sock')
     acceptance.prepare(directory.parent/'capture', directory)

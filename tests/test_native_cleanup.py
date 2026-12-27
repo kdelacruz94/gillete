@@ -154,8 +154,9 @@ def test_cancellation_between_objects_keeps_remaining_data_and_never_changes_bin
     assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
 
 
-@pytest.mark.parametrize('problem', ['corrupt', 'unfinished', 'symlink'])
-def test_unreadable_or_unfinished_local_history_cannot_establish_ownership(tmp_path, problem):
+@pytest.mark.parametrize('problem, message', [('corrupt', 'Unreadable native save receipt'), ('unfinished', 'Finish or recover'),
+                                              ('symlink', 'links cannot establish')])
+def test_unreadable_or_unfinished_local_history_cannot_establish_ownership(tmp_path, problem, message):
     mouse, _ = library(tmp_path)
     path = tmp_path / 'native-first/profile.json'
     if problem == 'corrupt': path.write_text('{invalid')
@@ -167,7 +168,7 @@ def test_unreadable_or_unfinished_local_history_cannot_establish_ownership(tmp_p
         path.rename(path.with_name('original.json'))
         path.symlink_to('original.json')
     before = len(mouse.writes)
-    with pytest.raises(ValueError): cleanup.prepare(mouse, tmp_path)
+    with pytest.raises(ValueError, match=message): cleanup.prepare(mouse, tmp_path)
     assert len(mouse.writes) == before
 
 

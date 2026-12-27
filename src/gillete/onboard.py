@@ -177,7 +177,7 @@ class Programmer:
                     raise ProtocolError("Programming interrupted; restore is required. Journal retained.") from restore_failure
                 document["status"] = "rolled-back-readback-verified"
                 self._record_best_effort(document)
-                raise failure
+                raise
 
     def _originals(self, document):
         """The journaled functions and reply flags, checked to be a complete restore, and what the save wrote."""

@@ -143,7 +143,7 @@ def test_unready_or_stale_evidence_never_arms_a_tap(app, tmp_path, monkeypatch, 
 
 
 def test_closing_or_escape_keeps_incomplete_evidence_and_never_claims_completion(app, tmp_path, monkeypatch):
-    pad, clock = create(tmp_path, monkeypatch)
+    pad, _clock = create(tmp_path, monkeypatch)
     sample = complete_report()['passed'][0]
     durable_json(pad.state_path, initial_for(sample))
     pad.refresh()
@@ -156,7 +156,7 @@ def test_closing_or_escape_keeps_incomplete_evidence_and_never_claims_completion
 
 
 def test_failed_completion_write_cannot_leave_a_verified_report(app, tmp_path, monkeypatch):
-    pad, clock = create(tmp_path, monkeypatch)
+    pad, _clock = create(tmp_path, monkeypatch)
     pad.document = complete_report()
     original = control_pad.durable_json
     def failed(path, document):
@@ -167,12 +167,12 @@ def test_failed_completion_write_cannot_leave_a_verified_report(app, tmp_path, m
     pad.poll()
     saved = json.loads(pad.path.read_text())
     assert saved['status'] == 'error' and 'Disk full' in saved['error']
-    with pytest.raises(ValueError): validate_results(saved, MODELS[0], NONCE)
+    with pytest.raises(ValueError, match='Incomplete or unrelated'): validate_results(saved, MODELS[0], NONCE)
     shiboken6.delete(pad)
 
 
 def test_oversized_evidence_preserves_the_last_partial_file_and_still_closes(app, tmp_path, monkeypatch):
-    pad, clock = create(tmp_path, monkeypatch)
+    pad, _clock = create(tmp_path, monkeypatch)
     before = pad.path.read_bytes()
     pad.document['failed_attempts'].append({'large': 'x' * (768 * 1024)})
     with pytest.raises(ValueError, match='size limit'): pad.persist()

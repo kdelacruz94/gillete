@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 import json
 import os
 import subprocess
@@ -47,13 +48,13 @@ def test_questions_go_to_the_command_socket_in_its_own_language(tmp_path):
 def test_a_desktop_that_does_not_answer_is_named_in_the_error(tmp_path, monkeypatch):
     async def check():
         async with desktop(tmp_path, {}):
-            with pytest.raises(RuntimeError, match='^Emergency shortcut: Hyprland did not answer in 0.05 seconds$'):
+            with pytest.raises(RuntimeError, match=r'^Emergency shortcut: Hyprland did not answer in 0\.05 seconds$'):
                 await hyprctl('test', '-j', 'binds', timeout=.05, error_prefix='Emergency shortcut', runtime=tmp_path)
         program = tmp_path / 'hyprctl'  # The program, for what the socket is not used for.
         program.write_text('#!/bin/sh\nexec sleep 60\n')
         program.chmod(0o700)
         monkeypatch.setenv('PATH', str(tmp_path), prepend=os.pathsep)
-        with pytest.raises(RuntimeError, match='^Virtual keyboard setup: Hyprland did not answer in 0.05 seconds$'):
+        with pytest.raises(RuntimeError, match=r'^Virtual keyboard setup: Hyprland did not answer in 0\.05 seconds$'):
             await hyprctl('test', 'keyword', 'x', 'y', timeout=.05, error_prefix='Virtual keyboard setup', runtime=tmp_path)
     asyncio.run(check())
 
@@ -80,7 +81,7 @@ def test_the_running_programs_are_read_from_the_desktop(tmp_path, monkeypatch):
 
 def test_a_program_that_was_updated_while_open_keeps_its_name(tmp_path):
     program = tmp_path / 'program'
-    program.write_bytes(open('/bin/sleep', 'rb').read())
+    program.write_bytes(Path('/bin/sleep').read_bytes())
     program.chmod(0o700)
     process = subprocess.Popen([program, '60'])
     try:

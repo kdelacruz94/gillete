@@ -57,7 +57,7 @@ raise SystemExit(start(ProfileStore(root / 'profiles.json')))
         second = subprocess.run([sys.executable, '-m', 'gillete.cli', '--config', str(tmp_path / 'profiles.json'), 'gui'],
                                 env=env, capture_output=True, timeout=45)
         assert second.returncode == 0, second.stderr.decode()
-        out, error = process.communicate(timeout=30)
+        _out, error = process.communicate(timeout=30)
         assert process.returncode == 0, error.decode()
         assert (tmp_path / 'shown').exists()
         assert not list((Path(env['XDG_RUNTIME_DIR']) / 'gillete').glob('*.sock'))
