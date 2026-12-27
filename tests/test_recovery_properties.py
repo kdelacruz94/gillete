@@ -164,6 +164,8 @@ def key_function(chance, page):
 class Family:
     """A kind of change: `change` makes it, `choose` is what the user sets before the restore, and so keeps."""
 
+    product = 0xE8
+
     def relevant(self, state):
         return state
 
@@ -288,6 +290,21 @@ class Sensor(Family):
         return {register: raw for register, raw in state.items() if register != STEPS or state[LIFT][2] == 4}
 
 
+class SensorV2(Sensor):
+    """The same on a V2. Only its switch turns Smart Tracking off again, so whether that is on says nothing."""
+
+    product = 0xB4
+
+    def __init__(self, mouse, chance):
+        super().__init__(mouse, chance)
+        lifts = [name for name, raw in self.SINGLE.items() if raw != mouse.state[LIFT]]
+        self.draft = (ExtrasDraft(lift_off_steps=22) if chance.random() < .5 else
+                      ExtrasDraft(lift_off_distance=chance.choice([*lifts, 'asymmetric_1_3'])))
+
+    def relevant(self, state):
+        return {register: raw for register, raw in super().relevant(state).items() if register != TRACKING}
+
+
 class Assignments(Family):
     """A profile saved on the mouse. Writing one layer of a button changes what the mouse says about both."""
 
@@ -307,13 +324,14 @@ class Assignments(Family):
         return [(button, 0), (button, 1), (button, 'flag')]
 
 
-FAMILIES = [Power, Sensitivity, Wheel, WheelButton, Sensor, Assignments]
+FAMILIES = [Power, Sensitivity, Wheel, WheelButton, Sensor, SensorV2, Assignments]
 
 
 def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):
     """One change with one trouble, then restores until nothing is listed. Returns whether the trouble came at all."""
     chance = random.Random(f'{family.__name__} {seed}')
     mouse = Registers(scene)
+    mouse.product = family.product
     monkeypatch.setattr(recovery.hardware, 'transport', lambda _device: mouse)
     path, case = folder / 'change.json', f'{family.__name__}: {trouble} at step {at}, seed {seed}'
     work = family(mouse, chance)

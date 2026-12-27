@@ -179,6 +179,20 @@ def test_the_saved_dpi_is_put_back_after_a_wake(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_the_sensor_settings_are_put_back_when_the_mouse_was_switched_off(tmp_path, monkeypatch):
+    async def check():
+        wanted = {'smart_tracking': True}
+        async with Awake(monkeypatch, tmp_path) as mouse:
+            applied = []
+            mouse.session.controls = SimpleNamespace(restore_sensor=lambda settings: applied.append(settings) or True)
+            mouse.session.sensor_target = lambda: wanted
+            await mouse.sleep()
+            mouse.writers['00'].send(MOTION)
+            await until(lambda: mouse.session.mode.confirmed and applied)
+            assert applied == [wanted] and not mouse.task.done()
+    asyncio.run(check())
+
+
 def test_the_cable_keeps_the_full_setup(tmp_path, monkeypatch):
     async def check():
         async with Awake(monkeypatch, tmp_path, V3, 0xE8) as mouse:

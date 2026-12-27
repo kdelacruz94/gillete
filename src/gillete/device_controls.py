@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .device_action_support import decode_wheel_mode
-from .hardware_extras import ExtrasTransaction, next_wheel_mode, wheel_modes_in_use
+from .hardware_extras import ExtrasDraft, ExtrasTransaction, next_wheel_mode, tracking_is_on, wheel_modes_in_use
 from .journaled_write import DRIVER_MODE, NORMAL_MODE, JournaledWrite
 from .journals import new_journal, SERVICE
 from .power_controls import PowerTransaction
@@ -146,6 +146,16 @@ class Controls:
         """Apply journaled HyperScroll Pro and optical sensor changes in driver mode."""
         path = new_journal(self.state, 'device-extras')
         return ExtrasTransaction(self.io, path, self.snapshot.serial, mode=DRIVER_MODE, owner=SERVICE).apply(draft)
+
+    def restore_sensor(self, settings) -> bool:
+        """Make the sensor settings again after the mouse was switched off, which turns Smart Tracking off.
+
+        While that is on, the mouse was not switched off and has what was chosen last.
+        """
+        if tracking_is_on(self.io):
+            return False
+        self.apply_extras(ExtrasDraft(**settings))
+        return True
 
     def require_writable(self):
         if self.io.product == 0xE7:

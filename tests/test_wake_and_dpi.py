@@ -125,6 +125,24 @@ def test_device_preferences_keep_the_dpi_by_default_and_survive_a_restart(tmp_pa
     assert again.restore_target(V2) is None and again.remember(V2, (800, 800)) is False
 
 
+SEPARATE = {'smart_tracking': True, 'lift_off_distance': 'separate', 'lift_off_steps': 20, 'landing_steps': 5}
+
+
+@pytest.mark.parametrize('settings, usable', [
+    (SEPARATE, True), ({'smart_tracking': True}, True), ({'smart_tracking': False}, False), ([], False),
+    (SEPARATE | {'landing_steps': 20}, False), (SEPARATE | {'lift_off_steps': 27}, False), (SEPARATE | {'lift_off_steps': '20'}, False),
+    (SEPARATE | {'lift_off_distance': 'low'}, False), (SEPARATE | {'wheel_mode': 'tactile'}, False)])
+def test_only_sensor_settings_that_a_mouse_can_have_are_taken_from_the_file(tmp_path, settings, usable):
+    path = tmp_path / 'devices.json'
+    preferences = DevicePreferences(path)
+    assert preferences.remember_sensor(V2, settings) is usable
+    preferences.save()
+    assert DevicePreferences(path).sensor_target(V2) == (settings if usable else {})
+    path.write_text(json.dumps({'version': 1, 'mice': {V2: {'sensor': settings, 'dpi': [800, 800]}}}))
+    again = DevicePreferences(path)
+    assert again.sensor_target(V2) == (settings if usable else {}) and again.restore_target(V2) == (800, 800)
+
+
 @pytest.mark.parametrize('contents', ['not json', json.dumps({'version': 9, 'mice': {}}),
                                       json.dumps({'version': 1, 'mice': {V2: {'dpi': [5, 5], 'keep_dpi': 'yes'}}})])
 def test_a_damaged_device_preference_file_means_the_defaults(tmp_path, contents):
@@ -277,7 +295,7 @@ def test_a_mouse_that_stays_unreachable_or_comes_back_in_normal_mode_reconnects(
     asyncio.run(check())
 
 
-def test_a_session_puts_the_saved_dpi_back_before_it_admits_input(tmp_path, monkeypatch):
+def test_a_session_puts_the_saved_settings_back_before_it_admits_input(tmp_path, monkeypatch):
     async def check():
         daemon = Daemon(keys_store(tmp_path))
         daemon.coordinator.available = True
@@ -285,14 +303,16 @@ def test_a_session_puts_the_saved_dpi_back_before_it_admits_input(tmp_path, monk
         mouse = fake_mouse(monkeypatch, daemon, tmp_path)
         applied = []
         monkeypatch.setattr(sessions, 'Controls', lambda *_a: SimpleNamespace(
-            set_dpi=lambda pair: applied.append(pair) or True))
+            set_dpi=lambda pair: applied.append(pair) or True,
+            restore_sensor=lambda settings: applied.append(settings) or True))
         session, writer = mouse.make()
         session.dpi_target = lambda: daemon.preferences.restore_target(V2)
+        session.sensor_target = lambda: SEPARATE
         daemon.supervisor.sessions[V2] = session
         daemon.supervisor.tasks[V2] = asyncio.create_task(session.run())
         try:
             await until_ready(daemon, session)
-            assert applied == [(1800, 1800)] and session.action_error == ''
+            assert applied == [(1800, 1800), SEPARATE] and session.action_error == ''
         finally:
             writer.close()
             session.stop_requested.set()

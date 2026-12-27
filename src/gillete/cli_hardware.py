@@ -87,10 +87,10 @@ EXTRAS_OPTIONS = (
     Option('--smart-tracking', 'smart_tracking', 'Optical sensor Smart Tracking', on_off=True),
     Option('--lift-off', 'lift_off_distance',
            'Optical sensor lift-off distance. The asymmetric pairs are for the V2. Separate distances for lift-off '
-           'and landing are for the V3 Pro, and turn Smart Tracking on', choices=tuple(LIFT_SETTING_BY_NAME)),
-    Option('--lift-off-steps', 'lift_off_steps', 'V3 Pro separate lift-off distance (2..26)', type=int,
+           'and landing turn Smart Tracking on', choices=tuple(LIFT_SETTING_BY_NAME)),
+    Option('--lift-off-steps', 'lift_off_steps', 'Separate lift-off distance (2..26)', type=int,
            choices=tuple(LIFT_STEPS)),
-    Option('--landing-steps', 'landing_steps', 'V3 Pro separate landing distance (1..25), lower than the lift-off one',
+    Option('--landing-steps', 'landing_steps', 'Separate landing distance (1..25), lower than the lift-off one',
            type=int, choices=tuple(LANDING_STEPS)),
 )
 
@@ -292,6 +292,7 @@ EXTRAS_REPORT = (
     ('lift_off_distance', 'Lift-off distance',
      lambda v, _: v['distance'] + (f" (lift-off {v['lift']}, landing {v['landing']})" if 'lift' in v else '')),
     ('outcome', 'Outcome', lambda v, _: v),
+    ('notice', 'Note', lambda v, _: v),
     ('unsupported', 'Unavailable', lambda v, _: ', '.join(sorted(v))),
 )
 
