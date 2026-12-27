@@ -238,8 +238,10 @@ class ActionDialog(QDialog):
 
     def build_device(self, action):
         targets = [('Cycle wheel mode', 'wheel_mode_cycle'), ('Cycle onboard profile', 'onboard_profile_cycle')]
-        if not self.standalone_model:
-            targets += [('Next HyperScroll preset', 'scroll_stage_up'), ('Previous HyperScroll preset', 'scroll_stage_down')]
+        # The V3's wheel has no presets to step through. Only an assignment from an older release still shows them.
+        presets = [('Next HyperScroll preset', 'scroll_stage_up'), ('Previous HyperScroll preset', 'scroll_stage_down')]
+        if not self.standalone_model and action.target in dict(presets).values():
+            targets += presets
         self.device_action = choices(targets, selected=action.target)
         self.form.addRow('Native device action', self.device_action)
         self.support_note = QLabel()

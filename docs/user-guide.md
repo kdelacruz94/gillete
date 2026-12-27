@@ -399,16 +399,22 @@ extras` command read and change:
 | --- | --- | --- |
 | Wheel mode: tactile, free spin or precision tactile (finer steps) | `--wheel-mode` | V3 |
 | Smart-Reel automatic switching and its sensitivity | `--smart-reel-auto`, `--smart-reel-level 0..4` | V3 |
-| Haptic scroll preset | `--scroll-stage` | V3 |
+| Haptic scroll preset | `--scroll-stage` | a wheel with presets; the V3's has none |
 | Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 0..4` | V3 |
-| Haptic browsing mode | `--browsing-mode` | V3 |
+| Haptic browsing mode | `--browsing-mode` | a wheel with presets; the V3's has none |
 | Smart Tracking | `--smart-tracking` | both |
-| Lift-off distance, also with separate landing and lift-off | `--lift-off` | both |
+| Lift-off distance: low, medium or high, or an asymmetric pair on the V2 | `--lift-off` | both |
+| Separate lift-off and landing distances | `--lift-off-steps 2..26`, `--landing-steps 1..25` | V3 |
 
 ```bash
 gillete extras --model v3
 gillete extras set --model v3 --wheel-mode free_spin --lift-off low
+gillete extras set --model v3 --lift-off-steps 13 --landing-steps 12
 ```
+
+With separate distances the V3 stops tracking at the lift-off distance when you raise it, and starts
+again at the landing distance when you put it down. The landing distance has to be the lower one. They
+need Smart Tracking: choosing them turns it on, and to turn it off choose low, medium or high.
 
 The button behind the V3's wheel steps through the three wheel modes when its assignment
 is **Cycle wheel mode**. Smart-Reel is not one of them but a setting of its own: it lets
@@ -416,7 +422,7 @@ a tactile wheel spin freely while you scroll fast. The higher its sensitivity, t
 the wheel lets go. Up to release 23 Gillete called precision tactile "Smart-Reel" by mistake;
 `--wheel-mode smart_reel` still selects it.
 
-A setting the mouse does not report stays greyed out and is never written. The
+A setting the mouse does not report stays greyed out or hidden and is never written. The
 V3's 2-, 6- and 12-button side plates are recognized when they are swapped; only
 the 12-button plate has a full set of assignments.
 

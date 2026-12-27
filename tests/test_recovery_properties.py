@@ -25,6 +25,7 @@ from gillete.device_controls import ButtonSetting
 from gillete.devices import Device
 from gillete.driver_mode import ModeLease, recover_leases, UNFINISHED
 from gillete.focus import ProfileCoordinator
+from gillete.hardware_extras import ExtrasDraft, ExtrasTransaction
 from gillete.journals import new_journal, scan_interrupted
 from gillete.model import Action, Layers, MODELS, Profile
 from gillete.onboard import Programmer
@@ -103,6 +104,7 @@ def scene(monkeypatch):
 
 STAGES, DPI, POLLING = (4, 0x86), (4, 0x85), (0, 0x85)
 SLEEP, LOW_POWER, WHEEL = (7, 0x83), (7, 0x81), (2, 0xB0)
+TRACKING, LIFT, STEPS = (0x0B, 0x83), (0x0B, 0x8B), (0x0B, 0x85)
 BUTTONS = (0x40, 0x41, 0x42)
 
 
@@ -159,6 +161,9 @@ def key_function(chance, page):
 
 class Family:
     """A kind of change: `change` makes it, `choose` is what the user sets before the restore, and so keeps."""
+
+    def relevant(self, state):
+        return state
 
 
 class Power(Family):
@@ -226,6 +231,40 @@ class Wheel(Family):
         return [WHEEL]
 
 
+class Sensor(Family):
+    """Smart Tracking and the lift-off distance. Turning the one off sets the other to high."""
+
+    SINGLE = {'low': b'\0\4\1\0', 'medium': b'\0\4\1\1', 'high': b'\0\4\1\2'}
+
+    def __init__(self, mouse, chance):
+        tracking, separate = chance.random() < .5, chance.random() < .5
+        self.before = {TRACKING: bytes((0, 4, tracking)), LIFT: chance.choice(list(self.SINGLE.values()))}
+        if tracking and separate:
+            self.before |= {LIFT: b'\0\4\4\0', STEPS: b'\0\4\1' + bytes((chance.randrange(10, 20), chance.randrange(9))) + bytes(5)}
+        mouse.state |= self.before
+        others = [name for name, raw in self.SINGLE.items() if raw != mouse.state[LIFT]]
+        if tracking:
+            self.draft = ExtrasDraft(smart_tracking=False, lift_off_distance=chance.choice(others) if separate else None)
+        else:
+            self.draft = ExtrasDraft(smart_tracking=True, lift_off_steps=22 if separate else None)
+        self.picks_separate = chance.random() < .3
+
+    def change(self, mouse, path):
+        ExtrasTransaction(mouse, path, mouse.serial).apply(self.draft)
+
+    def choose(self, mouse, chance):
+        if self.picks_separate:
+            mouse.state |= {TRACKING: b'\0\4\1', LIFT: b'\0\4\4\0', STEPS: b'\0\4\1' + bytes((chance.randrange(22, 26), 10)) + bytes(5)}
+            return [TRACKING, LIFT, STEPS]
+        # Neither what the change found or left there, nor high, which the mouse goes to by itself.
+        mouse.state[LIFT] = bytes((0, 4, 1, chance.randrange(3, 9)))
+        return [LIFT]
+
+    def relevant(self, state):
+        """The steps say nothing while one distance is used, and cannot be set then."""
+        return {register: raw for register, raw in state.items() if register != STEPS or state[LIFT][2] == 4}
+
+
 class Assignments(Family):
     """A profile saved on the mouse. Writing one layer of a button changes what the mouse says about both."""
 
@@ -245,7 +284,7 @@ class Assignments(Family):
         return [(button, 0), (button, 1), (button, 'flag')]
 
 
-FAMILIES = [Power, Sensitivity, Wheel, Assignments]
+FAMILIES = [Power, Sensitivity, Wheel, Sensor, Assignments]
 
 
 def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):
@@ -258,7 +297,7 @@ def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):
     original = dict(mouse.state)
     cut = Cut(trouble, at)
     done = scene.attempt(cut, work.change, mouse, path)
-    changed = mouse.state != original
+    changed = work.relevant(mouse.state) != work.relevant(original)
     listed = scan_interrupted(folder)
     assert done or listed or not changed, f'{case}: the mouse is changed, and nothing says so'
     assert not (done and listed), f'{case}: a finished change is listed as interrupted'
@@ -277,7 +316,7 @@ def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):
         if scan_interrupted(folder):
             recovery.restore(device, path)
         assert not scan_interrupted(folder), f'{case}: a restore that ended well is still listed'
-        assert mouse.state == expected, f'{case}: not what the mouse had before'
+        assert work.relevant(mouse.state) == work.relevant(expected), f'{case}: not what the mouse had before'
     path.unlink(missing_ok=True)
     return cut.steps >= at
 

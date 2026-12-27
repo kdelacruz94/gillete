@@ -11,6 +11,7 @@ class FakeHardwareIO:
         self.serial = serial
         self.mode = mode
         self.wheel_in_between = False
+        self.wheel_drops = 0  # How many changes of the wheel mode it acknowledges without doing them.
         self.mismatch_setters: set[tuple[int, int]] = set()
         self.fail_getters: set[tuple[int, int]] = set()
         self.writes: list[tuple[int, int, bytes]] = []
@@ -29,9 +30,10 @@ class FakeHardwareIO:
             (15, 0x84, 1): bytes((1, 1, 0)),
             (15, 0x84, 4): bytes((1, 4, 0)),
             (15, 0x84, 5): bytes((1, 5, 85)),            # 34% side keypad backlight
-            (15, 0x82, 1): bytes((1, 1, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
-            (15, 0x82, 4): bytes((1, 4, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
-            (15, 0x82, 5): bytes((1, 5, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            # As the V3 answers: the stored effects are those of profile 1, but the reply has a 0 there.
+            (15, 0x82, 1): bytes((0, 1, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (15, 0x82, 4): bytes((0, 4, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
+            (15, 0x82, 5): bytes((0, 5, 1, 0, 0, 1, 0x00, 0xFF, 0x00)) + bytes(71),
             (2, 0xB0): bytes((1, 0)),                    # tactile
             (2, 0x96): bytes((1, 0)),                    # scroll accel off
             (2, 0x97): bytes((1, 0)),                    # Smart-Reel auto off (variable-length reply)
@@ -42,6 +44,7 @@ class FakeHardwareIO:
             (0x15, 0x88): bytes((0,)),                   # browsing mode off
             (0x0B, 0x83): bytes((0, 4, 1)),              # Smart Tracking on
             (0x0B, 0x8B): bytes((0, 4, 1, 1)),           # Lift-off symmetric medium (mode=1, height=1)
+            (0x0B, 0x85): bytes((0, 4, 1)) + bytes(7),   # Steps of separate lift-off and landing distances
         }
 
     def device_serial(self) -> str:
@@ -96,13 +99,31 @@ class FakeHardwareIO:
             self.state[(15, 0x84, payload[1])] = payload
             return payload
         if (cat, op) == (15, 0x02):
-            padded = payload + bytes(max(0, 80 - len(payload)))
-            self.state[(15, 0x82, payload[1])] = padded
+            if payload[0] == 1:  # Written to profile 0 it shows for a while, but is not stored.
+                self.state[(15, 0x82, payload[1])] = bytes(1) + payload[1:] + bytes(max(0, 80 - len(payload)))
             return payload
+        if (cat, op) == (0x15, 0x08) and not self.state[(0x15, 0x80)][1]:
+            return payload  # A wheel without haptic stages has no browsing mode either.
+        if self.product == 0xE8 and cat == 0x0B:
+            self.sensor(op, payload)
         if (cat, op) == (2, 0x30):
+            if self.wheel_drops:
+                self.wheel_drops -= 1
+                return payload
             # As the V3 does: from precision tactile to tactile it first reports free spin.
             self.wheel_in_between = (self.state[(2, 0xB0)][1], payload[1]) == (2, 0)
+        if (cat, op) == (0x0B, 0x05):  # The reply has one byte more in front of the steps.
+            self.state[(0x0B, 0x85)] = payload[:2] + b'\1' + payload[2:] + bytes(5)
+            return payload
         if (cat, op) in setter_map:
             self.state[setter_map[(cat, op)]] = payload
             return payload
         raise ProtocolError(f'Unexpected command ({cat:#x}, {op:#x})')
+
+    def sensor(self, op, payload):
+        """What the V3 was seen to do on 2026-12-26 with Smart Tracking and the lift-off distance."""
+        separate = self.state[(0x0B, 0x83)][2] and self.state[(0x0B, 0x8B)][2] == 4
+        if op == 0x03 and not payload[2]:
+            self.state[(0x0B, 0x8B)] = bytes((0, 4, 1, 2))
+        if op == 0x0B and payload[2] == 2 or op == 0x05 and not separate:
+            raise DeviceStatusError(3)

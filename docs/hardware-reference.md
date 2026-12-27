@@ -38,6 +38,10 @@ own checks. The guides themselves are not stored in the repository.
     rejected 5 (twice, in tactile and in free spin). Synapse starts at 2. **Scroll acceleration**
     has the same levels: on 2026-12-26 the mouse took 0 and rejected 5. By hand, Smart-Reel
     went into free spin more easily at level 4 than at level 1;
+  - for up to 0.2 s after a change of the wheel mode, the mouse confirms the next change without
+    making it (2026-12-26, longest after switching to free spin);
+  - the wheel has **no haptic presets**: the stage registers (`15:80`, `15:87`) are empty, and the
+    browsing mode (`15:08`) is confirmed but not kept;
   - **AI Prompt Master button** (Gillete `top_rear`; its stored action is Disabled, and
     Razer's function needs Synapse).
 - **Right flank:** lockable **ring finger button** (Gillete `ring_finger`), which is Razer's
@@ -49,6 +53,14 @@ own checks. The guides themselves are not stored in the repository.
     with a **profile indicator** (Active white, 1 red, 2 green, 3 blue, 4 cyan);
   - ring finger toggle;
   - cover puck (interchangeable with Razer's charging puck).
+- **Lift-off distance** (measured 2026-12-26): low, medium or high (`0B:0B` mode 1), or separate
+  lift-off and landing distances (mode 4, then both steps minus one with `0B:05`). The V3 rejects the
+  V2's asymmetric pairs (mode 2). `0B:05` is rejected without Smart Tracking or in another mode. Reading it
+  back (`0B:85`) puts the height of the single distance in front of the two steps. Turning **Smart
+  Tracking** off sets the distance to high. Synapse offers 2 to 26 and 1 to 25, starts at 13 and 12, and
+  always turns Smart Tracking on. The mouse itself does not check that landing is the lower one.
+- **Lighting effects:** profile 1 is the stored effect. The V3 answers a read of it with a 0 in place of
+  the 1. An effect written to profile 0 is not stored.
 - **Side plates (interchangeable):** 12-button (installed), 6-button, 2-button. Gillete
   supports the 12-button plate. A swap is detected over the receiver; the 2-button plate's
   buttons act as Side 1 and Side 2, and presses on an unknown plate end the session with

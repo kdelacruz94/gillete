@@ -1,8 +1,8 @@
 """Hardware HyperScroll Pro and optical sensor calibration card on Performance."""
 
-from .gui_a_parts import labelled
+from .gui_a_parts import labelled, text
 from .gui_a_settings_card import Field, SettingsCard, SettingSpin, check, combo, inside, reported, row
-from .hardware_extras import SCROLL_LEVELS
+from .hardware_extras import DEFAULT_LANDING, DEFAULT_LIFT, LANDING_STEPS, LIFT_STEPS, SCROLL_LEVELS
 from .model import MODELS
 
 WHEEL_MODE_ITEMS = (
@@ -22,10 +22,22 @@ LIFT_OFF_ITEMS = (
     ('Low (1 mm)', 'low'),
     ('Medium (2 mm)', 'medium'),
     ('High (3 mm)', 'high'),
+)
+V2_LIFT_OFF_ITEMS = (
+    *LIFT_OFF_ITEMS,
     ('Asymmetric (land 1 / lift 2)', 'asymmetric_1_2'),
     ('Asymmetric (land 1 / lift 3)', 'asymmetric_1_3'),
     ('Asymmetric (land 2 / lift 3)', 'asymmetric_2_3'),
 )
+V3_LIFT_OFF_ITEMS = (*LIFT_OFF_ITEMS, ('Separate lift-off and landing', 'separate'))
+
+
+def separate_step(name, start):
+    """Read one of the separate distances. While the mouse uses a single one, it is the one to start with."""
+    def read(view):
+        lift = view.get('lift_off_distance')
+        return (lift.get(name) if lift.get('distance') == 'separate' else start) if isinstance(lift, dict) else None
+    return read
 
 
 def level_box():
@@ -61,16 +73,50 @@ class HardwareExtrasCard(SettingsCard):
         sensor = row()
         self.smart_tracking = check('Smart Tracking', 'Optical sensor Smart Tracking')
         sensor.addWidget(self.smart_tracking)
-        self.lift_off = combo(LIFT_OFF_ITEMS)
+        self.lift_off = combo(V3_LIFT_OFF_ITEMS if self.is_v3 else V2_LIFT_OFF_ITEMS)
         labelled(sensor, 'Lift-off distance', self.lift_off, 'Optical sensor lift-off distance')
         sensor.addStretch(1)
         controls.addLayout(sensor)
+        if self.is_v3:
+            self.build_separate(controls)
         self.fields += [
             Field('smart_tracking', self.smart_tracking, reported('smart_tracking', bool),
                   lambda on: f"Smart Tracking {'on' if on else 'off'}"),
             Field('lift_off_distance', self.lift_off, inside('lift_off_distance', 'distance'),
-                  lambda distance: f'lift-off {distance}'.replace('_', ' ')),
+                  lambda distance: '' if distance == 'separate' else f'lift-off {distance}'.replace('_', ' ')),
         ]
+
+    def build_separate(self, controls):
+        steps = row()
+        self.lift_steps = SettingSpin(LIFT_STEPS[0], LIFT_STEPS[-1])
+        labelled(steps, 'Lift-off at', self.lift_steps, 'V3 separate lift-off distance')
+        self.landing_steps = SettingSpin(LANDING_STEPS[0], LANDING_STEPS[-1])
+        labelled(steps, 'Landing at', self.landing_steps, 'V3 separate landing distance')
+        steps.addWidget(text('Landing has to be the lower one. Separate distances turn Smart Tracking on.',
+                             muted=True, small=True))
+        steps.addStretch(1)
+        controls.addLayout(steps)
+        self.lift_off.currentIndexChanged.connect(lambda _index: self.set_enabled(self.job is None))
+        self.fields += [
+            Field('lift_off_steps', self.lift_steps, separate_step('lift', DEFAULT_LIFT)),
+            Field('landing_steps', self.landing_steps, separate_step('landing', DEFAULT_LANDING)),
+        ]
+
+    def edited(self):
+        edits = super().edited()
+        if self.is_v3 and self.lift_off.currentData() != 'separate':
+            edits = {name: value for name, value in edits.items() if name not in ('lift_off_steps', 'landing_steps')}
+        return edits
+
+    def set_enabled(self, enabled):
+        super().set_enabled(enabled)
+        if self.is_v3 and self.lift_off.currentData() != 'separate':
+            self.lift_steps.setEnabled(False)
+            self.landing_steps.setEnabled(False)
+
+    def extra_notes(self, view):
+        lift = view.get('lift_off_distance')
+        return [f"lift-off {lift['lift']}, landing {lift['landing']}"] if isinstance(lift, dict) and 'lift' in lift else []
 
     def build_scroll(self, controls):
         wheel = row()
@@ -105,5 +151,5 @@ class HardwareExtrasCard(SettingsCard):
             Field('scroll_acceleration', self.scroll_accel, reported('scroll_acceleration', bool),
                   lambda on: 'scroll accel on' if on else ''),
             Field('scroll_accel_level', self.scroll_accel_level, reported('scroll_accel_level', int)),
-            Field('scroll_browsing_mode', self.browsing_mode, reported('scroll_browsing_mode', bool)),
+            Field('scroll_browsing_mode', self.browsing_mode, reported('scroll_browsing_mode', bool), label=self.browsing_mode),
         ]
