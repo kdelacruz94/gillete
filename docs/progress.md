@@ -24,10 +24,12 @@ are not updated. For what is true now, read the [README](../README.md), the
 - **Seen on the real V3 with release 22 (2026-12-23):** its receiver dropped off USB
   and came back within a second, the service was refused access to the new node
   ("Permission denied") and gave the mouse up until it was enabled by hand. Since release
-  23 it waits for the access; a replug of the real receiver has not been tried with it.
+  23 it waits for the access.
 - **Seen on both real mice since release 23 (2026-12-26):** they came back in place after a sleep, the V2
   36 times and the V3 43 times in the service's log.
-- **Still open on hardware:** a replug of each receiver; a computer suspend with both mice taken over; the
+- **Replug on the real mice with release 26 (2026-12-26):** both worked again by themselves about 5 s after
+  their receiver was back. The V3 was in use before; the V2 had been asleep and not taken over yet.
+- **Still open on hardware:** a computer suspend with both mice taken over; the
   V2's DPI coming back after a power cycle; repeating the wired V3 retention test;
   live acceptance of managed macro cleanup.
 - **Not built:** Bluetooth, onboard saving on the V3's cable, the 6-button plate,
