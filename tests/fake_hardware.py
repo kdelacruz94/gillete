@@ -10,6 +10,7 @@ class FakeHardwareIO:
         self.product = product
         self.serial = serial
         self.mode = mode
+        self.wheel_in_between = False
         self.mismatch_setters: set[tuple[int, int]] = set()
         self.fail_getters: set[tuple[int, int]] = set()
         self.writes: list[tuple[int, int, bytes]] = []
@@ -61,6 +62,9 @@ class FakeHardwareIO:
             return self.state[(15, 0x84, payload[1])]
         if (cat, op) == (15, 0x82):
             return self.state[(15, 0x82, payload[1])]
+        if (cat, op) == (2, 0xB0) and self.wheel_in_between:
+            self.wheel_in_between = False
+            return bytes((1, 1))
         if (cat, op) in self.state:
             return self.state[(cat, op)]
         # Setters
@@ -95,6 +99,9 @@ class FakeHardwareIO:
             padded = payload + bytes(max(0, 80 - len(payload)))
             self.state[(15, 0x82, payload[1])] = padded
             return payload
+        if (cat, op) == (2, 0x30):
+            # As the V3 does: from precision tactile to tactile it first reports free spin.
+            self.wheel_in_between = (self.state[(2, 0xB0)][1], payload[1]) == (2, 0)
         if (cat, op) in setter_map:
             self.state[setter_map[(cat, op)]] = payload
             return payload

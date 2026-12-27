@@ -31,7 +31,9 @@ own checks. The guides themselves are not stored in the repository.
   tilt left/right).
 - **Behind the wheel:**
   - **scroll mode button** (Gillete `top_front`; stored action "Cycle wheel mode"), which
-    cycles Tactile → Free-spinning → Precision Tactile;
+    cycles Tactile → Free-spinning → Precision Tactile. On the way from Precision Tactile to
+    Tactile the mouse reports Free-spinning for its first 40 to 80 ms (measured 2026-12-26, with
+    Smart-Reel on and off), so a readback right after the write can be wrong;
   - **Smart-Reel** has the levels 0 to 4. On 2026-12-25 the owner's mouse took 0, 1 and 4 and
     rejected 5 (twice, in tactile and in free spin). Synapse starts at 2. **Scroll acceleration**
     has the same levels: on 2026-12-26 the mouse took 0 and rejected 5. By hand, Smart-Reel

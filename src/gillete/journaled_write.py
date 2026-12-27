@@ -23,6 +23,7 @@ the restore can be cut off as well. Restoring any other journal is an undo someb
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 from .durable import durable_json, journal_lock, read_journal
@@ -31,6 +32,10 @@ from .protocol import Command, ProtocolError, RecoveryRequired, WriteInterrupted
 
 
 NORMAL_MODE, DRIVER_MODE = 0, 3
+
+# From precision tactile to tactile the V3 reports free spin for its first 40 to 80 ms.
+# A wheel mode that is not there yet is read again for this long before it counts as a mismatch.
+SETTLE_SECONDS = .5
 
 
 class ModeChanged(ProtocolError):
@@ -140,8 +145,11 @@ class JournaledWrite:
                 self.io._exchange(Command(category, setter, self.wire(name, values[name])))
         # Check the entire group after the last write, not only the ACK or each
         # immediate response. A later command may alter an earlier one.
-        if not self.matches(self.read(values), values):
-            raise ProtocolError(f'{self.label} readback mismatch')
+        deadline = monotonic() + (SETTLE_SECONDS if 'wheel_mode' in values else 0)
+        while not self.matches(self.read(values), values):
+            if monotonic() >= deadline:
+                raise ProtocolError(f'{self.label} readback mismatch')
+            sleep(.02)
 
     def record(self, document: dict, status: str):
         document['status'] = status
