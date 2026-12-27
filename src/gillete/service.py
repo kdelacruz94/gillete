@@ -148,6 +148,7 @@ class Daemon:
         session = factory(device, self.coordinator, journal_directory(), self.request_pin,
                           trace_controls=self.trace_controls, seat_active=lambda: self.seat.active)
         session.dpi_target = lambda: preferences.restore_target(model)
+        session.sensor_target = lambda: preferences.sensor_target(model)
         session.polling_target = lambda profile: preferences.polling_target(model, profile)
         session.sensitivity_target = lambda profile: preferences.sensitivity_target(model, profile)
         session.external_shifted = lambda: self.other_mouse_shifted(model)

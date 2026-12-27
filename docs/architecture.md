@@ -255,3 +255,7 @@ one. What several of them use is in `tests/`:
 
 `test_random_sequences.py` runs the whole service with both mice through random events. Its number picks
 the order; give it more numbers after a change to sessions, waking or shutting down.
+
+`test_recovery_properties.py` cuts off a change of the mouse, a lease and a save of the profiles at every step
+they have, and checks that what comes next finishes it. A new kind of change gets a `Family` there. Its controls
+break one rule of the code each and expect the check to fail.

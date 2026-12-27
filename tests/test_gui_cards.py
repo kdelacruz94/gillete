@@ -22,7 +22,7 @@ from gillete.gui_recording import RecordingDialog
 from gillete.gui_rule_preview import RulePreviewDialog
 from gillete.gui_settings import SettingsDialog
 from gillete.gui_standalone import StandaloneDialog
-from gillete.hardware_extras import ExtrasDraft
+from gillete.hardware_extras import ExtrasDraft, decode_wheel_button_modes
 from gillete.macro_library import library_path
 from gillete.model import MODELS, Action, sequence
 from gillete.power_controls import PowerDraft
@@ -148,13 +148,58 @@ def test_a_v3_on_its_cable_is_shown_but_never_written(window, monkeypatch, name)
     assert asked == []
 
 
+@pytest.mark.parametrize('model, product', [(V2, 0xB4), (V3, 0xE8)])
+def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monkeypatch, model, product):
+    card = window.mice[model].extras_card
+    separate = {'product': product, 'smart_tracking': True, 'lift_off_distance': {'distance': 'separate', 'lift': 20, 'landing': 5}}
+    asked = service(monkeypatch, lambda *_: separate)
+    card.show_view({'product': product, 'smart_tracking': False, 'lift_off_distance': {'distance': 'medium'}})
+    steps = card.lift_steps, card.landing_steps
+    assert not any(box.isEnabled() for box in steps)
+    card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
+    assert all(box.isEnabled() for box in steps) and card.changes() == {'lift_off_distance': 'separate'}
+    card.lift_steps.setValue(20)
+    card.lift_off.setCurrentIndex(card.lift_off.findData('low'))
+    assert card.changes() == {'lift_off_distance': 'low'}
+    card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
+    card.apply_button.click()
+    assert wait_for(lambda: card.job is None)
+    assert asked == [('extras-apply', model, {'lift_off_distance': 'separate', 'lift_off_steps': 20})]
+    assert card.summary.text() == 'Now: Smart Tracking on · lift-off 20, landing 5' and not card.edited()
+    assert [box.value() for box in steps] == [20, 5]
+    assert (card.lift_off.findData('asymmetric_1_2') >= 0) is (model == V2)
+
+
+def test_what_the_mouse_did_not_do_is_said_after_a_change(window, monkeypatch):
+    card = window.mice[V2].extras_card
+    still_on = {'product': 0xB4, 'smart_tracking': True, 'lift_off_distance': {'distance': 'medium'}}
+    service(monkeypatch, lambda *_: still_on | {'notice': 'Still on.'})
+    card.show_view(still_on)
+    card.smart_tracking.setChecked(False)
+    card.apply_button.click()
+    assert wait_for(lambda: card.job is None)
+    assert card.message.text() == 'Still on.' and card.smart_tracking.isChecked() and not card.unsaved()
+
+
+def test_every_set_of_wheel_modes_can_be_chosen(window):
+    card = window.mice[V3].extras_card
+    offered = {card.wheel_button_modes.itemData(index) for index in range(card.wheel_button_modes.count())}
+    assert offered == {decode_wheel_button_modes(bytes((1, modes))) for modes in range(1, 8)}
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile', 'wheel_button_modes': 'tactile,precision_tactile'})
+    assert card.summary.text() == 'Now: wheel tactile · wheel button tactile and precision tactile'
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile', 'wheel_button_modes': 'tactile,free_spin,precision_tactile'})
+    assert card.summary.text() == 'Now: wheel tactile'
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile'})
+    assert not card.wheel_button_modes.isVisibleTo(card.frame)
+
+
 def test_a_value_the_card_cannot_represent_is_left_alone(window):
     card = window.mice[V3].extras_card
     card.show_view({'product': 0xE8, 'wheel_mode': 'new_mode', 'smart_reel_level': 9, 'smart_tracking': 1,
                     'scroll_stage': {'name': 'unknown'}, 'lift_off_distance': {'distance': 'low'}})
-    assert card.baseline == {'lift_off_distance': 'low'}
+    assert card.baseline == {'lift_off_distance': 'low', 'lift_off_steps': 13, 'landing_steps': 12}
     assert not card.wheel_mode.isEnabled() and card.lift_off.isEnabled()
-    assert not card.scroll_stage.isVisibleTo(card.frame) and not card.scroll_stage_label.isVisibleTo(card.frame)
+    assert not any(widget.isVisibleTo(card.frame) for widget in (card.scroll_stage, card.scroll_stage_label, card.browsing_mode))
     card.smart_reel_level.setValue(2)
     assert card.changes() == {}
     card.show_view({'product': 0xE8})

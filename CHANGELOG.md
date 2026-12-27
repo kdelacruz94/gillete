@@ -3,6 +3,62 @@
 Releases are numbered by the Arch package release: `gillete --version` prints
 `0.1.0-23 (<commit>)` for release 23. Newest first.
 
+## Unreleased
+
+### Added
+
+- **Choose which modes the V3's wheel button uses**, for example only tactile and precision
+  tactile: **Wheel button uses** on Performance, or `gillete extras set --model v3
+  --wheel-button-modes tactile,precision_tactile`. The mouse keeps the choice. It does not
+  switch to a mode that the button skips, so the tray and the editor cannot choose it either.
+- **Separate lift-off and landing distances on the V2**, as Synapse has them: a lift-off distance of
+  2 to 26 and a lower landing distance of 1 to 25. They need Smart Tracking,
+  so choosing them turns it on.
+
+### Fixed
+
+- **Saved DPI and per-profile polling rates could be lost.** When `devices.json` could
+  not be read at the start of the service, for example because it was still being
+  written, the next DPI change replaced it with the defaults. The file is now read again
+  as soon as it is complete, and what was changed meanwhile is added to it.
+- **Changing only the polling rate** replaced the saved DPI with the one the mouse had at that
+  moment. Only a DPI or stages that somebody chose are saved now.
+- **A DPI chosen after an interrupted change** was lost when restoring that change was
+  interrupted as well, at the moment between its two writes.
+- **Mice left alone after a sleep.** When the system's login service (logind) was
+  restarted while the computer slept, Gillete kept waiting for the end of that sleep
+  until the next one. It now asks the new logind.
+- **The V3's third wheel mode had the wrong name.** The tray, the editor and `gillete extras`
+  called precision tactile "Smart-Reel", which is a separate setting. What is written to the
+  mouse is the same, and `--wheel-mode smart_reel` still works.
+- **The Smart-Reel level is called Sensitivity** in the editor, no longer Threshold: a higher
+  level spins free more easily, not less.
+- **The V3's Smart-Reel and scroll acceleration levels are 0 to 4.** Gillete offered 1 to 5: the
+  mouse rejected the 5, and the 0 could not be chosen.
+- **The V3's wheel button could end Gillete's control of the mouse.** On the way from precision
+  tactile to tactile the mouse reports free spin for a moment. Gillete took that for a failed
+  change, and undoing it failed for the same reason. It now waits up to half a second for the
+  wheel mode to settle, also when the mode is chosen in the tray, the editor or `gillete extras`.
+- **A second change of the V3's wheel mode right after the first could get lost.** For up to
+  0.2 seconds the mouse confirms the next change without making it. Gillete sends it again now.
+- **The V3's lighting effects could not be set.** Gillete wrote them to the place for temporary
+  effects, saw that nothing was stored, and undid the change. They are stored on the mouse now.
+- **Separate lift-off and landing distances on the V3.** The three asymmetric choices are the
+  V2's; the V3 rejects them. It now has what Synapse offers: a lift-off distance of 2 to 26 and a
+  lower landing distance of 1 to 25. They need Smart Tracking, so choosing them turns it on.
+- **Turning the V3's Smart Tracking off** also set the lift-off distance to High, because the
+  mouse does that by itself. Your distance is put back now.
+- **Smart Tracking could not be turned off on the V2**, and Gillete showed an error. The mouse confirms
+  the command and stays as it is until you switch it off and on. Gillete says so now, and leaves
+  Smart Tracking off after that. A change that turned it on and then failed can be undone again, too.
+- **Smart Tracking was off after you switched the mouse off and on**, on both mice, and the separate
+  lift-off and landing distances need it. The service now sets what you chose in Gillete again when
+  the mouse is back. If you turned Smart Tracking on with an earlier release, choose it once more.
+- **HyperShift went off while you held its button** when another window got the focus. A button that
+  switches workspaces on that layer worked once per hold. HyperShift stays on now until you let go.
+- **Settings the V3's wheel does not have** are no longer offered: the browsing mode, which the
+  mouse confirmed but never kept, and buttons for the next or previous HyperScroll preset.
+
 ## Release 23 (2026-12-23)
 
 Nothing here had been tried on the real mice when it was packaged. The changes to

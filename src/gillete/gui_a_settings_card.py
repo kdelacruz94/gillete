@@ -283,6 +283,7 @@ class SettingsCard:
                                  f'“{self.read_label}” discards it.')
         elif self.discarded:
             self.message.setText('Your changes that were not applied are gone: this is what the mouse has.')
+        self.message.setText(' '.join(filter(None, (view.get('notice'), self.message.text()))))
         self.discarded = False
         announce(self.frame, ' '.join(filter(None, (self.summary.text(), self.message.text()))))
 

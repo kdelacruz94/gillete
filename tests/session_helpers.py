@@ -52,11 +52,19 @@ class FakeSession:
 
 
 class FakeSleepMonitor:
-    """Hands the queued logind events to the service; `delays` are the sleep locks it took."""
+    """Hands the queued logind events to the service; `delays` are the sleep locks it took.
+
+    `preparing` is what a logind that was restarted answers when it is asked whether a sleep is under way.
+    """
 
     def __init__(self):
         self.queue: asyncio.Queue = asyncio.Queue()
         self.closed, self.delays = False, []
+        self.preparing, self.asked = False, []
+
+    def preparing_for_sleep(self, owner):
+        self.asked.append(owner)
+        return self.preparing
 
     async def events(self):
         while True:

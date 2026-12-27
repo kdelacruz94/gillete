@@ -107,7 +107,8 @@ You can edit `profiles.json` in a text editor, or restore a copy of it, while th
 service and the window are open: the service loads it if it is valid, and the window
 takes it for a change made elsewhere. `revision` can stay as it is. Stop the service
 before you change `devices.json`: it reads that file once, when it starts, and writes
-its own copy over it later.
+its own copy over it later. If the file is missing or damaged at that moment, the service
+reads it as soon as it is complete, and never replaces one it cannot read.
 
 ## Profiles and program rules
 
@@ -396,20 +397,39 @@ extras` command read and change:
 
 | Setting | Command line | Mice |
 | --- | --- | --- |
-| Wheel mode: tactile, free spin or Smart-Reel | `--wheel-mode` | V3 |
-| Smart-Reel automatic switching and its threshold | `--smart-reel-auto`, `--smart-reel-level 1..5` | V3 |
-| Haptic scroll preset | `--scroll-stage` | V3 |
-| Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 1..5` | V3 |
-| Haptic browsing mode | `--browsing-mode` | V3 |
+| Wheel mode: tactile, free spin or precision tactile (finer steps) | `--wheel-mode` | V3 |
+| Which of these modes the button behind the wheel uses | `--wheel-button-modes`, names with commas between them | V3 |
+| Smart-Reel automatic switching and its sensitivity | `--smart-reel-auto`, `--smart-reel-level 0..4` | V3 |
+| Haptic scroll preset | `--scroll-stage` | a wheel with presets; the V3's has none |
+| Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 0..4` | V3 |
+| Haptic browsing mode | `--browsing-mode` | a wheel with presets; the V3's has none |
 | Smart Tracking | `--smart-tracking` | both |
-| Lift-off distance, also with separate landing and lift-off | `--lift-off` | both |
+| Lift-off distance: low, medium or high, or an asymmetric pair on the V2 | `--lift-off` | both |
+| Separate lift-off and landing distances | `--lift-off-steps 2..26`, `--landing-steps 1..25` | both |
 
 ```bash
 gillete extras --model v3
 gillete extras set --model v3 --wheel-mode free_spin --lift-off low
+gillete extras set --model v3 --lift-off-steps 13 --landing-steps 12
 ```
 
-A setting the mouse does not report stays greyed out and is never written. The
+With separate distances the mouse stops tracking at the lift-off distance when you raise it, and starts
+again at the landing distance when you put it down. The landing distance has to be the lower one. They
+need Smart Tracking: choosing them turns it on, and to turn it off choose low, medium or high.
+
+Both mice turn Smart Tracking off when you switch them off. The service turns it on again when the mouse
+is back, together with the separate distances, if that is what you chose in Gillete. On the V2 this is also
+the only way to turn it off: turn it off in Gillete first, then switch the mouse off and on.
+
+The button behind the V3's wheel steps through the three wheel modes when its assignment
+is **Cycle wheel mode**. To skip one, choose the others under **Wheel button uses**. The mouse then
+does not switch to that mode at all, so to use it again, add it there first.
+
+Smart-Reel is not a wheel mode but a setting of its own: it lets a tactile wheel spin freely while you
+scroll fast. The higher its sensitivity, the more easily the wheel lets go. Up to release 23 Gillete
+called precision tactile "Smart-Reel" by mistake; `--wheel-mode smart_reel` still selects it.
+
+A setting the mouse does not report stays greyed out or hidden and is never written. The
 V3's 2-, 6- and 12-button side plates are recognized when they are swapped; only
 the 12-button plate has a full set of assignments.
 
@@ -471,7 +491,8 @@ service does not answer, nothing is changed.
   the mouse.
 - When another window gets the focus, macros and turbo stop and a HyperShift layer that
   was toggled on goes off, also when both windows use the same profile. Dragging with an
-  unchanged button goes on. Until the new window is known, the
+  unchanged button goes on, and so does HyperShift while you hold its button, unless the new
+  profile uses that button for something else. Until the new window is known, the
   pointer moves and releases pass, but a button pressed in between does nothing
   until it is pressed again.
 - A window that only changes its title keeps macros running when the profile stays

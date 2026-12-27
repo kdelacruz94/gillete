@@ -124,6 +124,7 @@ class DeviceSession(SessionOutcome):
         self.verified_macros: set[int] = set()
         self.keymap_wake = asyncio.Event()  # Its own: a notice both mice shared would be taken by one.
         self.dpi_target: Any = None
+        self.sensor_target: Any = None
         self.polling_target: Any = None
         self.sensitivity_target: Any = None
         self.external_shifted: Any = None
@@ -271,6 +272,7 @@ class DeviceSession(SessionOutcome):
         self.go_on()
         self.controls = Controls(self.io, self.snapshot, self.state)
         await self.restore_dpi()
+        await self.restore_sensor()
 
     async def confirm_stop(self):
         if self.coordinator.confirm_emergency is not None:
@@ -490,9 +492,7 @@ class DeviceSession(SessionOutcome):
         """Put back the DPI Gillete last set (see the daemon's device preferences).
 
         While no session owns the mouse, its own DPI buttons change the DPI
-        stored on it. A failed write that was rolled back is reported and the
-        session carries on; a mouse that goes away ends it, and the next one tries
-        again. A mouse that answers but has the wrong DPI is given up.
+        stored on it.
         """
         if self.dpi_target is None or self.dpi_target() is None or self.device.product_id == 0xE7:
             return  # On the cable the DPI cannot be written yet.
@@ -500,17 +500,34 @@ class DeviceSession(SessionOutcome):
         def put_back():
             # Asked for only now: a DPI chosen while this waited for its turn is the one to keep.
             target = self.dpi_target()
-            return target if target is not None and by_itself(self.controls.set_dpi, target) else None
+            return f'{target[0]} x {target[1]}' if target is not None and by_itself(self.controls.set_dpi, target) else ''
+        await self.restore_saved('DPI', put_back)
 
+    async def restore_sensor(self):
+        """Make the sensor settings again after the mouse was switched off."""
+        if self.sensor_target is None or not self.sensor_target() or self.device.product_id == 0xE7:
+            return  # On the cable they cannot be written yet.
+
+        def put_back():
+            target = self.sensor_target()  # As above.
+            return str(target) if target and by_itself(self.controls.restore_sensor, target) else ''
+        await self.restore_saved('sensor settings', put_back)
+
+    async def restore_saved(self, what, put_back):
+        """Run one of the two above; `put_back` returns what it had to set, if anything.
+
+        A failed write that was rolled back is reported and the session carries on;
+        a mouse that goes away ends it, and the next one tries again. A mouse that
+        answers but has the wrong value is given up.
+        """
         try:
-            restored = await self.hardware_call(put_back)
-            if restored is not None:
-                logger.info('%s: DPI set back to %d x %d', self.device.model, *restored)
+            if restored := await self.hardware_call(put_back):
+                logger.info('%s: %s set back to %s', self.device.model, what, restored)
         except Exception as error:
             if ends_session(error):
                 raise
-            self.action_error = 'Could not put the saved DPI back: ' + describe(error)
-            logger.warning('%s: could not put the saved DPI back: %s', self.device.model, error)
+            self.action_error = f'Could not put the saved {what} back: ' + describe(error)
+            logger.warning('%s: could not put the saved %s back: %s', self.device.model, what, error)
 
     async def watch_keymap(self):
         try:
