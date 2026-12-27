@@ -202,7 +202,9 @@ class Engine:
         """Cancel generated actions; a held trigger must be released before reuse.
 
         preserve_pointer=False (Stop all, suspend, disconnect) also sweeps
-        every owner left in the ledger. A key-up that cannot be written is
+        every owner left in the ledger. Otherwise only the window or the profile
+        changed, and a held HyperShift stays: it sends nothing by itself, and one
+        hold can then switch several windows. A key-up that cannot be written is
         kept owned and reported after the cancellation boundary is published.
         """
         failed, cause = [], None
@@ -212,7 +214,8 @@ class Engine:
             failed.extend(error.codes)
             cause = error.cause
         for control, press in list(self.pressed.items()):
-            if press.action.kind != "passthrough" and not (preserve_pointer and press.preserve_pointer):
+            stays = preserve_pointer and (press.preserve_pointer or control in self.shift_holders)
+            if press.action.kind != "passthrough" and not stays:
                 self.disarmed.add(control)
                 self.pressed.pop(control)
                 try:
@@ -226,7 +229,7 @@ class Engine:
             except ReleaseFailed as error:
                 failed.extend(error.codes)
                 cause = cause or error.cause
-        if self.shift_holders:
+        if self.shift_holders and not preserve_pointer:
             self.shift_holders.clear()
             if self.on_hold_changed:
                 self.on_hold_changed()
@@ -247,6 +250,10 @@ class Engine:
     async def change_profile(self, profile: Profile):
         await self.cancel()
         self.profile = profile
+        for control in list(self.shift_holders):
+            if resolve_action(profile, self.model, control, False, self.stored) != self.pressed[control].action:
+                await self.release(control)  # Not HyperShift in this profile.
+                self.disarmed.add(control)
         if self.on_profile_changed is not None:
             self.on_profile_changed(profile.id)
 

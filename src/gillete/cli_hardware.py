@@ -13,12 +13,13 @@ import json
 from typing import Any
 
 from . import control_client
+from .hardware_extras import (LANDING_STEPS, LIFT_SETTING_BY_NAME, LIFT_STEPS, SCROLL_LEVELS, WHEEL_MODE_ALIASES,
+                              WHEEL_MODES)
 from .mapping_view import MODEL_NAMES
 from .model import MODELS
 from .profile_transfer import visible
 
 SHORT_NAMES = dict(zip(('v2', 'v3'), MODELS, strict=True))
-LEVELS = (1, 2, 3, 4, 5)
 
 
 def add_model(parser, *, required=False, help=None):
@@ -69,17 +70,28 @@ POWER_OPTIONS = (
     Option('--color', 'chroma_color', 'V3 Pro Chroma effect hex color (#RRGGBB)'),
 )
 EXTRAS_OPTIONS = (
-    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', choices=('tactile', 'free_spin', 'smart_reel')),
+    # argparse converts before it checks the choices, so the old name works without being offered.
+    Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', type=lambda name: WHEEL_MODE_ALIASES.get(name, name),
+           choices=tuple(WHEEL_MODES.values())),
+    Option('--wheel-button-modes', 'wheel_button_modes', 'V3 Pro wheel modes that the button behind the wheel steps through, '
+           f'with commas between them (all: {",".join(WHEEL_MODES.values())}). The others cannot be chosen at all'),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
-    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel threshold level (1..5)', type=int, choices=LEVELS),
+    Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel sensitivity (0..4); higher spins free more easily', type=int,
+           choices=tuple(SCROLL_LEVELS)),
     Option('--scroll-stage', 'scroll_stage', 'V3 Pro HyperScroll haptic preset',
            choices=('standard', 'distinct', 'ultra_fine', 'adaptive', 'smooth_scroll', 'custom')),
     Option('--scroll-accel', 'scroll_acceleration', 'V3 Pro scroll acceleration', on_off=True),
-    Option('--scroll-accel-level', 'scroll_accel_level', 'V3 Pro scroll acceleration level (1..5)', type=int, choices=LEVELS),
+    Option('--scroll-accel-level', 'scroll_accel_level', 'V3 Pro scroll acceleration level (0..4)', type=int,
+           choices=tuple(SCROLL_LEVELS)),
     Option('--browsing-mode', 'scroll_browsing_mode', 'V3 Pro haptic browsing mode', on_off=True),
     Option('--smart-tracking', 'smart_tracking', 'Optical sensor Smart Tracking', on_off=True),
-    Option('--lift-off', 'lift_off_distance', 'Optical sensor lift-off / asymmetric cut-off distance',
-           choices=('low', 'medium', 'high', 'asymmetric_1_2', 'asymmetric_1_3', 'asymmetric_2_3')),
+    Option('--lift-off', 'lift_off_distance',
+           'Optical sensor lift-off distance. The asymmetric pairs are for the V2. Separate distances for lift-off '
+           'and landing turn Smart Tracking on', choices=tuple(LIFT_SETTING_BY_NAME)),
+    Option('--lift-off-steps', 'lift_off_steps', 'Separate lift-off distance (2..26)', type=int,
+           choices=tuple(LIFT_STEPS)),
+    Option('--landing-steps', 'landing_steps', 'Separate landing distance (1..25), lower than the lift-off one',
+           type=int, choices=tuple(LANDING_STEPS)),
 )
 
 
@@ -268,6 +280,7 @@ POWER_REPORT = (
 )
 EXTRAS_REPORT = (
     ('wheel_mode', 'Wheel mode', lambda v, _: v),
+    ('wheel_button_modes', 'Wheel button', lambda v, _: v.replace(',', ', ')),
     ('smart_reel_auto', 'Smart-Reel auto', lambda v, info: with_level(v, info, 'smart_reel_level')),
     ('smart_reel_level', 'Smart-Reel level', lambda v, info: None if 'smart_reel_auto' in info else v),
     ('scroll_stage', 'HyperScroll preset', lambda v, _: f"{v['name']} (stage {v['stage']})"),
@@ -276,8 +289,10 @@ EXTRAS_REPORT = (
     ('scroll_accel_level', 'Scroll accel level', lambda v, info: None if 'scroll_acceleration' in info else v),
     ('scroll_browsing_mode', 'Browsing mode', lambda v, _: on_off(v)),
     ('smart_tracking', 'Smart Tracking', lambda v, _: on_off(v)),
-    ('lift_off_distance', 'Lift-off distance', lambda v, _: v['distance']),
+    ('lift_off_distance', 'Lift-off distance',
+     lambda v, _: v['distance'] + (f" (lift-off {v['lift']}, landing {v['landing']})" if 'lift' in v else '')),
     ('outcome', 'Outcome', lambda v, _: v),
+    ('notice', 'Note', lambda v, _: v),
     ('unsupported', 'Unavailable', lambda v, _: ', '.join(sorted(v))),
 )
 

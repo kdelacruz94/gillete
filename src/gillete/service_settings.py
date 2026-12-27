@@ -7,7 +7,7 @@ import logging
 
 from .device_prefs import DevicePreferences
 from .durable import durable_json
-from .hardware_extras import ExtrasDraft
+from .hardware_extras import ExtrasDraft, sensor_to_restore, TRACKING_STAYS
 from .mapping_view import MODEL_NAMES
 from .power_controls import PowerDraft, max_battery_preset
 from .session_errors import already_saved
@@ -91,9 +91,9 @@ class SettingsCommands:
 
     async def save(self):
         async with self.lock:
-            document = self.preferences.document()
+            snapshot = self.preferences.snapshot()
             try:
-                await asyncio.to_thread(self.preferences.save, document, writer=durable_json)
+                await asyncio.to_thread(self.preferences.save, *snapshot, writer=durable_json)
                 self.warning = ''
             except OSError as error:
                 self.warning = f'DPI preferences are in effect for this session only. Could not save: {error}'
@@ -188,12 +188,16 @@ class SettingsCommands:
                 or any(not isinstance(value, str) for value in reviewed.values())):
             raise ValueError('Invalid settings change')
         change = settings_draft(draft)
-        await session.apply_settings(reviewed, change)
-        if change.dpi is not None:
+        result = await session.apply_settings(reviewed, change)
+        # With another polling rate alone, nobody chose the DPI that is on the mouse, and it does not replace the
+        # saved one. The editor's dialog for stages and polling sends every field, so what was written counts, too.
+        only_polling = isinstance(result, dict) and set(result.get('after', ())) == {'polling'}
+        chosen = not only_polling and any(value is not None for value in (change.dpi, change.stages, change.active))
+        if chosen and change.dpi is not None:
             await self.save_if(self.preferences.remember(model, change.dpi))
         with already_saved(READ_BACK):
             view = await self.live_settings(model)
-        await self.save_if(self.preferences.remember(model, view['dpi']))
+        await self.save_if(chosen and self.preferences.remember(model, view['dpi']))
         return {**view, **self.view(model)}
 
     async def read_power(self, model, _request):
@@ -221,7 +225,13 @@ class SettingsCommands:
 
     async def apply_extras(self, model, request):
         session = self.live_session(model)
-        outcome = await session.apply_extras(draft_from(request, ExtrasDraft(), subject='scroll or sensor'))
+        draft = draft_from(request, ExtrasDraft(), subject='scroll or sensor')
+        outcome = await session.apply_extras(draft)
         with already_saved(READ_BACK, outcome):
             view = await session.read_extras()
-        return {**view, 'outcome': outcome.get('status', 'applied')}
+        answer = {**view, 'outcome': outcome.get('status', 'applied')}
+        saved = self.preferences.sensor_target(model)
+        await self.save_if(self.preferences.remember_sensor(model, sensor_to_restore(draft, view, saved)))
+        if draft.smart_tracking is False and view.get('smart_tracking'):
+            answer['notice'] = TRACKING_STAYS
+        return answer

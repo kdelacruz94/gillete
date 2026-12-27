@@ -153,6 +153,8 @@ class ModeWatch:
         await session.read_side_plate()
         # In normal mode the mouse's own DPI buttons change its DPI.
         await session.restore_dpi()
+        # It may have been switched off, not asleep.
+        await session.restore_sensor()
         self.unsettled = False
         logger.info('%s: driver mode resumed after waking in %.0f ms', session.device.model,
                     (time.monotonic() - started) * 1000)

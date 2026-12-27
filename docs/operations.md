@@ -305,6 +305,9 @@ The editor says so when a service it started does not answer. To see why:
    notifier also polls sleeping `razermouse`-bound wireless mice every 10
    seconds when its hourly check receives 0%, so disabling `battery_notifier`
    or stopping `openrazer-daemon` avoids external battery drain on the V2.
+   That daemon also writes a DPI and a polling rate of its own to the V2 (1800 DPI
+   and 500 Hz if it remembers none) whenever it starts or the receiver connects.
+   Polychromatic's autostart starts it. It does not know the V3.
    `Connect exactly one transport for this mouse` means it is connected two
    ways at once, for example by receiver and cable.
 5. **Keymap lost.** A Hyprland reload removes the virtual keyboard's keymap.
@@ -363,7 +366,19 @@ that is everything, it writes nothing, says `changed-since-nothing-restored`, an
 journal is no longer listed. The same command once more overwrites these values, too: a journal
 that is not listed is restored completely.
 
-A change the service makes by itself (a saved DPI put back, a profile's polling rate)
+There are two exceptions. If a restore is itself cut off after it put the original DPI stages back, and
+you then pick exactly the DPI of the active stage, the next restore brings back the DPI you had picked
+before that. The mouse looks the same in both cases. Pick the DPI once more after the restore.
+
+The same goes for the V3's lift-off distance after a change of Smart Tracking was cut off. The mouse goes to
+High by itself when Smart Tracking is turned off, so the restore does not take High for a choice of yours.
+It takes separate distances of 1 and 1 for none either: that is what a mouse has that was not told any.
+Nor does it take the wheel mode for one, after a change of the modes the wheel button uses was cut off.
+
+On the V2 a restore can leave Smart Tracking on where it was off before. Switch the mouse off and on to turn
+it off.
+
+A change the service makes by itself (a saved DPI or sensor settings put back, a profile's polling rate)
 is not listed when the mouse goes away in the middle: the next session makes it again.
 
 ## Development-install leftovers

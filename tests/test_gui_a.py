@@ -206,7 +206,7 @@ def test_live_hypershift_through_the_service_socket(app, isolated, monkeypatch):
             await routers[V2].feed(Frame('buttons'))
             await until(lambda: not v2.shifted)
             assert v3.shifted
-            await routers[V3].engine.cancel()
+            await routers[V3].engine.cancel(preserve_pointer=False)  # Stop actions.
             await until(lambda: not v3.shifted)
             await routers[V3].feed(Frame('buttons'))
             await routers[V3].feed(Frame('buttons', frozenset({'top_rear'})))
