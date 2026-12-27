@@ -14,7 +14,7 @@ from gillete.protocol import Command, ProtocolError
 
 
 def test_read_only_preparation_and_stale_transport_do_not_enable_normal_wired_support(environment, monkeypatch):
-    _, device, mouse, report, directory = environment
+    _, _device, mouse, report, directory = environment
     assert capture.validate_inspection(report) == report['routes'][0]['before']
     assert not mouse.writes and not (directory / 'run').exists() and 0xE7 not in CONFIG_INTERFACE
     with pytest.raises(FileExistsError): capture.prepare(directory.parent / 'inspection.json', directory)
@@ -106,7 +106,7 @@ def test_stale_snapshot_prevents_lease_creation_or_settings_repair(environment):
 
 @pytest.mark.parametrize('finish', ['user-report', 'record-limit'])
 def test_real_capture_loop_uses_guarded_route_and_stop_file_then_verifies_restore(environment, monkeypatch, finish):
-    sysfs, device, mouse, report, directory = environment
+    sysfs, device, mouse, _report, directory = environment
     module = capture.driver_capture
     original_open, original_close = module.os.open, module.os.close
     original_ioctl = module.fcntl.ioctl
@@ -115,7 +115,7 @@ def test_real_capture_loop_uses_guarded_route_and_stop_file_then_verifies_restor
     def open_node(path, flags, *args):
         return fds[str(path)] if str(path) in fds else original_open(path, flags, *args)
     def close_node(fd):
-        if fd not in fds.values(): return original_close(fd)
+        return None if fd in fds.values() else original_close(fd)
     def ioctl(fd, code, data, *args):
         if fd in fds.values(): data[:] = struct.pack('IHH', 3, 0x1532, 0xE7); return 0
         return original_ioctl(fd, code, data, *args)

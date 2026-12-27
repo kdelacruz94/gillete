@@ -117,7 +117,7 @@ def test_symbols_locator_ignores_fake_sections_and_braces_in_names_and_comments(
             '/* xkb_symbols { } */ xkb_symbols "name { }" { '
             'key <FK23> { [ F23 ] }; // }\n }; };')
     assert text[symbols_end(text):] == '}; };'
-    with pytest.raises(ValueError): symbols_end('xkb_keymap { xkb_symbols {')
+    with pytest.raises(ValueError, match='missing or unbalanced'): symbols_end('xkb_keymap { xkb_symbols {')
 
 
 def test_format_two_keeps_more_than_four_groups():
@@ -132,7 +132,7 @@ def test_format_two_keeps_more_than_four_groups():
 
 
 def test_rmlvo_group_limit_cannot_silently_drop_an_extra_requested_layout():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='no fallback layout was substituted'):
         compile_keymap({'layout': 'us,de,ru,fr,es'}, marker=MARKER, format=2)
 
 

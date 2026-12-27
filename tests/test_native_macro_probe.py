@@ -73,7 +73,7 @@ def test_delete_ack_loss_is_recovered_by_catalog_without_resending_delete(tmp_pa
         original(command)
         if command.operation == 3: raise DeviceUnavailable('delete ACK lost')
     mouse._exchange = lost_delete
-    prepared, result = run(mouse, tmp_path, observation)
+    _prepared, result = run(mouse, tmp_path, observation)
     assert result['status'] == 'recovery-required' and not mouse.macros
     probe.restore(mouse, result, mouse.journal)
     assert result['original_state_restored']
@@ -140,7 +140,7 @@ def test_journal_failure_before_allocation_prevents_all_setters(tmp_path, monkey
     prepared = probe.prepare_document(mouse)
     def disk_failure(*_): raise OSError('disk full')
     monkeypatch.setattr(probe, 'durable_json', disk_failure)
-    with pytest.raises(OSError): probe.exercise(mouse, prepared, tmp_path / 'journal.json', lambda _: None)
+    with pytest.raises(OSError, match='disk full'): probe.exercise(mouse, prepared, tmp_path / 'journal.json', lambda _: None)
     assert not mouse.writes
 
 

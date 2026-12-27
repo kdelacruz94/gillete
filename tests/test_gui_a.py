@@ -519,7 +519,7 @@ def test_layout_a_is_the_default_and_classic_stays_available(monkeypatch):
     monkeypatch.setenv('GILLETE_LAYOUT', 'classic')
     assert window_class() is MainWindow
     assert window_class('a') is LayoutAWindow
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='Unknown window layout: b'):
         window_class('b')
 
 
@@ -1986,7 +1986,7 @@ def test_running_window_search_cannot_choose_a_hidden_result(app):
         assert picker.rule('work').app_class == 'Writer'
         picker.search.setText('missing')
         assert not picker.choose.isEnabled()
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match='Choose an application first'):
             picker.rule('work')
         picker.search.clear()
         assert picker.choose.isEnabled()
@@ -2152,8 +2152,8 @@ def test_battery_levels_follow_the_service_in_both_mouse_tabs_status_and_tray(ap
     ([Rule('work', app_class='kitty')], (), 'used when the app is kitty'),
     ([Rule('work', 'firefox', '*Mail*', '/usr/bin/firefox', V2), Rule('work', app_class='kitty'),
       Rule('work', app_class='code', enabled=False), Rule('default', app_class='mpv')], (V2,),
-     'used when the app is firefox and the window title is *Mail* and the program is /usr/bin/firefox on the Naga V2 '
-     '(+1 more), and when no rule matches on the Naga V2')])
+     ('used when the app is firefox and the window title is *Mail* and the program is /usr/bin/firefox on the Naga V2 '
+      '(+1 more), and when no rule matches on the Naga V2'))])
 def test_a_profile_says_all_that_makes_it_used(rules, default_on, words):
     config = config_with(everyday(), Profile('work', 'Writing'), rules=rules)
     config.defaults.update(dict.fromkeys(default_on, 'work'))

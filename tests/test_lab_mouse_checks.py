@@ -363,5 +363,5 @@ def test_a_v2_is_watched_through_its_raw_keyboard_reports(tmp_path, monkeypatch,
     assert 'F24 key-up from physical V2 HID report' in out and 'physical press/release passed' in out
     assert mouse.stored == original
     for descriptor_number in (composite, boot):
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='Bad file descriptor'):
             os.fstat(descriptor_number)

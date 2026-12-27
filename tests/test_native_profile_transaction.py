@@ -135,7 +135,7 @@ def test_disk_full_after_binding_restores_buttons_and_retains_unbound_assets(tmp
         monkeypatch.setattr(tx, 'durable_json', full)
         monkeypatch.setattr(onboard, 'durable_json', full)
     mouse.write_binding = write
-    with pytest.raises(OSError): tx.apply(mouse, prepared, mouse.journal)
+    with pytest.raises(OSError, match='disk full'): tx.apply(mouse, prepared, mouse.journal)
     assert len(mouse.macros) == 2
     assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
 

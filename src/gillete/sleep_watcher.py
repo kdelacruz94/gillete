@@ -239,10 +239,10 @@ class GioSleepMonitor(SystemBusMonitor):
         connection.add_filter(inspect_message, None)
         # Wait for both match rules to be installed before taking a snapshot.
         for rule in (
-            f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',"
-            f"member='{NAME_OWNER_CHANGED}',path='{DBUS_PATH}',arg0='{self.bus_name}'",
-            f"type='signal',sender='{self.bus_name}',interface='{self.interface}',"
-            f"member='{self.member}',path='{self.object_path}'",
+            (f"type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_INTERFACE}',"
+             f"member='{NAME_OWNER_CHANGED}',path='{DBUS_PATH}',arg0='{self.bus_name}'"),
+            (f"type='signal',sender='{self.bus_name}',interface='{self.interface}',"
+             f"member='{self.member}',path='{self.object_path}'"),
         ):
             self.call(DBUS_BUS_NAME, DBUS_PATH, DBUS_INTERFACE, 'AddMatch', '(s)', (rule,), '()', cancellable)
         # Never publish a snapshot crossed by a transition, even if the name

@@ -143,7 +143,7 @@ def parse_bundle(data):
         raise ConfigurationError('Malformed program rule in bundle') from error
     # Bundles must be closed graphs. A matching local ID must never hide a
     # missing exported dependency and silently bind an unrelated local profile.
-    config = Configuration({p.id: p for p in parsed}, {model: root for model in MODELS}, rules=parsed_rules)
+    config = Configuration({p.id: p for p in parsed}, dict.fromkeys(MODELS, root), rules=parsed_rules)
     config.validate()
     return Bundle(root, config.profiles, tuple(parsed_rules))
 

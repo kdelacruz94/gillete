@@ -99,7 +99,7 @@ def test_wired_write_and_recovery_entry_points_fail_before_any_transport_open(co
     for call in (lambda:hardware.apply(device,snapshot,Profile('x','X'),path),
                  lambda:hardware.apply_settings(device,snapshot,None,path),
                  lambda:recovery.restore(device,path)):
-        with pytest.raises(ProtocolError,match='[Ww]ired'): call()
+        with pytest.raises(ProtocolError,match=r'[Ww]ired'): call()
     assert len(mouse.commands)==count and not mouse.writes
 
 

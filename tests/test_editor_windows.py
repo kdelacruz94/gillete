@@ -126,10 +126,10 @@ def test_a_profile_in_use_is_not_deleted_and_what_uses_it_is_named(editor, monke
     window.reload_from_disk()
     actions.choose('work')
     actions.delete()
-    assert told == [('Profile is in use', '“Writing” can be deleted once nothing uses it any more. It is\n\n'
+    assert told == [('Profile is in use', ('“Writing” can be deleted once nothing uses it any more. It is\n\n'
                      '• the default on the Naga V3 Pro\n• pinned on the Naga V2 HyperSpeed\n'
                      '• the target of Side 4 (Both mice, HyperShift) in “Everyday”\n'
-                     '• the target of Ring finger (Naga V3 Pro, Standard) in “Everyday”')]
+                     '• the target of Ring finger (Naga V3 Pro, Standard) in “Everyday”'))]
 
     def many(config):
         config.profiles['default'].common.normal.update({f'side_{number}': link for number in range(1, 13)})

@@ -667,7 +667,7 @@ def hidden_shared_edit(app, tmp_path, monkeypatch, choice):
 
 
 def test_hidden_shared_edit_can_be_saved_to_the_edited_mouse_override(app, tmp_path, monkeypatch):
-    saved, (a, b, c) = hidden_shared_edit(app, tmp_path, monkeypatch, 'device')
+    saved, (a, _b, c) = hidden_shared_edit(app, tmp_path, monkeypatch, 'device')
     assert saved.overrides[MODELS[0]].normal['side_1'] == c
     assert saved.common.normal['side_1'] == a  # the other mouse keeps its shared value
     assert saved.resolve(MODELS[0], 'side_1') == c
@@ -675,7 +675,7 @@ def test_hidden_shared_edit_can_be_saved_to_the_edited_mouse_override(app, tmp_p
 
 
 def test_hidden_shared_edit_cancel_saves_nothing(app, tmp_path, monkeypatch):
-    saved, (a, b, c) = hidden_shared_edit(app, tmp_path, monkeypatch, None)
+    saved, (a, b, _c) = hidden_shared_edit(app, tmp_path, monkeypatch, None)
     assert saved.common.normal['side_1'] == a
     assert saved.overrides[MODELS[0]].normal['side_1'] == b
 
@@ -889,7 +889,7 @@ def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file
         panel.timer.stop()
         try:
             if start_status:
-                with pytest.raises(RuntimeError, match='Could not start gillete.service .*exit status 1.*failed'):
+                with pytest.raises(RuntimeError, match=r'Could not start gillete\.service .*exit status 1.*failed'):
                     start_service_process(panel.store.path)
             else:
                 panel.service_started(start_service_process(panel.store.path))

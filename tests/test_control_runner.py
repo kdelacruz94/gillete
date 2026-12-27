@@ -27,7 +27,7 @@ def prepared(tmp_path, monkeypatch, model=MODELS[0]):
 
 @pytest.mark.parametrize('model', MODELS)
 def test_prepare_reviews_every_layer_and_run_rejects_a_changed_recipe_without_activation(tmp_path, monkeypatch, capsys, model):
-    directory, before, device = prepared(tmp_path, monkeypatch, model)
+    directory, _before, _device = prepared(tmp_path, monkeypatch, model)
     output = capsys.readouterr().out
     assert 'private-test-identity' not in output and 'no live test has started' in output
     original = read_journal(directory / 'prepared.json')
@@ -119,7 +119,7 @@ def test_control_runner_attests_the_session_recomputes_taps_and_always_restores(
         result = read_journal(run_path / 'coverage.json')
         assert validate_results(result, before.model, pad.nonce, epoch=trace_epoch, started_at=10, finished_by=clock())
     else:
-        with pytest.raises((RuntimeError, ValueError, OSError), match='incomplete|Unverified|restarted|transport|Disk full'):
+        with pytest.raises((RuntimeError, ValueError, OSError), match=r'incomplete|Unverified|restarted|transport|Disk full'):
             asyncio.run(guided.run(directory, 30))
     assert pad.returncode is not None and daemon.returncode is not None and 'shutdown' in calls
     assert read_journal(run_path / 'restoration.json')['stored_state_unchanged']

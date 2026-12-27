@@ -28,7 +28,7 @@ def mods(event):
 class Logger(QWidget):
     def __init__(self, path, title):
         super().__init__()
-        self.file = open(path, 'a', buffering=1)
+        self.file = open(path, 'a', buffering=1)  # noqa: SIM115 - open for as long as the window is.
         self.setWindowTitle(title)
         self.lines = []
         self.label = QLabel('Focus this window and press the buttons I ask for.')

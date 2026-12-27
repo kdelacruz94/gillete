@@ -100,7 +100,8 @@ class PhotoStage(QWidget):
     def mousePressEvent(self, event):
         control = self.item_at(event.position())
         if control is None or self.items[control].fixed:
-            return super().mousePressEvent(event)
+            super().mousePressEvent(event)
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self.picked.emit(control)
         elif event.button() == Qt.MouseButton.RightButton:

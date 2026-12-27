@@ -83,7 +83,7 @@ class Configuration:
     FIELDS = frozenset({"version", "revision", "profiles", "defaults", "pinned", "rules",
                         "startup_models", "emergency_shortcut"})
     profiles: dict[str, Profile] = field(default_factory=lambda: {"default": Profile("default", "Default")})
-    defaults: dict[str, str] = field(default_factory=lambda: {m: "default" for m in MODELS})
+    defaults: dict[str, str] = field(default_factory=lambda: dict.fromkeys(MODELS, "default"))
     pinned: dict[str, str] = field(default_factory=dict)
     rules: list[Rule] = field(default_factory=list)
     revision: int = 0

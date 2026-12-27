@@ -93,7 +93,7 @@ class ControlServer:
             except Exception as error:
                 if not isinstance(error, EXPECTED):
                     # The client sees one line; what went wrong inside belongs in the service's log.
-                    logger.error('A service request failed unexpectedly', exc_info=error)
+                    logger.exception('A service request failed unexpectedly')
                 result = {'ok': False, 'error': str(error) or type(error).__name__}
                 if isinstance(error, ChangeSaved):
                     result['saved'] = True
