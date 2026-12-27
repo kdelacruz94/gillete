@@ -137,3 +137,39 @@ def test_inherited_trigger_remains_usable_under_another_shift_without_overwritin
         assert profile.common.shifted['ring_finger'].keys == ('KEY_X',)
         await router.close()
     asyncio.run(check())
+
+
+def test_held_hypershift_stays_on_when_a_shifted_button_changes_the_window():
+    """Holding it and pressing a button that switches workspaces worked once per hold."""
+    async def check():
+        def profile(name, **normal):
+            return Profile(name, name, Layers(normal=normal, shifted={'dpi_up': Action('keys', keys=('KEY_RIGHT',))}))
+        trigger, held, output = Action('hypershift', playback='held'), [], RecordingOutput()
+        stored = saved_defaults(MODELS[1]) | {('ring_finger', False): trigger}
+        engine = Engine(MODELS[1], profile('a', ring_finger=trigger), KeyLedger(output), stored=stored)
+        engine.on_hold_changed = lambda: held.append(engine.shifted)
+        await engine.press('ring_finger')
+        for change in (engine.cancel, engine.cancel, lambda: engine.change_profile(profile('stored'))):
+            await engine.press('dpi_up')
+            await change()  # Before the button is up again.
+            await engine.release('dpi_up')
+            assert engine.shifted
+        assert output.events == [('key', E.KEY_RIGHT, 1), ('key', E.KEY_RIGHT, 0)] * 3 and held == [True]
+        await engine.release('ring_finger')
+        assert not engine.shifted and held == [True, False]
+
+        await engine.press('ring_finger')
+        await engine.change_profile(profile('other', ring_finger=Action('keys', keys=('KEY_X',))))
+        assert not engine.shifted and held[2:] == [True, False]
+        await engine.press('ring_finger')  # Still the same hold.
+        assert len(output.events) == 6
+        await engine.release('ring_finger')
+        await engine.press('ring_finger')
+        assert output.events[6:] == [('key', E.KEY_X, 1)]
+        await engine.release('ring_finger')
+
+        await engine.change_profile(profile('a', ring_finger=trigger))
+        await engine.press('ring_finger')
+        await engine.disconnect()
+        assert not engine.shifted and not engine.shift_holders and not engine.ledger.holders
+    asyncio.run(check())
