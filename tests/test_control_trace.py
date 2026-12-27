@@ -11,6 +11,7 @@ from gillete.profiles import ProfileStore
 from gillete.reports import Frame
 from gillete.runtime import Router
 from gillete.service import Daemon
+from narrowing import present
 from session_helpers import idle_mouse
 
 
@@ -47,9 +48,9 @@ def test_ordinary_service_exposes_no_trace_and_opt_in_keeps_mice_independent(tmp
     for model, product in zip(MODELS, (0xB4, 0xE8)):
         device = Device(model, 'Test', '2.4 GHz', product, f'/test/{product}', 'private-serial')
         session = DeviceSession(device, daemon.coordinator, tmp_path, None, trace_controls=True)
-        session.engine = Engine(model, daemon.coordinator.config.profiles['default'], KeyLedger(RecordingOutput()))
+        session.engine = Engine(model, present(daemon.coordinator.config).profiles['default'], KeyLedger(RecordingOutput()))
         session.ready = True
-        session.input_trace.record(session.engine, 'mouse', 'side_1', 'down', activate=True)
+        present(session.input_trace).record(session.engine, 'mouse', 'side_1', 'down', activate=True)
         daemon.supervisor.sessions[model] = session
     assert all('input_trace' not in state for state in daemon.status()['devices'].values())
     daemon.trace_controls = True

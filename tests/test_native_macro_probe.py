@@ -8,6 +8,7 @@ from gillete.hid import ReadOnlyHID
 from gillete.protocol import Command, DeviceUnavailable, ProtocolError
 from types import SimpleNamespace
 from macro_helpers import MacroMouse as Mouse
+from narrowing import present
 
 
 def run(mouse, tmp_path, observe=lambda stopped: {'f24_down': True, 'f24_up': True, 'hold_ms': 80.0}, **kwargs):
@@ -30,7 +31,7 @@ def test_complete_native_roundtrip_checks_unknown_controls_and_restores_flags_be
     assert [c.operation for c in mouse.writes if c.category == 6] == [8, 12, 12, 12, 12, 9, 3]
     assert mouse.writes[-1].operation == 3
     assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
-    assert mouse.journal.stat().st_mode & 0o777 == 0o600
+    assert present(mouse.journal).stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize('failure', [1, 2, 3, 4, 5, 6, 7])

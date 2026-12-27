@@ -24,7 +24,7 @@ def desktop_api():
         import gi
         gi.require_version('Gio', '2.0')
         gi.require_version('GioUnix', '2.0')
-        from gi.repository import Gio, GioUnix  # ty: ignore[missing-module-member]
+        from gi.repository import Gio, GioUnix
         return Gio, GioUnix
     except (ImportError, ValueError) as error:
         raise RuntimeError('Desktop application support needs the python-gobject and glib2 packages') from error

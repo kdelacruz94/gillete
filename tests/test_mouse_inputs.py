@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -151,7 +152,8 @@ def hidraw(tmp_path, monkeypatch):
     device = interface / '0003:1532:00E8.0007'
     device.mkdir(parents=True)
     (interface / 'bInterfaceNumber').write_text('03\n')
-    real_open, answers = os.open, {'info': (3, 0x1532, V3), 'locked': False}
+    real_open = os.open
+    answers: dict[str, Any] = {'info': (3, 0x1532, V3), 'locked': False}
     monkeypatch.setattr(hid.os, 'open', lambda path, flags: real_open(node, flags))
 
     def ioctl(_fd, _request, buffer, _mutate):

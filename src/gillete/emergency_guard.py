@@ -35,8 +35,8 @@ class EmergencyGuard:
         self.shortcut: EmergencyShortcut | None = None
         self.error = ''
         self.wake = asyncio.Event()
-        self.interval = CHECK_SECONDS
-        self.retry = RETRY_SECONDS
+        self.interval: float = CHECK_SECONDS
+        self.retry: float = RETRY_SECONDS
         # Shortcut ownership: enable's install, the admission and periodic
         # checks and shutdown's removal never interleave on the compositor.
         # A separate lock, so a session confirming its shortcut never waits

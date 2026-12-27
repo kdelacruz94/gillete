@@ -6,7 +6,6 @@ and a rollback that cannot be verified says so and keeps the journal.
 """
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +18,7 @@ from gillete.mouse_snapshot import Snapshot
 from gillete.power_controls import POWER_SPECS, PowerDraft, PowerTransaction, validate_field_bytes
 from gillete.protocol import DeviceUnavailable, ProtocolError, RecoveryRequired
 from fake_hardware import FakeHardwareIO
+from session_helpers import idle_mouse
 
 
 def power(io, state):
@@ -94,9 +94,8 @@ def test_a_failed_rollback_names_a_journal_that_restores_the_mouse(family, tmp_p
     assert document['status'] == 'restore-required' and document['restore_failure'] == 'Reply lost'
     # The person restores it later, in the mouse's normal mode.
     io.mode = 0
-    io.__enter__, io.__exit__ = lambda: io, lambda *_: None
     monkeypatch.setattr(recovery.hardware, 'transport', lambda _device: Opened(io))
-    recovery.restore(SimpleNamespace(product_id=0xE8, model=MODELS[1]), tmp_path / 'change.json')
+    recovery.restore(idle_mouse(MODELS[1]), tmp_path / 'change.json')
     assert io.state == before and journal(tmp_path)['status'] == 'restored-readback-verified'
 
 
@@ -246,7 +245,7 @@ def test_an_original_that_could_not_be_restored_is_never_overwritten(tmp_path):
 def test_the_wheel_button_goes_all_the_way_round(tmp_path):
     """From precision tactile to tactile the V3 reports free spin first. That ended the mouse's session."""
     io = FakeHardwareIO(0xE8)
-    controls = Controls(io, SimpleNamespace(serial=io.serial, product=io.product), tmp_path)
+    controls = Controls(io, Snapshot(0xE8, MODELS[1], io.serial, 1, (1,), 1, set(), {}, {}, {}), tmp_path)
     modes = []
     for _press in range(6):
         controls.native('wheel_mode_cycle')

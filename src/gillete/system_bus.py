@@ -40,7 +40,7 @@ def gio() -> tuple[Any, Any]:
     import gi
     gi.require_version('Gio', '2.0')
     gi.require_version('GLib', '2.0')
-    from gi.repository import Gio, GLib  # ty: ignore[missing-module-member]
+    from gi.repository import Gio, GLib
     return Gio, GLib
 
 

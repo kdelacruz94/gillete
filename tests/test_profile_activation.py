@@ -19,6 +19,7 @@ from gillete.profile_transfer import export_document, parse_bundle, plan_import
 from gillete.profiles import Configuration, ProfileStore, Rule, Window
 from gillete.protocol import ProtocolError
 from gillete.service import Daemon
+from narrowing import present
 
 
 def stored_actions(model):
@@ -196,7 +197,7 @@ def test_importing_inactive_draft_keeps_current_profile_and_running_action(tmp_p
             store.save(imported, expected_revision=imported.revision)
             await daemon.config.reload()
             assert not daemon.config.error and not session.stop_requested.is_set()
-            assert daemon.coordinator.config.profiles['draft'].json() == source.profiles['draft'].json()
+            assert present(daemon.coordinator.config).profiles['draft'].json() == source.profiles['draft'].json()
             assert session.engine.profile.id == 'default' and session.engine.generation == generation
             assert session.engine.macros.jobs == jobs and session.engine.ledger.holders
         finally:
@@ -248,7 +249,7 @@ def test_manual_pin_cannot_activate_draft_and_automatic_rechecks_its_roots(tmp_p
             with pytest.raises(ProtocolError, match='Assign HyperShift'):
                 await daemon.command({'command': 'pin', 'model': MODELS[0], 'profile': 'draft'})
             assert store.path.read_bytes() == before and session.engine.profile.id == 'default'
-            assert not session.stop_requested.is_set() and not daemon.coordinator.config.pinned
+            assert not session.stop_requested.is_set() and not present(daemon.coordinator.config).pinned
             # Pin a working profile, then edit the unused automatic default.
             config = store.read()
             config.profiles['working'] = Profile('working', 'Working')
@@ -315,7 +316,7 @@ def test_reload_rejects_newly_reachable_draft_before_engine_selection(tmp_path, 
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
         session = await attach(daemon, tmp_path)
-        before = deepcopy(daemon.coordinator.config.json())
+        before = deepcopy(present(daemon.coordinator.config).json())
         try:
             changed = store.read()
             if activation == 'rule':
@@ -330,7 +331,7 @@ def test_reload_rejects_newly_reachable_draft_before_engine_selection(tmp_path, 
             await daemon.config.reload()
             assert 'Unfinished draft' in daemon.config.error
             assert session.engine.profile.id == 'default'
-            assert daemon.coordinator.config.json() == before
+            assert present(daemon.coordinator.config).json() == before
             # A rejected change keeps the mouse on its last good configuration.
             assert not session.stop_requested.is_set() and daemon.supervisor.requested == {MODELS[0]}
         finally:

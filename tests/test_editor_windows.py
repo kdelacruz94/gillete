@@ -31,6 +31,7 @@ from gillete.startup import AutostartEntry
 from gui_helpers import (answer_rules_question, classic_window, close, config_with, edit_elsewhere, everyday, KEY, lock_out,
                          open_window, status, wait_for)
 from mouse_helpers import snapshot
+from narrowing import present
 
 V2, V3 = MODELS
 
@@ -1079,7 +1080,7 @@ def test_copying_to_the_other_mouse_inside_the_editor_does_not_count_as_an_outsi
     class Dialog(gui_a.ActionDialog):
         def exec(self):
             next(b for b in self.findChildren(gui_a_parts.QPushButton) if b.text().startswith('Copy to')).click()
-            self.also_other.setChecked(True)
+            present(self.also_other).setChecked(True)
             self.finish(KEY('F9'))
             return self.result()
     monkeypatch.setattr(gui_a, 'ActionDialog', Dialog)

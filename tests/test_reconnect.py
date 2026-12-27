@@ -3,6 +3,7 @@ import errno
 import json
 import socket
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -189,7 +190,7 @@ def test_supervisor_retry_uses_outcome_and_waits_for_backoff_and_unambiguous_tra
         daemon.supervisor.requested.add(model)
         daemon.supervisor.sessions[model] = FakeSession(retryable=retryable,
                 error='No such device' if retryable else 'Invalid binding in profile Timeout')
-        done = asyncio.get_running_loop().create_future()
+        done: Any = asyncio.get_running_loop().create_future()
         done.set_result(None)
         daemon.supervisor.tasks[model] = done
         mouse = idle_mouse(model)
@@ -238,7 +239,7 @@ def test_unhandled_session_failure_never_retries_without_a_cleanup_outcome(tmp_p
         model = MODELS[0]
         daemon.supervisor.requested.add(model)
         daemon.supervisor.sessions[model] = FakeSession()
-        done = asyncio.get_running_loop().create_future()
+        done: Any = asyncio.get_running_loop().create_future()
         if outcome == 'cancelled': done.cancel()
         else: done.set_exception(DeviceUnavailable('Unexpected escape from run'))
         daemon.supervisor.tasks[model] = done

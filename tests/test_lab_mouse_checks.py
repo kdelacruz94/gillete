@@ -261,30 +261,35 @@ def key(code, value):
     return ecodes.EV_KEY, code, value
 
 
-@pytest.fixture
-def guided(tmp_path, monkeypatch):
-    """Run guided_test on a V3 whose keyboard sends `batches`; returns the mouse and its keyboard."""
-    journal = tmp_path / 'journal.json'
+class Guided:
+    """Runs guided_test on a V3 whose keyboard sends `batches`, and keeps the mouse it ran on."""
 
-    def run(batches, *arguments, mouse=None):
-        mouse = mouse or BindingMouse(0xE8)
+    def __init__(self, journal, monkeypatch):
+        self.journal, self.monkeypatch = journal, monkeypatch
+        self.mouse, self.original = BindingMouse(0xE8), {}
+
+    def __call__(self, batches, *arguments, mouse=None):
+        mouse, monkeypatch = mouse or BindingMouse(0xE8), self.monkeypatch
         keyboard = Keyboard(list(batches))
         device = idle_mouse(MODELS[1], interfaces=[{'kind': 'hidraw', 'number': '00', 'path': '/dev/hidraw-other'},
                                                    {'kind': 'hidraw', 'number': '03', 'path': '/dev/hidraw-config'},
                                                    {'kind': 'input', 'number': '01', 'path': '/dev/input/event-keys'}])
-        run.mouse, run.keyboard, run.original = mouse, keyboard, dict(mouse.stored)
+        self.mouse, self.original = mouse, dict(mouse.stored)
         monkeypatch.setattr(guided_test, 'discover', lambda: [device])
         monkeypatch.setattr(guided_test, 'InputDevice', lambda _: keyboard)
         monkeypatch.setattr(guided_test, 'BindingHID', lambda *opened: {('/dev/hidraw-config', 0xE8): mouse}[opened])
-        monkeypatch.setattr('sys.argv', ['guided_test', '--journal', str(journal), *arguments])
+        monkeypatch.setattr('sys.argv', ['guided_test', '--journal', str(self.journal), *arguments])
         before = signal.getsignal(signal.SIGTERM)
         try:
             guided_test.main()
         finally:
             assert signal.getsignal(signal.SIGTERM) is before and keyboard.closed
-            assert mouse.stored == run.original
-    run.journal = journal
-    return run
+            assert mouse.stored == self.original
+
+
+@pytest.fixture
+def guided(tmp_path, monkeypatch):
+    return Guided(tmp_path / 'journal.json', monkeypatch)
 
 
 def test_a_physical_press_and_release_passes_and_the_button_is_restored(guided, capsys):

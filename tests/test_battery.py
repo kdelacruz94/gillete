@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -147,7 +148,7 @@ def test_no_level_is_asked_for_while_the_mouse_sleeps_wakes_or_has_a_command(tmp
             session.control_queue.put_nowait('dpi')
         elif state == 'a command runs':
             await session.io_lock.acquire()
-        used = SimpleNamespace(clear=lambda: None, wait=lambda: pause(0))  # The mouse is in use all the time.
+        used: Any = SimpleNamespace(clear=lambda: None, wait=lambda: pause(0))  # The mouse is in use all the time.
         watching = asyncio.create_task(battery.watch(session, used))
         for _ in range(20):
             await pause(0)
