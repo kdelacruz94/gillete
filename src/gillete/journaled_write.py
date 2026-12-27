@@ -16,7 +16,8 @@ never resent and always included in the rollback.
 
 The restore of an interrupted change comes later, perhaps after the user has chosen
 another value: a register that holds neither its original nor what the change wrote
-keeps its value. Restoring any other journal is an undo somebody chose, and complete.
+keeps its value. The journal gets that value too, before the restore writes anything, because
+the restore can be cut off as well. Restoring any other journal is an undo somebody chose, and complete.
 """
 
 from collections.abc import Iterable, Mapping
@@ -186,6 +187,8 @@ class JournaledWrite:
         try:
             before = self.journaled(document, 'before')
             after = self.journaled(document, 'after') if 'after' in document else {}
+            # From a restore that was cut off. Journals of older releases have none.
+            recorded = {name: bytes.fromhex(raw) for name, raw in document.get('kept', {}).items() if name in before}
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise ProtocolError(f'Malformed {self.label.lower()} recovery values') from error
         if not before:
@@ -194,19 +197,29 @@ class JournaledWrite:
         with journal_lock(self.path):
             self.guard()
             current = self.read(before)
-            newer = self.changed_since(before, after, current) if document.get('status') in INTERRUPTED else set()
-            document['changed_since'] = sorted(newer)
+            kept = {}
+            if document.get('status') in INTERRUPTED:
+                kept = {name: current[name] for name in self.changed_since(before, after, current)}
+                lost = {name: recorded[name] for name in self.overwritten(recorded.keys() - kept.keys(), current, before)}
+                if lost:
+                    self.validate({**before, **lost})
+                    kept |= lost
+            document['changed_since'] = sorted(kept)
+            document['kept'] = {name: raw.hex() for name, raw in kept.items()}
             self.record(document, 'restore-required')
-            if newer < before.keys():
-                kept = {name: current[name] for name in newer}
-                self.write({**before, **kept}, self.together(before.keys() - newer))
-            self.record(document, 'restored-readback-verified' if newer < before.keys() else CHANGED_SINCE)
+            if kept.keys() < before.keys():
+                self.write({**before, **kept}, self.together(before.keys() - kept.keys()))
+            self.record(document, 'restored-readback-verified' if kept.keys() < before.keys() else CHANGED_SINCE)
         return document
 
     def changed_since(self, before, after, current) -> set[str]:
         """The registers with a value that the journaled change did not find or leave there."""
         return {name for name in after if name in before and not any(
             self.matches({name: current[name]}, {name: known[name]}) for known in (before, after))}
+
+    def overwritten(self, names, current, before) -> set[str]:
+        """Those of `names` that a restore may have replaced by writing `before` to another register."""
+        return set()
 
 
 class DraftWrite(JournaledWrite):

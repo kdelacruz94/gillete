@@ -107,7 +107,8 @@ You can edit `profiles.json` in a text editor, or restore a copy of it, while th
 service and the window are open: the service loads it if it is valid, and the window
 takes it for a change made elsewhere. `revision` can stay as it is. Stop the service
 before you change `devices.json`: it reads that file once, when it starts, and writes
-its own copy over it later.
+its own copy over it later. If the file is missing or damaged at that moment, the service
+reads it as soon as it is complete, and never replaces one it cannot read.
 
 ## Profiles and program rules
 

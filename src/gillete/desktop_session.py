@@ -77,6 +77,17 @@ class SleepWatch:
         if delay is not None:
             os.close(delay)
 
+    async def follow_restarted_logind(self):
+        """It does not announce the end of a sleep that began before it was restarted, so it has to be asked."""
+        sleeping = await asyncio.to_thread(self.monitor.preparing_for_sleep, self.guard.owner)
+        self.guard.suspended = sleeping
+        if sleeping and not self.suspended:
+            await self.suspend()
+        elif self.suspended and not sleeping:
+            await self.resume()
+        elif not sleeping:
+            await self.delay_sleep()  # The lock ended with the logind that gave it.
+
     async def handle(self, event):
         guard = self.guard
         if isinstance(event, ReadyEvent):
@@ -91,8 +102,8 @@ class SleepWatch:
             if guard.handle_name_owner_changed(sender=event.sender, path=event.path, interface=event.interface,
                                                member=event.member, params=event.params):
                 self.ready = guard.owner is not None
-                if self.ready and not self.suspended:
-                    await self.delay_sleep()  # The lock ended with the logind that gave it.
+                if self.ready:
+                    await self.follow_restarted_logind()
         elif isinstance(event, PrepareForSleepEvent):
             if not self.ready:
                 guard.rejected += 1

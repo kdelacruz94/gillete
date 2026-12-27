@@ -159,7 +159,6 @@ def key_function(chance, page):
 
 class Family:
     """A kind of change: `change` makes it, `choose` is what the user sets before the restore, and so keeps."""
-    at_risk: tuple = ()  # Of what was chosen, what a restore that is itself cut off can lose.
 
 
 class Power(Family):
@@ -202,9 +201,6 @@ class Sensitivity(Family):
     def choose(self, mouse, chance):
         if chance.random() < .5:
             mouse.state[DPI] = self.dpi(chance, 5000)
-            # Restoring the table overwrites it, and it is written again right after. The journal does not
-            # hold it: cut off in between, the next restore puts back the DPI from before the change.
-            self.at_risk = (DPI,)
             return [DPI]
         table = self.table(chance, 6000)
         if chance.random() < .5:  # Other stages around the DPI that is in use now, which stays with them.
@@ -273,16 +269,14 @@ def interrupt(scene, monkeypatch, folder, family, trouble, at, seed):
         device = Device(V3, 'Test', '2.4 GHz', mouse.product, '/test', 'test')
         if chance.random() < .5:
             expected |= {register: mouse.state[register] for register in work.choose(mouse, chance)}
-        restores = 0
         for _ in range(chance.randrange(4)):  # Restoring is interrupted as well.
             if scan_interrupted(folder):
                 scene.attempt(Cut(chance.choice(TROUBLES), chance.randrange(1, 20)), recovery.restore, device, path)
-                restores += 1
+            if scan_interrupted(folder) and chance.random() < .2:  # And the user sets something once more.
+                expected |= {register: mouse.state[register] for register in work.choose(mouse, chance)}
         if scan_interrupted(folder):
             recovery.restore(device, path)
         assert not scan_interrupted(folder), f'{case}: a restore that ended well is still listed'
-        if restores and mouse.state != expected:
-            expected |= {register: original[register] for register in work.at_risk}
         assert mouse.state == expected, f'{case}: not what the mouse had before'
     path.unlink(missing_ok=True)
     return cut.steps >= at
@@ -299,6 +293,138 @@ def interrupt_everywhere(scene, monkeypatch, folder, family, seeds):
 @pytest.mark.parametrize('family', FAMILIES)
 def test_a_change_cut_off_anywhere_can_be_undone(scene, monkeypatch, tmp_path, family):
     interrupt_everywhere(scene, monkeypatch, tmp_path, family, range(12))
+
+
+RECEIVERS = [(V2, 0xB4), (V3, 0xE8)]
+
+
+@pytest.fixture(params=RECEIVERS, ids=['V2', 'V3'])
+def sensitivity(scene, monkeypatch, tmp_path, request):
+    """A change from 800 to 1800 DPI that was cut off, after which the user picked 2400."""
+    model, product = request.param
+    mouse = Registers(scene)
+    mouse.product = product
+    monkeypatch.setattr(recovery.hardware, 'transport', lambda _device: mouse)
+    path, device = tmp_path / 'change.json', Device(model, 'Test', '2.4 GHz', product, '/test', 'test')
+
+    def cut_off(dpi=800, polling=None):
+        path.unlink(missing_ok=True)
+        table = ((400, 400), (800, 800), (1800, 1800))
+        mouse.state |= {STAGES: stages_raw(2, table), DPI: dpi_raw(dpi, dpi), POLLING: b'\1'}
+        work = Sensitivity(SimpleNamespace(state={}), random.Random(0))
+        work.draft = SettingsDraft(dpi=(1800, 1800), active=3, polling=polling)
+        original, change = dict(mouse.state), Cut('killed', 9)
+        assert not scene.attempt(change, work.change, mouse, path)
+        assert mouse.state[STAGES] == stages_raw(3, table) and scan_interrupted(tmp_path)
+        mouse.state[DPI] = dpi_raw(2400, 2400)
+        return original
+
+    def attempt(cut):
+        return scene.attempt(cut, recovery.restore, device, path)
+
+    def restore_cut_off_between_the_writes(**settings):
+        """The original table is back and brought its 800 DPI, and the 2400 are only in the journal."""
+        for at in itertools.count(1):
+            original = cut_off(**settings)
+            assert not attempt(Cut('killed', at))
+            if mouse.state[STAGES] == original[STAGES]:
+                break
+        assert mouse.state[DPI] == dpi_raw(800, 800)
+        assert json.loads(path.read_text())['kept'] == {'dpi': dpi_raw(2400, 2400).hex()}
+        return original
+    return SimpleNamespace(mouse=mouse, path=path, cut_off=cut_off, restore=lambda: recovery.restore(device, path),
+                           attempt=attempt, restore_cut_off_between_the_writes=restore_cut_off_between_the_writes)
+
+
+@pytest.mark.parametrize('trouble', TROUBLES)
+def test_a_dpi_picked_after_the_change_survives_a_restore_that_is_cut_off(sensitivity, trouble):
+    between_the_writes = 0
+    for at in itertools.count(1):
+        original = sensitivity.cut_off()
+        cut = Cut(trouble, at)
+        if sensitivity.attempt(cut) and cut.steps < at:
+            break
+        between_the_writes += sensitivity.mouse.state == original  # The table is back, and brought its 800 DPI.
+        result = sensitivity.restore() if scan_interrupted(sensitivity.path.parent) else json.loads(sensitivity.path.read_text())
+        assert (result['status'], result['changed_since']) == ('restored-readback-verified', ['dpi']), at
+        assert sensitivity.mouse.state == original | {DPI: dpi_raw(2400, 2400)}, at
+        sensitivity.restore()  # Chosen once more, it is an undo of everything.
+        assert sensitivity.mouse.state == original, at
+    assert between_the_writes or trouble == 'disk full'
+
+
+def test_the_last_pick_counts_when_there_were_two(sensitivity):
+    for at in itertools.count(1):
+        original = sensitivity.cut_off()
+        assert not sensitivity.attempt(Cut('killed', at))
+        if 'kept' in (journal := json.loads(sensitivity.path.read_text())):
+            break
+    assert journal['kept'] == {'dpi': dpi_raw(2400, 2400).hex()} and sensitivity.mouse.state[STAGES] != original[STAGES]
+    sensitivity.mouse.state[DPI] = dpi_raw(1800, 1800)  # What the change had set, so not a pick to keep.
+    assert sensitivity.restore()['changed_since'] == [] and sensitivity.mouse.state == original
+
+
+@pytest.mark.parametrize('trouble', TROUBLES)
+def test_the_dpi_of_a_table_that_the_user_gave_up_again_does_not_come_back(sensitivity, trouble):
+    kept_the_table = 0
+    for at in itertools.count(1):
+        original = sensitivity.cut_off(polling=125)
+        sensitivity.mouse.state |= {STAGES: stages_raw(1, ((5000, 5000), (6000, 6000))), DPI: dpi_raw(5000, 5000)}
+        cut = Cut(trouble, at)
+        if sensitivity.attempt(cut) and cut.steps < at:
+            break
+        kept_the_table += json.loads(sensitivity.path.read_text()).get('kept', {}).keys() == {'stages', 'dpi'}
+        sensitivity.mouse.state |= {STAGES: original[STAGES], DPI: original[DPI]}  # By hand, before the next restore.
+        if scan_interrupted(sensitivity.path.parent):
+            assert sensitivity.restore()['changed_since'] == [], at
+        assert sensitivity.mouse.state == original, at
+    assert kept_the_table
+
+
+def test_a_pick_other_than_the_dpi_of_the_active_stage_is_never_replaced(sensitivity):
+    original = sensitivity.restore_cut_off_between_the_writes(dpi=900)  # Set next to the active stage of 800.
+    sensitivity.mouse.state[DPI] = dpi_raw(900, 900)  # The table does not bring this one, so it was picked.
+    assert sensitivity.restore()['changed_since'] == [] and sensitivity.mouse.state == original
+
+
+@pytest.mark.parametrize('kept', [dpi_raw(50, 50), dpi_raw(60000, 60000), b'\1\3'])
+def test_a_kept_dpi_that_no_mouse_has_is_never_written(sensitivity, kept):
+    sensitivity.restore_cut_off_between_the_writes()
+    sensitivity.path.write_text(json.dumps(json.loads(sensitivity.path.read_text()) | {'kept': {'dpi': kept.hex()}}))
+    before, journal = dict(sensitivity.mouse.state), sensitivity.path.read_text()
+    with pytest.raises(ProtocolError, match='DPI'):
+        sensitivity.restore()
+    assert sensitivity.mouse.state == before and sensitivity.path.read_text() == journal
+
+
+def test_a_value_set_back_after_a_restore_was_cut_off_does_not_block_the_next_one(scene, monkeypatch, tmp_path):
+    mouse, path = Registers(scene), tmp_path / 'change.json'
+    work, original = Power(mouse, random.Random(0)), dict(mouse.state)
+    assert not scene.attempt(Cut('killed', 8), work.change, mouse, path)
+    assert mouse.state != original
+    transaction = PowerTransaction(mouse, path, mouse.serial)
+    mouse.state[SLEEP] = (700).to_bytes(2, 'big')
+    assert not scene.attempt(Cut('killed', 6), lambda: transaction.restore(json.loads(path.read_text())))
+    assert 'idle_sleep_seconds' in json.loads(path.read_text())['kept']
+    mouse.state[SLEEP] = original[SLEEP]
+    assert transaction.restore(json.loads(path.read_text()))['status'] == 'restored-readback-verified'
+    assert mouse.state == original
+
+
+@pytest.mark.parametrize('kept', [None, {'dpi': 'zz'}, {'dpi': 5}, []])
+def test_a_journal_of_an_older_release_is_restored_and_a_damaged_one_refused(sensitivity, kept):
+    original = sensitivity.cut_off()
+    document = json.loads(sensitivity.path.read_text())
+    assert 'kept' not in document  # As older releases leave it. Only a restore adds it.
+    if kept is None:
+        assert sensitivity.restore()['changed_since'] == ['dpi']
+        assert sensitivity.mouse.state == original | {DPI: dpi_raw(2400, 2400)}
+    else:
+        sensitivity.path.write_text(json.dumps(document | {'kept': kept}))
+        before = dict(sensitivity.mouse.state)
+        with pytest.raises(ProtocolError, match='Malformed settings recovery values'):
+            sensitivity.restore()
+        assert sensitivity.mouse.state == before
 
 
 def rewriting(monkeypatch, change):

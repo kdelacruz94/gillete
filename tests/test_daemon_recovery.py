@@ -3,6 +3,8 @@
 import asyncio
 import errno
 import logging
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +13,7 @@ from gillete import journals, service
 from gillete.device_session import DeviceSession
 from gillete.session_errors import retryable_session_error
 from gillete.devices import Device
-from gillete.driver_mode import ModeLease
+from gillete.driver_mode import ModeLease, UNFINISHED
 from gillete.engine import Engine
 from gillete.focus import ProfileCoordinator
 from gillete.keyboard_map import KeyboardLost, KeyboardMap
@@ -218,6 +220,34 @@ def test_journals_prune_keep_zero_deletes_all_other_finished(tmp_path):
     removed = journals.prune(tmp_path, 'driver-mode', keep=0, finished_now=kept)
     assert set(removed) == {old1, old2}
     assert kept.exists()
+
+
+@pytest.mark.parametrize('kind', journals.SERVICE_NAMES)
+def test_the_cleanup_never_deletes_a_journal_that_still_has_something_to_restore(tmp_path, kind):
+    """Older than all of the finished ones, of which there are more than are kept."""
+    unfinished = UNFINISHED if kind == 'driver-mode' else sorted(journals.INTERRUPTED)
+    name = journals.SERVICE_NAMES[kind]
+
+    def journal(label, status, age):
+        path = tmp_path / f'{name}-{label}.json'
+        document = {'version': 1, 'kind': kind, 'status': status, 'owner': 'service', 'product': 0xE8}
+        durable_json(path, document)
+        path.with_suffix('.lock').touch()
+        for file in (path, path.with_suffix('.lock')):
+            os.utime(file, (time.time() - age, time.time() - age))
+        return path, document
+    owed = [journal(status, status, 90_000 + age)[0] for age, status in enumerate(unfinished)]
+    damaged = tmp_path / f'{name}-damaged.json'
+    damaged.write_text('{"version": 1, "status": "prepa')
+    os.utime(damaged, (0, 0))
+    before = {path: path.read_bytes() for path in [*owed, damaged]}
+    status = 'normal-mode-restored' if kind == 'driver-mode' else 'applied-readback-verified'
+    done = [journal(f'{number:02}', status, 1000 - number) for number in range(journals.KEEP + 5)]
+    journals.finished(*done[-1])  # What every journal does when it ends.
+    assert {path: path.read_bytes() for path in before} == before
+    assert all(path.with_suffix('.lock').exists() for path in owed)
+    assert [entry['path'] for entry in journals.scan_interrupted(tmp_path)] == sorted(map(str, owed))
+    assert [path for path, _document in done if path.exists()] == [path for path, _document in done[-journals.KEEP:]]
 
 
 def test_unrecognized_keyboard_usage_is_retryable_unexpected_input():

@@ -12,6 +12,7 @@ unchanged and an older Gillete simply ignores this one.
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 from .model import MODELS
 from .durable import durable_json
@@ -43,6 +44,10 @@ def default_entry():
     return {'dpi': None, 'keep_dpi': True, 'profile_polling': {}, 'profile_sensitivity': {}}
 
 
+def default_options():
+    return {'inter_device_hypershift': False, 'notifications': True}
+
+
 def valid_pair(value):
     return (isinstance(value, (list, tuple)) and len(value) == 2
             and all(type(v) is int and 100 <= v <= DPI_LIMIT for v in value))
@@ -69,15 +74,16 @@ def valid_profile_sensitivity(value):
 class DevicePreferences:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self.entries = None
-        self.options = {'inter_device_hypershift': False, 'notifications': True}
+        self.entries: dict[str, dict[str, Any]] = {model: default_entry() for model in MODELS}
+        self.options = default_options()
+        # Until the file was read once, because it is missing, damaged or still being written, the defaults
+        # above count. What is set meanwhile is kept here as well, and is made again on what the file holds.
+        self.unread = True
+        self.changes: dict[tuple[str, ...], Any] = {}
+        self.tried: object = ()  # What the file looked like at the last try; nothing looks like this.
 
     def read_document(self):
-        try:
-            raw = read_capped_bytes(self.path, MAX_BYTES)
-        except FileNotFoundError:
-            return {}, {}
-        data = json.loads(raw)
+        data = json.loads(read_capped_bytes(self.path, MAX_BYTES))
         if (not isinstance(data, dict) or not {'version', 'mice'} <= set(data)
                 or set(data) - {'version', 'mice', 'options'}
                 or type(data['version']) is not int or data['version'] != VERSION
@@ -86,37 +92,73 @@ class DevicePreferences:
             raise ValueError('unrecognized contents')
         return data['mice'], data.get('options', {})
 
-    def read_mice(self):
-        return self.read_document()[0]
+    def read(self):
+        """Take over what the file holds. When it cannot be read, everything stays as it is."""
+        mice, options = self.read_document()
+        self.entries, self.options = {model: default_entry() for model in MODELS}, default_options()
+        for name in self.options:
+            if type(options.get(name)) is bool:
+                self.options[name] = options[name]
+        for model, entry in mice.items():
+            if model not in MODELS or not isinstance(entry, dict):
+                continue
+            if valid_pair(entry.get('dpi')):
+                self.entries[model]['dpi'] = tuple(entry['dpi'])
+            if type(entry.get('keep_dpi')) is bool:
+                self.entries[model]['keep_dpi'] = entry['keep_dpi']
+            polling_map = valid_profile_polling(entry.get('profile_polling'))
+            if polling_map is not None:
+                self.entries[model]['profile_polling'] = polling_map
+            sens_map = valid_profile_sensitivity(entry.get('profile_sensitivity'))
+            if sens_map is not None:
+                self.entries[model]['profile_sensitivity'] = sens_map
+        self.unread = False
+
+    def appearance(self):
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return None
+        return stat.st_ino, stat.st_ctime_ns, stat.st_size
 
     def load(self):
-        """Read the file once; a missing or damaged file means the defaults."""
-        if self.entries is not None:
-            return self.entries
-        self.entries = {model: default_entry() for model in MODELS}
-        self.options = {'inter_device_hypershift': False, 'notifications': True}
-        try:
-            mice, options = self.read_document()
-            if type(options.get('inter_device_hypershift')) is bool:
-                self.options['inter_device_hypershift'] = options['inter_device_hypershift']
-            if type(options.get('notifications')) is bool:
-                self.options['notifications'] = options['notifications']
-            for model, entry in mice.items():
-                if model not in MODELS or not isinstance(entry, dict):
-                    continue
-                if valid_pair(entry.get('dpi')):
-                    self.entries[model]['dpi'] = tuple(entry['dpi'])
-                if type(entry.get('keep_dpi')) is bool:
-                    self.entries[model]['keep_dpi'] = entry['keep_dpi']
-                polling_map = valid_profile_polling(entry.get('profile_polling'))
-                if polling_map is not None:
-                    self.entries[model]['profile_polling'] = polling_map
-                sens_map = valid_profile_sensitivity(entry.get('profile_sensitivity'))
-                if sens_map is not None:
-                    self.entries[model]['profile_sensitivity'] = sens_map
-        except (OSError, ValueError, RecursionError) as error:
-            logger.warning('Device preferences in %s were not read (%s); using defaults', self.path, error)
+        """The preferences of each mouse. A file that could not be read is tried again once it has changed."""
+        if self.unread and (appearance := self.appearance()) != self.tried:
+            self.tried = appearance
+            try:
+                self.read()
+            except FileNotFoundError:
+                pass  # Nothing was saved yet, or the file is being replaced.
+            except (OSError, ValueError, RecursionError) as error:
+                logger.warning('Device preferences in %s were not read (%s); using defaults', self.path, error)
+            else:
+                self.make_again(self.changes)
+                self.changes = {}
         return self.entries
+
+    def put(self, value, *place):
+        """Set one value: an option, or something of a mouse or of a profile on it. None removes a profile's."""
+        if self.unread:
+            self.changes.pop(place, None)  # The order counts.
+            self.changes[place] = value
+        *outer, name = place
+        target: Any = {'options': self.options, **self.entries}
+        for step in outer:
+            target = target[step]
+        if value is None:
+            target.pop(name, None)
+        else:
+            target[name] = value
+
+    def make_again(self, changes):
+        """Changes that were made while the file could not be read, on top of what it holds."""
+        for place, value in changes.items():
+            model, name = place[:2]
+            if name == 'dpi' and not self.entries[model]['keep_dpi']:
+                continue  # As in remember().
+            if len(place) == 3 and place[2] not in self.entries[model][name] and len(self.entries[model][name]) >= MAX_TUNED:
+                continue  # One more, and none of them would be read again.
+            self.put(value, *place)
 
     def entry(self, model):
         raw = self.load()[model]
@@ -132,15 +174,17 @@ class DevicePreferences:
         if not isinstance(profile_id, str) or not 1 <= len(profile_id) <= 256:
             raise ValueError('Invalid profile ID')
         mapping = self.load()[model]['profile_polling']
+        changed = mapping.get(profile_id) != hz
         if hz is None:
-            return mapping.pop(profile_id, None) is not None
+            self.put(None, model, 'profile_polling', profile_id)
+            return changed
         if type(hz) is not int or hz not in POLLING:
             raise ValueError('Supported receiver polling rates are 125, 500 and 1000 Hz')
-        if mapping.get(profile_id) == hz:
+        if not changed:
             return False
         if len(mapping) >= MAX_TUNED and profile_id not in mapping:
             raise ValueError(f'At most {MAX_TUNED} profiles can have a polling rate of their own on each mouse')
-        mapping[profile_id] = hz
+        self.put(hz, model, 'profile_polling', profile_id)
         return True
 
     def profile_sensitivity(self, model) -> dict[str, int]:
@@ -154,14 +198,16 @@ class DevicePreferences:
             raise ValueError('Invalid profile ID')
         mapping = self.load()[model]['profile_sensitivity']
         if percent is None or percent == 100:
-            return mapping.pop(profile_id, None) is not None
+            changed = profile_id in mapping
+            self.put(None, model, 'profile_sensitivity', profile_id)
+            return changed
         if type(percent) is not int or not 25 <= percent <= 300:
             raise ValueError('Per-profile sensitivity must be an integer between 25 and 300 percent')
         if mapping.get(profile_id) == percent:
             return False
         if len(mapping) >= MAX_TUNED and profile_id not in mapping:
             raise ValueError(f'At most {MAX_TUNED} profiles can have a speed of their own on each mouse')
-        mapping[profile_id] = percent
+        self.put(percent, model, 'profile_sensitivity', profile_id)
         return True
 
     def inter_device_hypershift(self) -> bool:
@@ -173,7 +219,7 @@ class DevicePreferences:
         target = bool(enabled)
         if self.options.get('inter_device_hypershift', False) == target:
             return False
-        self.options['inter_device_hypershift'] = target
+        self.put(target, 'options', 'inter_device_hypershift')
         return True
 
     def notifications(self) -> bool:
@@ -185,7 +231,7 @@ class DevicePreferences:
         target = bool(enabled)
         if self.options.get('notifications', True) == target:
             return False
-        self.options['notifications'] = target
+        self.put(target, 'options', 'notifications')
         return True
 
     def restore_target(self, model):
@@ -199,14 +245,14 @@ class DevicePreferences:
         pair = tuple(pair)
         if not valid_pair(pair) or not entry['keep_dpi'] or entry['dpi'] == pair:
             return False
-        entry['dpi'] = pair
+        self.put(pair, model, 'dpi')
         return True
 
     def set_keep(self, model, keep, pair=None):
-        entry = self.load()[model]
-        entry['keep_dpi'] = bool(keep)
+        self.load()
+        self.put(bool(keep), model, 'keep_dpi')
         if keep and pair is not None and valid_pair(pair):
-            entry['dpi'] = tuple(pair)
+            self.put(tuple(pair), model, 'dpi')
 
     def document(self):
         doc = {'version': VERSION,
@@ -226,10 +272,28 @@ class DevicePreferences:
             doc['options'] = opts
         return doc
 
-    def save(self, document=None, *, writer=durable_json):
-        """Check the destination again in the worker, even if load used defaults."""
+    def snapshot(self):
+        """What to save, and, as long as the file was not read, the changes that led to it."""
+        document = self.document()
+        return document, dict(self.changes) if self.unread else None
+
+    def save(self, document=None, changes=None, *, writer=durable_json):
+        """Write a snapshot, in the worker. The file is read once more before that.
+
+        One that cannot be read is never replaced. One that can be, but could not when the snapshot was made,
+        holds what the snapshot has only defaults for: it keeps that, and gets the changes.
+        """
+        if document is None:
+            document, changes = self.snapshot()
+        saved = DevicePreferences(self.path)
         try:
-            self.read_mice()
+            saved.read()
+        except FileNotFoundError:
+            pass
         except (ValueError, RecursionError) as error:
             raise OSError(f'Refusing to replace {self.path}: {error}') from error
-        writer(self.path, self.document() if document is None else document)
+        else:
+            if changes is not None:
+                saved.make_again(changes)
+                document = saved.document()
+        writer(self.path, document)

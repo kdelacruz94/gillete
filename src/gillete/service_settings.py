@@ -91,9 +91,9 @@ class SettingsCommands:
 
     async def save(self):
         async with self.lock:
-            document = self.preferences.document()
+            snapshot = self.preferences.snapshot()
             try:
-                await asyncio.to_thread(self.preferences.save, document, writer=durable_json)
+                await asyncio.to_thread(self.preferences.save, *snapshot, writer=durable_json)
                 self.warning = ''
             except OSError as error:
                 self.warning = f'DPI preferences are in effect for this session only. Could not save: {error}'
@@ -188,12 +188,16 @@ class SettingsCommands:
                 or any(not isinstance(value, str) for value in reviewed.values())):
             raise ValueError('Invalid settings change')
         change = settings_draft(draft)
-        await session.apply_settings(reviewed, change)
-        if change.dpi is not None:
+        result = await session.apply_settings(reviewed, change)
+        # With another polling rate alone, nobody chose the DPI that is on the mouse, and it does not replace the
+        # saved one. The editor's dialog for stages and polling sends every field, so what was written counts, too.
+        only_polling = isinstance(result, dict) and set(result.get('after', ())) == {'polling'}
+        chosen = not only_polling and any(value is not None for value in (change.dpi, change.stages, change.active))
+        if chosen and change.dpi is not None:
             await self.save_if(self.preferences.remember(model, change.dpi))
         with already_saved(READ_BACK):
             view = await self.live_settings(model)
-        await self.save_if(self.preferences.remember(model, view['dpi']))
+        await self.save_if(chosen and self.preferences.remember(model, view['dpi']))
         return {**view, **self.view(model)}
 
     async def read_power(self, model, _request):
