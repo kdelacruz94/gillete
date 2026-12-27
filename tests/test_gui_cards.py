@@ -22,7 +22,7 @@ from gillete.gui_recording import RecordingDialog
 from gillete.gui_rule_preview import RulePreviewDialog
 from gillete.gui_settings import SettingsDialog
 from gillete.gui_standalone import StandaloneDialog
-from gillete.hardware_extras import ExtrasDraft
+from gillete.hardware_extras import ExtrasDraft, decode_wheel_button_modes
 from gillete.macro_library import library_path
 from gillete.model import MODELS, Action, sequence
 from gillete.power_controls import PowerDraft
@@ -167,6 +167,18 @@ def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monke
     assert card.summary.text() == 'Now: Smart Tracking on · lift-off 20, landing 5' and not card.edited()
     assert [box.value() for box in steps] == [20, 5]
     assert window.mice[V2].extras_card.lift_off.findData('separate') < 0 <= window.mice[V2].extras_card.lift_off.findData('asymmetric_1_2')
+
+
+def test_every_set_of_wheel_modes_can_be_chosen(window):
+    card = window.mice[V3].extras_card
+    offered = {card.wheel_button_modes.itemData(index) for index in range(card.wheel_button_modes.count())}
+    assert offered == {decode_wheel_button_modes(bytes((1, modes))) for modes in range(1, 8)}
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile', 'wheel_button_modes': 'tactile,precision_tactile'})
+    assert card.summary.text() == 'Now: wheel tactile · wheel button tactile and precision tactile'
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile', 'wheel_button_modes': 'tactile,free_spin,precision_tactile'})
+    assert card.summary.text() == 'Now: wheel tactile'
+    card.show_view({'product': 0xE8, 'wheel_mode': 'tactile'})
+    assert not card.wheel_button_modes.isVisibleTo(card.frame)
 
 
 def test_a_value_the_card_cannot_represent_is_left_alone(window):

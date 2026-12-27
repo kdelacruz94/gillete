@@ -52,7 +52,8 @@ V2, V3 = MODELS
 ANOTHER_VALUE = {  # Of every setting, than the one FakeHardwareIO starts with.
     PowerDraft: {'idle_sleep_seconds': 120, 'low_power_percent': 50, 'battery_curve': 'lithium',
                  'led_max_battery_brightness': 20, 'smart_illumination': 'half', 'rgb_brightness': 60, 'chroma_effect': 'spectrum'},
-    ExtrasDraft: {'wheel_mode': 'free_spin', 'smart_reel_auto': True, 'smart_reel_level': 4, 'scroll_stage': 'distinct',
+    ExtrasDraft: {'wheel_mode': 'free_spin', 'wheel_button_modes': 'tactile,precision_tactile', 'smart_reel_auto': True,
+                  'smart_reel_level': 4, 'scroll_stage': 'distinct',
                   'scroll_acceleration': True, 'scroll_accel_level': 4, 'scroll_browsing_mode': True, 'smart_tracking': False,
                   'lift_off_distance': 'low', 'lift_off_steps': 20, 'landing_steps': 5},
 }
@@ -98,6 +99,57 @@ def test_the_third_wheel_mode_is_precision_tactile_and_its_old_name_still_select
     assert 'smart_reel' not in parser.format_help()
     with pytest.raises(SystemExit):
         parser.parse_args(['--wheel-mode', 'ratchet'])
+
+
+def test_the_wheel_button_skips_the_modes_that_are_not_in_use(tmp_path):
+    io = FakeHardwareIO(0xE8)
+    controls = Controls(io, Snapshot(0xE8, V3, io.serial, 1, (1,), 1, set(), {}, {}, {}), tmp_path)
+
+    def presses(count):
+        for _ in range(count):
+            controls.native('wheel_mode_cycle')
+            yield read_extras(io)['wheel_mode']
+    controls.apply_extras(ExtrasDraft(wheel_button_modes='precision_tactile,tactile'))
+    assert read_extras(io)['wheel_button_modes'] == 'tactile,precision_tactile'
+    assert list(presses(3)) == ['precision_tactile', 'tactile', 'precision_tactile']
+    controls.apply_extras(ExtrasDraft(wheel_button_modes='precision_tactile'))
+    writes = len(io.writes)
+    assert list(presses(2)) == ['precision_tactile'] * 2 and len(io.writes) == writes
+    io.fail_getters.add((0x15, 0x8B))  # A mouse that does not say which: all of them, as before.
+    io.state[(0x15, 0x8B)] = b'\1\7'
+    assert list(presses(3)) == ['tactile', 'free_spin', 'precision_tactile']
+    io._exchange = lost(io._exchange, (0x15, 0x8B))
+    with pytest.raises(DeviceUnavailable):
+        controls.native('wheel_mode_cycle')
+
+
+def lost(exchange, getter):
+    def ask(command):
+        if (command.category, command.operation) == getter:
+            raise DeviceUnavailable('No answer')
+        return exchange(command)
+    return ask
+
+
+def test_taking_the_current_wheel_mode_out_of_use_goes_to_the_next_one_and_back(tmp_path):
+    """The V3 leaves the mode by itself, and acknowledges a mode that is not in use without going to it."""
+    io = FakeHardwareIO(0xE8)
+    path, _ = change(io, tmp_path, wheel_button_modes='free_spin,precision_tactile')
+    assert read_journal(path)['after'] == {'wheel_button_modes': '0106', 'wheel_mode': '0101'}
+    assert read_extras(io)['wheel_mode'] == 'free_spin'
+    for settings in ({'wheel_mode': 'tactile'}, {'wheel_mode': 'tactile', 'wheel_button_modes': 'free_spin'}):
+        with pytest.raises(ProtocolError, match='The wheel button skips tactile'):
+            change(io, tmp_path, **settings)
+    ExtrasTransaction(io, path, io.serial, mode=3).restore(read_journal(path))
+    assert (io.state[(0x15, 0x8B)], io.state[(2, 0xB0)]) == (b'\1\7', b'\1\0')
+    path, _ = change(io, tmp_path, wheel_button_modes='tactile,precision_tactile', wheel_mode='precision_tactile')
+    assert io.writes[-2:] == [(0x15, 0x0B, b'\1\5'), (2, 0x30, b'\1\2')]
+
+
+@pytest.mark.parametrize('modes', ['', 'tactile,', 'tactile, free_spin', 'all', ['tactile'], 7])
+def test_wheel_button_modes_that_say_nothing_clear_are_refused(modes):
+    with pytest.raises(ProtocolError, match='one or more of'):
+        encode_field('wheel_button_modes', modes)
 
 
 @pytest.mark.parametrize('setting', ['smart_reel_level', 'scroll_accel_level'])

@@ -42,6 +42,7 @@ class FakeHardwareIO:
             (0x15, 0x80): bytes((1, 1)),                 # standard preset
             (0x15, 0x87): bytes((1, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0)),
             (0x15, 0x88): bytes((0,)),                   # browsing mode off
+            (0x15, 0x8B): bytes((1, 7)),                 # all three wheel modes in use
             (0x0B, 0x83): bytes((0, 4, 1)),              # Smart Tracking on
             (0x0B, 0x8B): bytes((0, 4, 1, 1)),           # Lift-off symmetric medium (mode=1, height=1)
             (0x0B, 0x85): bytes((0, 4, 1)) + bytes(7),   # Steps of separate lift-off and landing distances
@@ -106,7 +107,16 @@ class FakeHardwareIO:
             return payload  # A wheel without haptic stages has no browsing mode either.
         if self.product == 0xE8 and cat == 0x0B:
             self.sensor(op, payload)
+        if (cat, op) == (0x15, 0x0B):
+            self.state[(0x15, 0x8B)] = payload
+            mode = self.state[(2, 0xB0)][1]
+            while not payload[1] >> mode & 1:  # It leaves a mode that is not in use any more by itself.
+                mode = (mode + 1) % 3
+            self.state[(2, 0xB0)] = bytes((1, mode))
+            return payload
         if (cat, op) == (2, 0x30):
+            if not self.state[(0x15, 0x8B)][1] >> payload[1] & 1:
+                return payload  # A mode that is not in use is acknowledged, and that is all.
             if self.wheel_drops:
                 self.wheel_drops -= 1
                 return payload

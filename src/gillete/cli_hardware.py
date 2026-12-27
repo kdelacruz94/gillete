@@ -73,6 +73,8 @@ EXTRAS_OPTIONS = (
     # argparse converts before it checks the choices, so the old name works without being offered.
     Option('--wheel-mode', 'wheel_mode', 'V3 Pro wheel mode', type=lambda name: WHEEL_MODE_ALIASES.get(name, name),
            choices=tuple(WHEEL_MODES.values())),
+    Option('--wheel-button-modes', 'wheel_button_modes', 'V3 Pro wheel modes that the button behind the wheel steps through, '
+           f'with commas between them (all: {",".join(WHEEL_MODES.values())}). The others cannot be chosen at all'),
     Option('--smart-reel-auto', 'smart_reel_auto', 'V3 Pro Smart-Reel auto-switch', on_off=True),
     Option('--smart-reel-level', 'smart_reel_level', 'V3 Pro Smart-Reel sensitivity (0..4); higher spins free more easily', type=int,
            choices=tuple(SCROLL_LEVELS)),
@@ -278,6 +280,7 @@ POWER_REPORT = (
 )
 EXTRAS_REPORT = (
     ('wheel_mode', 'Wheel mode', lambda v, _: v),
+    ('wheel_button_modes', 'Wheel button', lambda v, _: v.replace(',', ', ')),
     ('smart_reel_auto', 'Smart-Reel auto', lambda v, info: with_level(v, info, 'smart_reel_level')),
     ('smart_reel_level', 'Smart-Reel level', lambda v, info: None if 'smart_reel_auto' in info else v),
     ('scroll_stage', 'HyperScroll preset', lambda v, _: f"{v['name']} (stage {v['stage']})"),

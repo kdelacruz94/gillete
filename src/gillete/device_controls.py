@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .device_action_support import decode_wheel_mode
-from .hardware_extras import ExtrasTransaction
+from .hardware_extras import ExtrasTransaction, next_wheel_mode, wheel_modes_in_use
 from .journaled_write import DRIVER_MODE, NORMAL_MODE, JournaledWrite
 from .journals import new_journal, SERVICE
 from .power_controls import PowerTransaction
@@ -210,4 +210,4 @@ class Controls:
         self.require_writable()
         before = read_register(self.io, 'wheel_mode')
         mode = decode_wheel_mode(before)
-        self.write_setting('wheel_mode', before, bytes((1, (mode + 1) % 3)))
+        self.write_setting('wheel_mode', before, bytes((1, next_wheel_mode(mode, wheel_modes_in_use(self.io)))))

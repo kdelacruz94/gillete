@@ -5,6 +5,13 @@ Releases are numbered by the Arch package release: `gillete --version` prints
 
 ## Unreleased
 
+### Added
+
+- **Choose which modes the V3's wheel button uses**, for example only tactile and precision
+  tactile: **Wheel button uses** on Performance, or `gillete extras set --model v3
+  --wheel-button-modes tactile,precision_tactile`. The mouse keeps the choice. It does not
+  switch to a mode that the button skips, so the tray and the editor cannot choose it either.
+
 ### Fixed
 
 - **Saved DPI and per-profile polling rates could be lost.** When `devices.json` could

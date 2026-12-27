@@ -369,6 +369,7 @@ before that. The mouse looks the same in both cases. Pick the DPI once more afte
 
 The same goes for the V3's lift-off distance after a change of Smart Tracking was cut off. The mouse goes to
 High by itself when Smart Tracking is turned off, so the restore does not take High for a choice of yours.
+Nor does it take the wheel mode for one, after a change of the modes the wheel button uses was cut off.
 
 A change the service makes by itself (a saved DPI put back, a profile's polling rate)
 is not listed when the mouse goes away in the middle: the next session makes it again.
