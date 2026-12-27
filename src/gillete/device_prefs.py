@@ -1,9 +1,12 @@
-"""Per-mouse settings Gillete keeps on the computer: the DPI to put back.
+"""Per-mouse settings Gillete keeps on the computer: the DPI and the sensor settings to put back.
 
 While no session owns a mouse (just switched on, still waking, Gillete not
 running) its own DPI buttons change the DPI stored on it. When "keep DPI" is
 on, the service remembers the last DPI set through Gillete (the editor or a
 mapped DPI button) and sets it again whenever a session starts.
+
+The V2 turns Smart Tracking off when it is switched off, and its separate lift-off and landing
+distances need that. What was chosen in Gillete is remembered and set again as well.
 
 Kept in its own file next to profiles.json, so the profile file's schema is
 unchanged and an older Gillete simply ignores this one.
@@ -16,6 +19,7 @@ from typing import Any
 
 from .model import MODELS
 from .durable import durable_json
+from .hardware_extras import LANDING_STEPS, LIFT_STEPS
 from .profiles import read_capped_bytes
 from .settings import DPI_MAX, POLLING
 
@@ -41,7 +45,7 @@ def preference_path(profile_path: Path):
 
 
 def default_entry():
-    return {'dpi': None, 'keep_dpi': True, 'profile_polling': {}, 'profile_sensitivity': {}}
+    return {'dpi': None, 'keep_dpi': True, 'sensor': {}, 'profile_polling': {}, 'profile_sensitivity': {}}
 
 
 def default_options():
@@ -51,6 +55,17 @@ def default_options():
 def valid_pair(value):
     return (isinstance(value, (list, tuple)) and len(value) == 2
             and all(type(v) is int and 100 <= v <= DPI_LIMIT for v in value))
+
+
+def valid_sensor(value):
+    """Whether these are settings that sensor_to_restore gives."""
+    if not isinstance(value, dict) or value.get('smart_tracking') is not True:
+        return value == {}
+    lift, landing = value.get('lift_off_steps'), value.get('landing_steps')
+    return value.keys() == {'smart_tracking'} or (
+        value.keys() == {'smart_tracking', 'lift_off_distance', 'lift_off_steps', 'landing_steps'}
+        and value['lift_off_distance'] == 'separate' and type(lift) is int and type(landing) is int
+        and lift in LIFT_STEPS and landing in LANDING_STEPS and landing < lift)
 
 
 def valid_profile_id(value):
@@ -106,6 +121,8 @@ class DevicePreferences:
                 self.entries[model]['dpi'] = tuple(entry['dpi'])
             if type(entry.get('keep_dpi')) is bool:
                 self.entries[model]['keep_dpi'] = entry['keep_dpi']
+            if valid_sensor(entry.get('sensor')):
+                self.entries[model]['sensor'] = entry['sensor']
             polling_map = valid_profile_polling(entry.get('profile_polling'))
             if polling_map is not None:
                 self.entries[model]['profile_polling'] = polling_map
@@ -254,10 +271,21 @@ class DevicePreferences:
         if keep and pair is not None and valid_pair(pair):
             self.put(tuple(pair), model, 'dpi')
 
+    def sensor_target(self, model) -> dict:
+        """The sensor settings to make again after this mouse was switched off, or none."""
+        return dict(self.load()[model]['sensor'])
+
+    def remember_sensor(self, model, settings) -> bool:
+        if not valid_sensor(settings) or self.load()[model]['sensor'] == settings:
+            return False
+        self.put(dict(settings), model, 'sensor')
+        return True
+
     def document(self):
         doc = {'version': VERSION,
                'mice': {model: {'dpi': list(entry['dpi']) if entry['dpi'] else None,
                                 'keep_dpi': entry['keep_dpi'],
+                                **({'sensor': dict(entry['sensor'])} if entry['sensor'] else {}),
                                 **({'profile_polling': dict(sorted(entry['profile_polling'].items()))}
                                    if entry['profile_polling'] else {}),
                                 **({'profile_sensitivity': dict(sorted(entry['profile_sensitivity'].items()))}

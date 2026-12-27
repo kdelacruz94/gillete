@@ -148,11 +148,12 @@ def test_a_v3_on_its_cable_is_shown_but_never_written(window, monkeypatch, name)
     assert asked == []
 
 
-def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monkeypatch):
-    card = window.mice[V3].extras_card
-    separate = {'product': 0xE8, 'smart_tracking': True, 'lift_off_distance': {'distance': 'separate', 'lift': 20, 'landing': 5}}
+@pytest.mark.parametrize('model, product', [(V2, 0xB4), (V3, 0xE8)])
+def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monkeypatch, model, product):
+    card = window.mice[model].extras_card
+    separate = {'product': product, 'smart_tracking': True, 'lift_off_distance': {'distance': 'separate', 'lift': 20, 'landing': 5}}
     asked = service(monkeypatch, lambda *_: separate)
-    card.show_view({'product': 0xE8, 'smart_tracking': False, 'lift_off_distance': {'distance': 'medium'}})
+    card.show_view({'product': product, 'smart_tracking': False, 'lift_off_distance': {'distance': 'medium'}})
     steps = card.lift_steps, card.landing_steps
     assert not any(box.isEnabled() for box in steps)
     card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
@@ -163,10 +164,21 @@ def test_the_separate_distances_are_sent_only_when_they_are_chosen(window, monke
     card.lift_off.setCurrentIndex(card.lift_off.findData('separate'))
     card.apply_button.click()
     assert wait_for(lambda: card.job is None)
-    assert asked == [('extras-apply', V3, {'lift_off_distance': 'separate', 'lift_off_steps': 20})]
+    assert asked == [('extras-apply', model, {'lift_off_distance': 'separate', 'lift_off_steps': 20})]
     assert card.summary.text() == 'Now: Smart Tracking on · lift-off 20, landing 5' and not card.edited()
     assert [box.value() for box in steps] == [20, 5]
-    assert window.mice[V2].extras_card.lift_off.findData('separate') < 0 <= window.mice[V2].extras_card.lift_off.findData('asymmetric_1_2')
+    assert (card.lift_off.findData('asymmetric_1_2') >= 0) is (model == V2)
+
+
+def test_what_the_mouse_did_not_do_is_said_after_a_change(window, monkeypatch):
+    card = window.mice[V2].extras_card
+    still_on = {'product': 0xB4, 'smart_tracking': True, 'lift_off_distance': {'distance': 'medium'}}
+    service(monkeypatch, lambda *_: still_on | {'notice': 'Still on.'})
+    card.show_view(still_on)
+    card.smart_tracking.setChecked(False)
+    card.apply_button.click()
+    assert wait_for(lambda: card.job is None)
+    assert card.message.text() == 'Still on.' and card.smart_tracking.isChecked() and not card.unsaved()
 
 
 def test_every_set_of_wheel_modes_can_be_chosen(window):

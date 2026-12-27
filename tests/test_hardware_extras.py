@@ -35,7 +35,7 @@ from gillete.model import Action, ConfigurationError, Layers, MODELS, Profile
 from gillete.power_controls import POWER_SPECS, PowerDraft, PowerTransaction
 from gillete.power_reads import POWER_GETTERS, read_power
 from gillete.profiles import Configuration, ProfileStore
-from gillete.protocol import Command, DamagedReply, DeviceUnavailable, ProtocolError
+from gillete.protocol import Command, DamagedReply, DeviceUnavailable, ProtocolError, RecoveryRequired
 from gillete.reports import decode, decode_wired, is_wake_report, side_plate_notice
 from gillete.service import Daemon
 from gillete.shortcuts import describe
@@ -359,7 +359,7 @@ def test_extras_v2_and_wired_v3_boundaries(tmp_path):
     v2_io.fail_getters.add((0x0B, 0x8B))
     partial = read_extras(v2_io)
     assert 'lift_off_distance' in partial['unsupported']
-    assert partial['smart_tracking'] is False
+    assert partial['smart_tracking'] is True  # See test_the_v2_keeps_smart_tracking_on_until_it_is_switched_off.
 
 
 def change(io, folder, **settings):
@@ -371,9 +371,10 @@ def lift_off(io):
     return read_extras(io)['lift_off_distance']
 
 
-def test_the_v3_takes_separate_lift_off_and_landing_distances(tmp_path, capsys):
-    io = FakeHardwareIO(0xE8)
-    change(io, tmp_path, smart_tracking=False)
+@pytest.mark.parametrize('model, product', [(V2, 0xB4), (V3, 0xE8)])
+def test_separate_lift_off_and_landing_distances(tmp_path, capsys, model, product):
+    io = FakeHardwareIO(product)
+    io.state[(0x0B, 0x83)] = bytes((0, 4, 0))
     first, status = change(io, tmp_path, lift_off_distance='separate')
     assert status == 'applied-readback-verified' and lift_off(io) == {
         'mode': 4, 'height': 0, 'asymmetric': True, 'distance': 'separate', 'lift': 13, 'landing': 12}
@@ -383,14 +384,14 @@ def test_the_v3_takes_separate_lift_off_and_landing_distances(tmp_path, capsys):
     assert (lift_off(io)['lift'], lift_off(io)['landing']) == (26, 25)
     assert io.writes[-2:] == [(0x0B, 0x0B, b'\0\4\4\0'), (0x0B, 0x05, b'\0\4\x19\x18')]
     assert change(io, tmp_path, lift_off_distance='separate')[1] == 'unchanged'  # It keeps the steps that are there.
-    print_extras_report({V3: read_extras(io)}, MODEL_NAMES)
+    print_extras_report({model: read_extras(io)}, MODEL_NAMES)
     assert 'Lift-off distance:  separate (lift-off 26, landing 25)' in capsys.readouterr().out
     other, _ = change(io, tmp_path, lift_off_distance='low')
     assert lift_off(io)['distance'] == 'low'
     ExtrasTransaction(io, other, io.serial, mode=3).restore(read_journal(other))
     assert (lift_off(io)['lift'], lift_off(io)['landing']) == (26, 25)
     ExtrasTransaction(io, first, io.serial, mode=3).restore(read_journal(first))
-    assert lift_off(io)['distance'] == 'medium' and read_extras(io)['smart_tracking'] is False
+    assert lift_off(io)['distance'] == 'medium' and read_extras(io)['smart_tracking'] is (product == 0xB4)
 
 
 @pytest.mark.parametrize('settings, why', [
@@ -406,13 +407,52 @@ def test_lift_off_distances_the_v3_does_not_have_are_refused(tmp_path, settings,
     assert not io.writes and not list(tmp_path.glob('*.json'))
 
 
-def test_the_v2_keeps_its_asymmetric_pairs_and_has_no_separate_distances(tmp_path):
+def test_the_v2_keeps_its_asymmetric_pairs(tmp_path):
     io = FakeHardwareIO(0xB4)
     change(io, tmp_path, lift_off_distance='asymmetric_1_3')
     assert lift_off(io)['distance'] == 'asymmetric_1_3' and [write[:2] for write in io.writes] == [(0x0B, 0x0B)]
-    for settings in ({'lift_off_distance': 'separate'}, {'lift_off_steps': 9}):
-        with pytest.raises(ProtocolError, match='only on the wireless V3'):
-            change(io, tmp_path, **settings)
+
+
+def test_the_v2_keeps_smart_tracking_on_until_it_is_switched_off(tmp_path):
+    """It confirms the command and does nothing, which was taken for a failed change that could not be undone either."""
+    io = FakeHardwareIO(0xB4)
+    assert change(io, tmp_path, smart_tracking=False)[1] == 'unchanged' and not io.writes
+    path, status = change(io, tmp_path, smart_tracking=False, lift_off_distance='low')
+    assert status == 'applied-readback-verified' and lift_off(io)['distance'] == 'low'
+    assert set(read_journal(path)['before']) == {'lift_off_distance'}
+    change(io, tmp_path, lift_off_distance='separate')
+    with pytest.raises(ProtocolError, match='Choose low, medium or high'):
+        change(io, tmp_path, smart_tracking=False)
+
+
+def test_the_v2_can_undo_turning_smart_tracking_on(tmp_path):
+    io = FakeHardwareIO(0xB4)
+    io.switched_off_and_on()
+    io.mode = 3
+    io.mismatch_setters.add((0x0B, 0x05))  # The last step of the change fails.
+    path = tmp_path / 'change.json'
+    with pytest.raises(ProtocolError, match='readback mismatch') as failure:
+        ExtrasTransaction(io, path, io.serial, mode=3).apply(ExtrasDraft(lift_off_steps=20, landing_steps=5))
+    assert not isinstance(failure.value, RecoveryRequired)
+    assert read_journal(path)['status'] == 'rolled-back-readback-verified' and lift_off(io)['distance'] == 'medium'
+
+
+def test_separate_distances_need_smart_tracking_again_after_the_v2_was_switched_off(tmp_path):
+    def distances():
+        return lift_off(io)['lift'], lift_off(io)['landing']
+    io = FakeHardwareIO(0xB4)
+    io.state[(0x0B, 0x8B)] = bytes((0, 4, 4, 0))
+    assert distances() == (1, 1)  # What a mouse has that was not told any.
+    change(io, tmp_path, lift_off_distance='separate')
+    assert distances() == (13, 12)
+    # A change cut off by the switch itself: the original is written back, though it needs Smart Tracking again.
+    path, _ = change(io, tmp_path, lift_off_steps=20, landing_steps=5)
+    document = read_journal(path) | {'status': 'restore-required'}
+    io.switched_off_and_on()
+    io.mode = 3
+    assert distances() == (20, 5) and read_extras(io)['smart_tracking'] is False
+    assert ExtrasTransaction(io, path, io.serial, mode=3).restore(document)['changed_since'] == []
+    assert distances() == (13, 12) and read_extras(io)['smart_tracking'] is True
 
 
 def test_turning_smart_tracking_off_keeps_the_lift_off_distance(tmp_path):

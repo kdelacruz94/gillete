@@ -17,9 +17,15 @@ own checks. The guides themselves are not stored in the repository.
   is 1 (bottom), 2, 3 (top); then 4–6, 7–9, and 10–12 at the rear.
 - **Underside:** slider switch Bluetooth / Off / HyperSpeed 2.4 GHz.
 - **Power:** one AA battery; about 250 h on 2.4 GHz, 400 h on Bluetooth. Razer's guide
-  allows alkaline and lithium cells only. The mouse also has a discharge curve for NiMH
-  rechargeable cells, which the power card offers under **Battery type**; it does not
-  charge them. There is no cable mode. The dongle is stored under the top cover.
+  allows alkaline and lithium cells only. The mouse does not charge rechargeable ones. The power
+  card offers a **Battery type** if the firmware has discharge curves (`07:94`); firmware 0101 has none,
+  and neither does Synapse. There is no cable mode. The dongle is stored under the top cover.
+- **Lift-off distance and Smart Tracking** (measured 2026-12-26): low, medium or high (`0B:0B` mode 1),
+  an asymmetric pair (mode 2), or separate lift-off and landing distances with the V3's commands and
+  limits (see there). Reading them back (`0B:85`) puts the mode and the height in front of the two
+  steps, one byte more than on the V3, and shows zeros while they are not used. **Smart Tracking** off
+  (`0B:03`) is confirmed and ignored once it is on. Switching the mouse off and on turns it off;
+  the lift-off setting, separate steps included, DPI, stages, polling rate, sleep timer and low power stay.
 - **Bluetooth pairing:** hold side 12 + DPI up + DPI down for 3 s.
 - **Default DPI stages:** 400 / 800 / 1600 / 3200 / 6400. The owner's mouse is at 1800.
 

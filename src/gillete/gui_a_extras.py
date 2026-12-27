@@ -32,13 +32,15 @@ LIFT_OFF_ITEMS = (
     ('Medium (2 mm)', 'medium'),
     ('High (3 mm)', 'high'),
 )
+SEPARATE_ITEM = ('Separate lift-off and landing', 'separate')
 V2_LIFT_OFF_ITEMS = (
     *LIFT_OFF_ITEMS,
     ('Asymmetric (land 1 / lift 2)', 'asymmetric_1_2'),
     ('Asymmetric (land 1 / lift 3)', 'asymmetric_1_3'),
     ('Asymmetric (land 2 / lift 3)', 'asymmetric_2_3'),
+    SEPARATE_ITEM,
 )
-V3_LIFT_OFF_ITEMS = (*LIFT_OFF_ITEMS, ('Separate lift-off and landing', 'separate'))
+V3_LIFT_OFF_ITEMS = (*LIFT_OFF_ITEMS, SEPARATE_ITEM)
 
 
 def separate_step(name, start):
@@ -86,8 +88,7 @@ class HardwareExtrasCard(SettingsCard):
         labelled(sensor, 'Lift-off distance', self.lift_off, 'Optical sensor lift-off distance')
         sensor.addStretch(1)
         controls.addLayout(sensor)
-        if self.is_v3:
-            self.build_separate(controls)
+        self.build_separate(controls)
         self.fields += [
             Field('smart_tracking', self.smart_tracking, reported('smart_tracking', bool),
                   lambda on: f"Smart Tracking {'on' if on else 'off'}"),
@@ -98,9 +99,9 @@ class HardwareExtrasCard(SettingsCard):
     def build_separate(self, controls):
         steps = row()
         self.lift_steps = SettingSpin(LIFT_STEPS[0], LIFT_STEPS[-1])
-        labelled(steps, 'Lift-off at', self.lift_steps, 'V3 separate lift-off distance')
+        labelled(steps, 'Lift-off at', self.lift_steps, 'Separate lift-off distance')
         self.landing_steps = SettingSpin(LANDING_STEPS[0], LANDING_STEPS[-1])
-        labelled(steps, 'Landing at', self.landing_steps, 'V3 separate landing distance')
+        labelled(steps, 'Landing at', self.landing_steps, 'Separate landing distance')
         steps.addWidget(text('Landing has to be the lower one. Separate distances turn Smart Tracking on.',
                              muted=True, small=True))
         steps.addStretch(1)
@@ -113,13 +114,13 @@ class HardwareExtrasCard(SettingsCard):
 
     def edited(self):
         edits = super().edited()
-        if self.is_v3 and self.lift_off.currentData() != 'separate':
+        if self.lift_off.currentData() != 'separate':
             edits = {name: value for name, value in edits.items() if name not in ('lift_off_steps', 'landing_steps')}
         return edits
 
     def set_enabled(self, enabled):
         super().set_enabled(enabled)
-        if self.is_v3 and self.lift_off.currentData() != 'separate':
+        if self.lift_off.currentData() != 'separate':
             self.lift_steps.setEnabled(False)
             self.landing_steps.setEnabled(False)
 

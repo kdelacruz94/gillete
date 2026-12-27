@@ -50,6 +50,7 @@ async def taken_over(monkeypatch, tmp_path, model=V3, product=0xE8):
     monkeypatch.setattr(session.io, '_exchange', mouse._exchange)
     session.lease.document['product'] = product  # started_three changes the product after the start.
     session.controls = Controls(session.io, session.snapshot, tmp_path)  # Its stand-in has none.
+    session.sensor_target = daemon.create_session(model, session.device).sensor_target
 
     async def ask(command, **settings):
         return await daemon.command({'command': command, 'model': model, 'settings': settings})
@@ -142,6 +143,50 @@ def test_scroll_and_sensor_settings_reach_the_mouse(tmp_path, monkeypatch):
             assert after['outcome'] == 'applied-readback-verified' and after['wheel_mode'] == 'free_spin'
             assert mouse.state[2, 0xB0] == b'\1\1' and mouse.state[2, 0x96] == b'\1\1'
             assert mouse.state[7, 0x83] == (300).to_bytes(2, 'big')  # Nothing else.
+    asyncio.run(check())
+
+
+def test_the_v2_gets_its_sensor_settings_again_after_it_was_switched_off(tmp_path, monkeypatch):
+    def saved():
+        return json.loads((tmp_path / 'devices.json').read_text())['mice'][V2].get('sensor')
+
+    async def check():
+        async with taken_over(monkeypatch, tmp_path, V2, 0xB4) as (ask, mouse, session):
+            async def switched_off():
+                mouse.switched_off_and_on()
+                mouse.mode = 3
+                await session.restore_sensor()
+                return await ask('extras-read')
+            after = await ask('extras-apply', lift_off_steps=20, landing_steps=5)
+            separate = after['lift_off_distance']
+            assert after['smart_tracking'] is True and (separate['lift'], separate['landing']) == (20, 5)
+            assert saved() == {'smart_tracking': True, 'lift_off_distance': 'separate', 'lift_off_steps': 20, 'landing_steps': 5}
+            again = await switched_off()
+            assert again['smart_tracking'] is True and again['lift_off_distance'] == separate
+            writes = len(mouse.writes)
+            await session.restore_sensor()  # It only slept.
+            assert len(mouse.writes) == writes
+            chosen, mouse.state[0x0B, 0x8B] = mouse.state[0x0B, 0x8B], b'\0\4\1\2'  # In Synapse, say.
+            await session.restore_sensor()
+            assert len(mouse.writes) == writes
+            mouse.state[0x0B, 0x8B] = chosen
+            after = await ask('extras-apply', lift_off_distance='low')
+            assert 'notice' not in after and saved() == {'smart_tracking': True}
+            assert (await switched_off())['smart_tracking'] is True
+            after = await ask('extras-apply', smart_tracking=False)
+            assert after['smart_tracking'] is True and 'switch the mouse off and on' in after['notice'] and saved() is None
+            await ask('extras-apply', lift_off_distance='high')
+            assert saved() is None  # That Smart Tracking is still on is nobody's choice.
+            assert (await switched_off())['smart_tracking'] is False
+    asyncio.run(check())
+
+
+def test_the_v3_keeps_its_sensor_settings_by_itself(tmp_path, monkeypatch):
+    async def check():
+        async with taken_over(monkeypatch, tmp_path) as (ask, _, session):
+            assert 'notice' not in await ask('extras-apply', smart_tracking=False)
+            await ask('extras-apply', lift_off_distance='separate')
+            assert not session.sensor_target()
     asyncio.run(check())
 
 

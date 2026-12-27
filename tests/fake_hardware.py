@@ -1,5 +1,6 @@
 """A mouse in memory that answers the settings commands."""
 
+from gillete.hid import READ_COMMANDS
 from gillete.protocol import Command, DeviceStatusError, ProtocolError
 
 
@@ -54,6 +55,8 @@ class FakeHardwareIO:
     def execute(self, command: Command) -> bytes:
         if (command.category, command.operation) == (0, 0x84):
             return bytes((self.mode, 0))
+        if (command.category, command.operation) not in READ_COMMANDS:
+            raise ProtocolError('This transport permits read-only device queries')  # As the real one does.
         return self._exchange(command)
 
     def _exchange(self, command: Command) -> bytes:
@@ -69,6 +72,9 @@ class FakeHardwareIO:
         if (cat, op) == (2, 0xB0) and self.wheel_in_between:
             self.wheel_in_between = False
             return bytes((1, 1))
+        if (cat, op) == (0x0B, 0x85) and self.product == 0xB4:  # The V2 shows the steps only while it uses them.
+            lift, steps = self.state[(0x0B, 0x8B)], self.state[(0x0B, 0x85)]
+            return lift + (steps[3:5] if lift[2] == 4 else bytes(2)) + bytes(4)
         if (cat, op) in self.state:
             return self.state[(cat, op)]
         # Setters
@@ -105,8 +111,8 @@ class FakeHardwareIO:
             return payload
         if (cat, op) == (0x15, 0x08) and not self.state[(0x15, 0x80)][1]:
             return payload  # A wheel without haptic stages has no browsing mode either.
-        if self.product == 0xE8 and cat == 0x0B:
-            self.sensor(op, payload)
+        if cat == 0x0B and self.sensor(op, payload):
+            return payload
         if (cat, op) == (0x15, 0x0B):
             self.state[(0x15, 0x8B)] = payload
             mode = self.state[(2, 0xB0)][1]
@@ -131,9 +137,21 @@ class FakeHardwareIO:
         raise ProtocolError(f'Unexpected command ({cat:#x}, {op:#x})')
 
     def sensor(self, op, payload):
-        """What the V3 was seen to do on 2026-12-26 with Smart Tracking and the lift-off distance."""
-        separate = self.state[(0x0B, 0x83)][2] and self.state[(0x0B, 0x8B)][2] == 4
+        """What the mice were seen to do on 2026-12-26 with Smart Tracking and the lift-off distance.
+
+        Returns whether the command is confirmed and nothing else.
+        """
+        v2, tracking = self.product == 0xB4, self.state[(0x0B, 0x83)][2]
         if op == 0x03 and not payload[2]:
+            if v2:
+                return True
             self.state[(0x0B, 0x8B)] = bytes((0, 4, 1, 2))
-        if op == 0x0B and payload[2] == 2 or op == 0x05 and not separate:
+        if (op == 0x0B and payload[2] == 2 and not v2
+                or op == 0x05 and not (tracking and self.state[(0x0B, 0x8B)][2] == 4)):
             raise DeviceStatusError(3)
+        return False
+
+    def switched_off_and_on(self):
+        """The V2 keeps the lift-off setting over this, separate steps included, but not Smart Tracking."""
+        self.mode = 0
+        self.state[(0x0B, 0x83)] = bytes((0, 4, 0))

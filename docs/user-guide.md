@@ -405,7 +405,7 @@ extras` command read and change:
 | Haptic browsing mode | `--browsing-mode` | a wheel with presets; the V3's has none |
 | Smart Tracking | `--smart-tracking` | both |
 | Lift-off distance: low, medium or high, or an asymmetric pair on the V2 | `--lift-off` | both |
-| Separate lift-off and landing distances | `--lift-off-steps 2..26`, `--landing-steps 1..25` | V3 |
+| Separate lift-off and landing distances | `--lift-off-steps 2..26`, `--landing-steps 1..25` | both |
 
 ```bash
 gillete extras --model v3
@@ -413,9 +413,13 @@ gillete extras set --model v3 --wheel-mode free_spin --lift-off low
 gillete extras set --model v3 --lift-off-steps 13 --landing-steps 12
 ```
 
-With separate distances the V3 stops tracking at the lift-off distance when you raise it, and starts
+With separate distances the mouse stops tracking at the lift-off distance when you raise it, and starts
 again at the landing distance when you put it down. The landing distance has to be the lower one. They
 need Smart Tracking: choosing them turns it on, and to turn it off choose low, medium or high.
+
+The V2 turns Smart Tracking off only when you switch the mouse itself off and on. Turn it off in Gillete
+first: otherwise the service turns it on again when the mouse is back, together with the separate
+distances, which need it. The lift-off setting itself is stored on the mouse.
 
 The button behind the V3's wheel steps through the three wheel modes when its assignment
 is **Cycle wheel mode**. To skip one, choose the others under **Wheel button uses**. The mouse then
