@@ -4,7 +4,8 @@
 
 The profiles file is copied into a temporary store, the background service is
 replaced by a canned status, and device discovery returns two receivers. The
-pictures come from --images (the processed p-v2-top.png and friends).
+pictures come from --images: the folder the editor saves them in after downloading
+them, ~/.cache/gillete/devices.
 """
 
 import argparse
@@ -24,7 +25,16 @@ def main():
     parser.add_argument('--images', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
-    temp = Path(tempfile.mkdtemp(prefix='gillete-shots-'))
+    from gillete.device_images import DeviceImages, FILES
+    if missing := [FILES[key] for key in DeviceImages(override=args.images, cache=args.images).missing()]:
+        parser.error(f'{args.images} has no {", ".join(missing)}, or not in the proportions the editor makes. Open the '
+                     'editor once to download the pictures to ~/.cache/gillete/devices, and give that folder.')
+    with tempfile.TemporaryDirectory(prefix='gillete-shots-') as folder:
+        take(args, Path(folder))
+
+
+def take(args, temp):
+    """Open the editor with everything it writes in `temp`, and save the pictures."""
     for name in ('run', 'config', 'cache'):
         (temp / name).mkdir(mode=0o700)
     # QT_FONT_DPI=78 turns the offscreen default (12 pt) into the wireframe's 13 px text.
@@ -40,9 +50,9 @@ def main():
     from PySide6.QtGui import QPainter
     from PySide6.QtWidgets import QApplication
     from gillete import gui_diagnostics, gui_hardware
-    from gillete.devices import Device
     from gillete.device_images import DeviceImages
-    from gillete.gui import ActionDialog
+    from gillete.devices import Device
+    from gillete.gui_action_dialog import ActionDialog
     from gillete.model import MODELS
     from gillete.profiles import ProfileStore
 
@@ -57,7 +67,7 @@ def main():
     from gillete.gui_a import LayoutAWindow
 
     def status(focus):
-        device = lambda profile: {'requested': True, 'active': True, 'profile': profile, 'error': '',  # noqa: E731
+        device = lambda profile: {'requested': True, 'active': True, 'profile': profile, 'error': '',
                                   'mode': 'automatic', 'retry_in_ms': 0, 'action_error': '', 'transport': None}
         return {'running': True, 'focus_available': True, 'focus_pending': False, 'focus': focus,
                 'focus_error': '', 'suspend_monitor': True, 'configuration_error': '', 'startup_pending': [],
@@ -152,7 +162,6 @@ def main():
     bare.grab().save(str(args.out / 'A-no-pictures.png'))
     print('saved A-no-pictures')
     bare.close()
-    shutil.rmtree(temp, ignore_errors=True)
 
 
 if __name__ == '__main__':

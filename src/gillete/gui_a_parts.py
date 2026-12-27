@@ -2,10 +2,12 @@
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
+import shiboken6
 
-from .gui_a_style import ACCENT, BG, ERROR, MUTED, SHEET, palette
+from .gui_a_style import ACCENT, BG, ERROR, MUTED, palette, sheet
+from .gui_widgets import announce, restyle
 
 
 def mouse_mark():
@@ -56,15 +58,6 @@ class ElidedLabel(QLabel):
             painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, value)
 
 
-def restyle(widget, **properties):
-    if all(widget.property(name) == value for name, value in properties.items()):
-        return
-    for name, value in properties.items():
-        widget.setProperty(name, value)
-    widget.style().unpolish(widget)
-    widget.style().polish(widget)
-
-
 def text(value='', *, muted=False, small=False, heading=False, title=False, wrap=False, rich=False):
     label = QLabel(value)
     label.setTextFormat(Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
@@ -72,6 +65,16 @@ def text(value='', *, muted=False, small=False, heading=False, title=False, wrap
     for name, flag in (('muted', muted), ('small', small), ('heading', heading), ('title', title)):
         if flag:
             label.setProperty(name, True)
+    return label
+
+
+def labelled(layout, caption, widget, accessible_name, **style):
+    """A caption followed by its control; screen readers announce both names."""
+    label = text(caption, **style)
+    label.setBuddy(widget)
+    widget.setAccessibleName(accessible_name)
+    layout.addWidget(label)
+    layout.addWidget(widget)
     return label
 
 
@@ -106,10 +109,10 @@ def card(title=None, subtitle=None):
     return frame, layout
 
 
-def test_window_layout(window, title, status):
+def check_window_layout(window, title, status):
     """Keep readiness, the requested input and the observation log visually distinct."""
     window.setPalette(palette())
-    window.setStyleSheet(SHEET)
+    window.setStyleSheet(sheet())
     window.setWindowIcon(QIcon(mouse_mark()))
     layout = QVBoxLayout(window)
     layout.setContentsMargins(22, 18, 22, 18)
@@ -193,7 +196,12 @@ class LayerChoice(Choice):
 
 
 class Toast(QFrame):
-    """A short message near the bottom of the window, optionally with Undo."""
+    """A short message near the bottom of the window, optionally with Undo.
+
+    It goes after a few seconds, but not from under the pointer or the keyboard focus. An error stays
+    until it is dismissed or the next message takes its place. Screen readers are told about each.
+    When it goes while Undo or Dismiss has the keyboard focus, the focus returns to where it was before.
+    """
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -205,26 +213,59 @@ class Toast(QFrame):
         layout.addWidget(self.message)
         self.dot = text('·', muted=True)
         layout.addWidget(self.dot)
-        self.undo = push('Undo', link=True)
+        self.undo = push('Undo', self.run_undo, link=True)
         layout.addWidget(self.undo)
+        self.dismiss = push('Dismiss', self.close_up, link=True)
+        layout.addWidget(self.dismiss)
         self.callback = None
-        self.undo.clicked.connect(self.run_undo)
+        self.came_from: QWidget | None = None
+        if isinstance(application := QApplication.instance(), QApplication):
+            application.focusChanged.connect(self.focus_changed)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.hide)
+        self.timer.timeout.connect(self.time_out)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.hide()
 
-    def show_message(self, message, undo=None, timeout=8000):
+    def show_message(self, message, *, undo=None, error=False, timeout=8000):
         self.message.setText(message)
         self.callback = undo
-        self.dot.setVisible(undo is not None)
+        if (self.undo.hasFocus() and undo is None) or (self.dismiss.hasFocus() and not error):
+            self.give_focus_back()
+        self.dot.setVisible(undo is not None or error)
         self.undo.setVisible(undo is not None)
+        self.dismiss.setVisible(error)
+        restyle(self, error=error)
         self.adjustSize()
         self.place()
         self.show()
         self.raise_()
-        self.timer.start(timeout)
+        if error:
+            self.timer.stop()
+        else:
+            self.timer.start(timeout)
+        announce(self, message, urgent=error)
+
+    def focus_changed(self, old, new):
+        if new is not None and self.isAncestorOf(new) and old is not None and not self.isAncestorOf(old):
+            self.came_from = old
+
+    def give_focus_back(self):
+        before, self.came_from = self.came_from, None
+        if before is not None and shiboken6.isValid(before) and before.isVisible() and before.isEnabled():
+            before.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def close_up(self):
+        if self.undo.hasFocus() or self.dismiss.hasFocus():
+            self.give_focus_back()
+        self.hide()
+
+    def time_out(self):
+        focus = QApplication.focusWidget()
+        if self.underMouse() or (focus is not None and self.isAncestorOf(focus)):
+            self.timer.start()  # Someone is reading it or about to choose Undo.
+        else:
+            self.hide()
 
     def place(self):
         parent = self.parentWidget()
@@ -238,6 +279,6 @@ class Toast(QFrame):
 
     def run_undo(self):
         callback, self.callback = self.callback, None
-        self.hide()
+        self.close_up()
         if callback is not None:
             callback()

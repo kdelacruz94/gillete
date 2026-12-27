@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -28,10 +29,19 @@ MODEL_CONTROLS = {
 }
 # This is a logical inventory, not a claim that every wire ID is verified.
 CONTROLS = frozenset(c for controls in MODEL_CONTROLS.values() for c in controls)
+# What a button is called wherever people read it. The profile files and the wire tables keep the keys.
+CONTROL_NAMES = {
+    'left_click': 'Left click', 'right_click': 'Right click', 'wheel_click': 'Wheel click',
+    'wheel_up': 'Wheel up', 'wheel_down': 'Wheel down', 'wheel_tilt_left': 'Tilt left',
+    'wheel_tilt_right': 'Tilt right', 'dpi_up': 'DPI up', 'dpi_down': 'DPI down',
+    'ring_finger': 'Ring finger', 'top_front': 'Scroll mode', 'top_rear': 'AI Prompt',
+    'profile_button': 'Profile button', **{f'side_{i}': f'Side {i}' for i in range(1, 13)},
+}
 ACTION_KINDS = frozenset({"passthrough", "disabled", "keys", "macro", "turbo",
                           "hypershift", "profile", "launch", "scroll", "dpi", "device"})
 STANDALONE_KINDS = frozenset({'passthrough', 'disabled', 'keys', 'hypershift', 'scroll', 'dpi', 'device'})
 DPI_TARGETS = frozenset({"up", "down", "cycle_up", "cycle_down", "clutch", "on_the_fly"})
+DEVICE_TARGETS = frozenset({"wheel_mode_cycle", "onboard_profile_cycle", "scroll_stage_up", "scroll_stage_down"})
 PROFILE_TARGETS = frozenset({":next", ":prev", ":automatic"})
 CLUTCH_DEFAULT = 50
 # Fields that only some kinds use. Parsing resets them to their defaults for
@@ -92,6 +102,9 @@ def object_fields(data: Any, allowed: set[str] | frozenset[str], context: str) -
     return data
 
 
+RELATIVE_AXES = frozenset({"REL_X", "REL_Y", "REL_WHEEL", "REL_HWHEEL"})
+
+
 @dataclass(frozen=True)
 class Step:
     FIELDS = frozenset({"kind", "key", "milliseconds", "axis", "value"})
@@ -109,7 +122,7 @@ class Step:
         elif self.kind == "wait":
             integer(self.milliseconds, "Delay", 0, 3_600_000)
         else:
-            if self.axis not in {"REL_X", "REL_Y", "REL_WHEEL", "REL_HWHEEL"}:
+            if self.axis not in RELATIVE_AXES:
                 raise ConfigurationError("Unsupported relative axis")
             integer(self.value, "Relative value", -32767, 32767)
 
@@ -137,6 +150,9 @@ class Action:
     value: int = 1
     desktop_id: str = ""
 
+    def __deepcopy__(self, _memo):
+        return self  # Nothing in it can change, and every copy of the profiles would make thousands.
+
     def __post_init__(self):
         if self.kind not in ACTION_KINDS:
             raise ConfigurationError(f"Unknown action: {self.kind}")
@@ -149,58 +165,9 @@ class Action:
         integer(self.press_ms, "Press duration", 1, 60_000)
         if len(self.keys) > 32 or not distinct_keys(self.keys):
             raise ConfigurationError("Keys must be distinct (maximum 32)")
-        if self.kind in {"keys", "turbo"} and not self.keys:
-            raise ConfigurationError("A key/chord is required")
-        if self.kind == "turbo" and self.press_ms >= self.interval_ms:
-            raise ConfigurationError("Turbo interval must exceed its press duration")
-        if self.kind == "turbo" and self.playback not in {"held", "toggle"}:
-            raise ConfigurationError("Turbo playback must be held or toggle")
-        if self.kind == "hypershift" and self.playback not in {"held", "toggle"}:
-            raise ConfigurationError("HyperShift must be held or toggle")
-        if self.kind == "macro":
-            if not 1 <= len(self.steps) <= 10000:
-                raise ConfigurationError("Macros require 1..10000 steps")
-            held: set[int] = set()
-            for step in self.steps:
-                if step.kind == "down":
-                    code = key_code(step.key)
-                    if code in held:
-                        raise ConfigurationError(f"Duplicate key-down: {step.key}")
-                    held.add(code)
-                elif step.kind == "up":
-                    code = key_code(step.key)
-                    if code not in held:
-                        raise ConfigurationError(f"Unmatched key-up: {step.key}")
-                    held.remove(code)
-            if held:
-                raise ConfigurationError("A macro must release all of its keys")
-        if self.kind == "profile" and (not isinstance(self.target, str) or not self.target):
-            raise ConfigurationError("Choose a destination profile")
-        if self.kind == "dpi":
-            if self.target not in DPI_TARGETS:
-                raise ConfigurationError("Choose a valid DPI action")
-            if self.target == "clutch":
-                integer(self.value, "Sensitivity clutch (%)", 5, 200)
-        if self.kind == "device" and self.target not in {"wheel_mode_cycle", "onboard_profile_cycle",
-                                                         "scroll_stage_up", "scroll_stage_down"}:
-            raise ConfigurationError("Unknown native device action")
-        if self.kind == "scroll":
-            if self.axis not in {"REL_WHEEL", "REL_HWHEEL"}:
-                raise ConfigurationError("Choose vertical or horizontal scrolling")
-            integer(self.value, "Scroll amount", -120, 120)
-            if not self.value:
-                raise ConfigurationError("Scroll amount must be nonzero")
-            if self.playback not in {"once", "held", "toggle"}:
-                raise ConfigurationError("Scroll playback must be once, held or toggle")
-        if self.kind == "launch":
-            if self.desktop_id:
-                if (self.argv or not self.desktop_id.endswith('.desktop') or len(self.desktop_id) > 1024
-                        or any(c in self.desktop_id for c in '/\\\0\r\n')):
-                    raise ConfigurationError("Choose an installed application or an executable, not both")
-            elif not self.argv or len(self.argv) > 128 or any(
-                not isinstance(a, str) or "\0" in a or len(a) > 16384 for a in self.argv
-            ) or not self.argv[0]:
-                raise ConfigurationError("Launch needs an executable and valid arguments")
+        check = KIND_CHECKS.get(self.kind)
+        if check is not None:
+            check(self)
 
     @classmethod
     def parse(cls, data: Any) -> Action:
@@ -228,6 +195,89 @@ class Action:
         return data
 
 
+def check_keys(action: Action):
+    if not action.keys:
+        raise ConfigurationError("A key/chord is required")
+
+
+def check_turbo(action: Action):
+    check_keys(action)
+    if action.press_ms >= action.interval_ms:
+        raise ConfigurationError("Turbo interval must exceed its press duration")
+    if action.playback not in {"held", "toggle"}:
+        raise ConfigurationError("Turbo playback must be held or toggle")
+
+
+def check_hypershift(action: Action):
+    if action.playback not in {"held", "toggle"}:
+        raise ConfigurationError("HyperShift must be held or toggle")
+
+
+def check_macro(action: Action):
+    if not 1 <= len(action.steps) <= 10000:
+        raise ConfigurationError("Macros require 1..10000 steps")
+    held: set[int] = set()
+    for step in action.steps:
+        if step.kind == "down":
+            code = key_code(step.key)
+            if code in held:
+                raise ConfigurationError(f"Duplicate key-down: {step.key}")
+            held.add(code)
+        elif step.kind == "up":
+            code = key_code(step.key)
+            if code not in held:
+                raise ConfigurationError(f"Unmatched key-up: {step.key}")
+            held.remove(code)
+    if held:
+        raise ConfigurationError("A macro must release all of its keys")
+
+
+def check_profile(action: Action):
+    if not isinstance(action.target, str) or not action.target:
+        raise ConfigurationError("Choose a destination profile")
+
+
+def check_dpi(action: Action):
+    if action.target not in DPI_TARGETS:
+        raise ConfigurationError("Choose a valid DPI action")
+    if action.target == "clutch":
+        integer(action.value, "Sensitivity clutch (%)", 5, 200)
+
+
+def check_device(action: Action):
+    if action.target not in DEVICE_TARGETS:
+        raise ConfigurationError("Unknown native device action")
+
+
+def check_scroll(action: Action):
+    if action.axis not in {"REL_WHEEL", "REL_HWHEEL"}:
+        raise ConfigurationError("Choose vertical or horizontal scrolling")
+    integer(action.value, "Scroll amount", -120, 120)
+    if not action.value:
+        raise ConfigurationError("Scroll amount must be nonzero")
+    if action.playback not in {"once", "held", "toggle"}:
+        raise ConfigurationError("Scroll playback must be once, held or toggle")
+
+
+def check_launch(action: Action):
+    if action.desktop_id:
+        if (action.argv or not action.desktop_id.endswith('.desktop') or len(action.desktop_id) > 1024
+                or any(c in action.desktop_id for c in '/\\\0\r\n')):
+            raise ConfigurationError("Choose an installed application or an executable, not both")
+    elif not action.argv or len(action.argv) > 128 or any(
+        not isinstance(a, str) or "\0" in a or len(a) > 16384 for a in action.argv
+    ) or not action.argv[0]:
+        raise ConfigurationError("Launch needs an executable and valid arguments")
+
+
+# What each kind needs beyond the checks every action gets. passthrough and disabled need nothing.
+KIND_CHECKS: dict[str, Callable[[Action], None]] = {
+    "keys": check_keys, "turbo": check_turbo, "hypershift": check_hypershift, "macro": check_macro,
+    "profile": check_profile, "dpi": check_dpi, "device": check_device, "scroll": check_scroll,
+    "launch": check_launch,
+}
+
+
 def bindings(data: Any) -> dict[str, Action]:
     if not isinstance(data, dict) or set(data) - CONTROLS:
         raise ConfigurationError("Unknown physical control")
@@ -250,6 +300,10 @@ class Layers:
                 for name in ("normal", "shifted")}
 
 
+MAX_PROFILE_NAME = 256
+PASSTHROUGH, UNASSIGNED = Action(), Layers()  # Shared: a profile is resolved for every button on every check.
+
+
 @dataclass
 class Profile:
     FIELDS = frozenset({"id", "name", "common", "overrides", "standalone"})
@@ -262,7 +316,9 @@ class Profile:
     def __post_init__(self):
         if not isinstance(self.id, str) or not self.id or len(self.id) > 128:
             raise ConfigurationError("Invalid profile ID")
-        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 256:
+        if self.id.startswith(":"):
+            raise ConfigurationError("A profile ID cannot start with a colon: that marks :automatic, :next and :prev")
+        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > MAX_PROFILE_NAME:
             raise ConfigurationError("Invalid profile name")
         for choices in (self.overrides, self.standalone):
             if set(choices) - set(MODELS):
@@ -282,8 +338,8 @@ class Profile:
     def resolve(self, model: str, control: str, shifted: bool = False) -> Action:
         if model not in MODELS or control not in MODEL_CONTROLS[model]:
             raise ConfigurationError(f"Control {control} absent on {model}")
-        override = self.overrides.get(model, Layers())
-        normal = override.normal.get(control, self.common.normal.get(control, Action()))
+        override = self.overrides.get(model, UNASSIGNED)
+        normal = override.normal.get(control) or self.common.normal.get(control, PASSTHROUGH)
         if shifted and normal.kind != "hypershift":
             return override.shifted.get(control, self.common.shifted.get(control, normal))
         return normal

@@ -4,8 +4,8 @@
 #
 # To update, resolve the current releases of build, installer, setuptools and
 # wheel for the build interpreter's Python version and replace the pins below:
-#   printf 'build\ninstaller\nsetuptools\nwheel\n' > requirements-build.in
-#   uv pip compile --generate-hashes --python-version 3.14 --no-header requirements-build.in
+#   printf 'build\ninstaller\nsetuptools\nwheel\n' \
+#     | uv pip compile --generate-hashes --python-version 3.14 --no-header -
 build==1.6.1 \
     --hash=sha256:51cc11666391ab6f092070437ac747002ff46f3e4113a3622177ee6b488bfc53 \
     --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7

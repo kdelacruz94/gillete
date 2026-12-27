@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-import fcntl
 from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
-import time
 from types import MappingProxyType
 from typing import Any
 
+from .durable import file_lock, write_atomic
 from .model import ConfigurationError, MODELS, PROFILE_TARGETS, Profile, SCHEMA_VERSION, integer, object_fields
 from .stop_shortcut import DEFAULT as DEFAULT_STOP, StopShortcut
+
+
+# How long a save waits for another program's save of the same file.
+LOCK_SECONDS = 10.0
+MAX_PATTERN = 4096
+MAX_PRIORITY = 10_000
 
 
 def literal_pattern(value):
@@ -48,13 +51,15 @@ class Rule:
     def __post_init__(self):
         for name in ("profile", "app_class", "title", "executable", "model"):
             value = getattr(self, name)
-            if not isinstance(value, str) or len(value) > 4096:
+            if not isinstance(value, str):
                 raise ConfigurationError(f"Invalid rule {name}")
+            if len(value) > MAX_PATTERN:
+                raise ConfigurationError(f"The {name.replace('_', ' ')} of a rule can have at most {MAX_PATTERN} characters")
         if not self.profile or not any((self.app_class, self.title, self.executable)):
             raise ConfigurationError("Rules need a profile and at least one window condition")
         if self.model and self.model not in MODELS:
             raise ConfigurationError("Unknown rule device")
-        integer(self.priority, "Rule priority", -10000, 10000)
+        integer(self.priority, "Rule priority", -MAX_PRIORITY, MAX_PRIORITY)
         if type(self.enabled) is not bool:
             raise ConfigurationError('Rule enabled state must be true or false')
 
@@ -84,6 +89,8 @@ class Configuration:
     revision: int = 0
     startup_models: list[str] = field(default_factory=list)
     emergency_shortcut: str = DEFAULT_STOP
+    # Which file this was read from or saved as; '' for one made here. See ProfileStore.save.
+    digest: str = field(default='', compare=False, repr=False)
 
     def validate(self):
         integer(self.revision, "Revision", 0, 2**53 - 1)
@@ -228,6 +235,14 @@ def read_capped_bytes(path: Path, limit: int = MAX_BYTES) -> bytes:
     return data
 
 
+def encode_text(text: str) -> bytes:
+    """JSON can spell half of a character, which no file or window can show."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError as error:
+        raise ConfigurationError('A name or another text has a character that is not valid Unicode') from error
+
+
 def parse_bytes(data: bytes, source: Path | str = "profile file") -> Configuration:
     try:
         return Configuration.parse(json.loads(data))
@@ -243,60 +258,48 @@ class ProfileStore:
     def __init__(self, path: Path | None = None):
         self.path = path if path is not None else default_path()
 
-    def read(self) -> Configuration:
+    def read_saved(self) -> Configuration | None:
+        """The saved configuration, or None without a file: nothing was saved yet, or it was removed."""
         try:
             data = read_capped_bytes(self.path, self.MAX_BYTES)
         except FileNotFoundError:
-            return Configuration()
-        return parse_bytes(data, self.path)
+            return None
+        config = parse_bytes(data, self.path)
+        config.digest = hashlib.sha256(data).hexdigest()
+        return config
 
-    @contextmanager
-    def _lock(self, timeout: float | None = None):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as lock:
-            if timeout is None:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            else:
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Profiles are being saved by another program; try again") from None
-                        time.sleep(.05)
-            yield
+    def read(self) -> Configuration:
+        """The saved configuration, or the one Gillete starts with."""
+        return self.read_saved() or Configuration()
 
-    def save(self, config: Configuration, *, expected_revision: int, lock_timeout: float | None = None) -> bytes:
+    def read_for_pin(self) -> Configuration:
+        """The saved configuration. A pin never starts a new file: that would replace profiles that
+        are only missing for now, or that an open editor still holds."""
+        config = self.read_saved()
+        if config is None:
+            raise ConfigurationError('There is no profiles file to save the choice in. Save a change in the editor '
+                                     'first, or put the file back')
+        return config
+
+    def save(self, config: Configuration, *, expected_revision: int, lock_timeout: float = LOCK_SECONDS) -> bytes:
         """Write the configuration atomically and return the bytes written.
 
-        lock_timeout bounds the wait for another writer's file lock; None
-        waits as long as it takes.
+        lock_timeout bounds the wait for another writer. Raises ConflictError when the file on
+        disk is not the one this edit started from: another revision, or changed by something that
+        does not count revisions, such as a text editor or a synchronized folder.
         """
         config.validate()
-        with self._lock(lock_timeout):
-            if self.read().revision != expected_revision:
+        # One lock for the file, whether it is reached through a link or not.
+        with file_lock(self.path.resolve().with_suffix(".lock"), timeout=lock_timeout,
+                       busy="Profiles are being saved by another program; try again"):
+            saved = self.read()
+            if saved.revision != expected_revision or saved.digest and config.digest != saved.digest:
                 raise ConflictError("Profiles changed elsewhere. Reload before saving.")
             data = config.json()
             data["revision"] = expected_revision + 1
-            encoded = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+            encoded = encode_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
             if len(encoded) > self.MAX_BYTES:
                 raise ConfigurationError("Configuration exceeds size limit")
-            fd, name = tempfile.mkstemp(prefix=".profiles-", dir=self.path.parent)
-            try:
-                with os.fdopen(fd, "wb") as file:
-                    file.write(encoded)
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(name, self.path)
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            finally:
-                Path(name).unlink(missing_ok=True)
-            config.revision = data["revision"]
+            write_atomic(self.path, encoded)
+            config.revision, config.digest = data["revision"], hashlib.sha256(encoded).hexdigest()
             return encoded

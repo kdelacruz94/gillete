@@ -1,40 +1,25 @@
 import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
 
 from evdev import ecodes
 import pytest
 
 from gillete import hardware, stored_native as native
-from gillete.compile_onboard import CONTROL_IDS, encode_action
+from gillete.compile_onboard import CONTROL_IDS
+from gillete.device_session import DeviceSession
 from gillete.devices import Device
 from gillete.engine import Engine
-from gillete.hardware import Snapshot, load_snapshot, snapshot_document
+from gillete.focus import ProfileCoordinator
+from gillete.mouse_snapshot import load_snapshot, snapshot_document
 from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import Action, Layers, MODELS, Profile
-from gillete.onboard import Location
-from gillete.protocol import Command, DeviceUnavailable, ProtocolError
+from gillete.profiles import Configuration
+from gillete.protocol import Command, DamagedReply, DeviceStatusError, DeviceUnavailable, ProtocolError
+from gillete.session_errors import SessionInterrupted, retryable_session_error
 from gillete.stored_actions import from_snapshot
-from test_native_macro_probe import Mouse
-
-
-BODY = bytes.fromhex('017311500273')
-
-
-def setup():
-    mouse = Mouse()
-    for control in CONTROL_IDS[MODELS[1]].values():
-        for layer in (0, 1):
-            mouse.functions[1, control, layer] = encode_action(Action('keys', keys=('KEY_1',)), MODELS[1])
-    mouse.functions[1, 0x4B, 0] = mouse.functions[1, 0x4A, 1] = bytes.fromhex('03030007010000')
-    mouse.macros[7] = {'data': bytearray(BODY), 'metadata': bytearray(250)}
-    # The real adapter submits queries via the transport's framed exchange.
-    # This simulated mouse ordinarily uses that method for setters only.
-    mouse._exchange = mouse.execute
-    records = {Location(1, c, l): mouse.read_binding_record(1, c, l)
-               for c in CONTROL_IDS[MODELS[1]].values() for l in (0, 1)}
-    snapshot = Snapshot(0xE8, MODELS[1], mouse.serial, 1, (1,), 1,
-                        set(mouse.controls), records, {}, {'firmware': '0101'})
-    return mouse, snapshot
+from macro_helpers import BODY, stored_macro as setup
+from session_helpers import idle_mouse
 
 
 def test_single_keyboard_press_preserves_exact_delays_and_snapshot_round_trip():
@@ -173,7 +158,7 @@ def test_explicit_overrides_do_not_depend_on_unused_native_bodies():
 
 
 def test_software_acceptance_comparison_includes_captured_native_bodies():
-    from gillete.validation_plan import assert_unchanged
+    from gillete.lab.validation_plan import assert_unchanged
     mouse, snapshot = setup()
     snapshot.native_macros = native.read(mouse, snapshot)
     after = deepcopy(snapshot)
@@ -197,6 +182,25 @@ def test_optional_inspection_failure_preserves_bindings_and_cannot_publish_parti
     inspected = hardware.inspect(device)
     assert inspected.records == original and inspected.native_macros == {}
     assert 'timed out' in inspected.metadata['native_macro_error'] and not mouse.writes
+    assert 'timed out' in inspected.unread  # So a session that needs one reads the mouse again.
+
+
+@pytest.mark.parametrize('command', [(4, 0x85), (4, 0x86), (0, 0x81), (2, 0xB0)])
+@pytest.mark.parametrize('error, unread', [(DamagedReply('Every reply was damaged'), True), (DeviceStatusError(5), False)])
+def test_an_inspection_tells_what_the_mouse_lacks_from_what_it_could_not_read(monkeypatch, command, error, unread):
+    mouse, _ = setup()
+    execute = mouse.execute
+
+    def once(request):
+        asked = request.category, request.operation
+        if asked == command:
+            raise error
+        return {(7, 0x80): b'\0\x80', (2, 0xB0): b'\1\0'}.get(asked) or execute(request)
+    mouse.execute = once
+    monkeypatch.setattr(hardware, 'transport', lambda _: mouse)
+    inspected = hardware.inspect(Device(MODELS[1], 'Test Naga', '2.4 GHz', 0xE8, '/test', ''))
+    assert inspected.unread == (str(error) if unread else '')
+    assert str(error) in {**inspected.settings, **inspected.metadata}.values()
 
 
 def test_keep_stored_native_macro_runs_once_and_cancels_with_balanced_output():
@@ -218,4 +222,28 @@ def test_keep_stored_native_macro_runs_once_and_cancels_with_balanced_output():
         await asyncio.gather(*engine.macros.jobs.values())
         assert output.events[-2:] == [('key', ecodes.KEY_F24, 1), ('key', ecodes.KEY_F24, 0)]
         assert not mouse.writes
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('played_before', [True, False])
+def test_a_profile_published_while_the_mouse_is_taken_over_checks_only_macros_not_yet_checked(tmp_path, played_before):
+    async def check():
+        mouse, snapshot = setup()
+        snapshot.native_macros = native.read(mouse, snapshot)
+        names = {code: control for control, code in CONTROL_IDS[MODELS[1]].items()}
+        free = Layers(normal={names[0x4B]: Action('keys', keys=('KEY_B',))}, shifted={names[0x4A]: Action('keys', keys=('KEY_C',))})
+        overridden, kept = Configuration(profiles={'default': Profile('default', 'Default', free)}), Configuration()
+        session = DeviceSession(idle_mouse(MODELS[1]), ProfileCoordinator(Configuration()), tmp_path, None)
+        session.io, session.snapshot, session.engine = mouse, snapshot, SimpleNamespace(stored={})
+        await session.verify_required_macros(kept if played_before else overridden)
+        assert session.verified_macros == ({7} if played_before else set())
+        # From here on the mouse is in driver mode, in which it does not give its macros.
+        session.lease = SimpleNamespace(owed=True)
+        mouse.require_normal_mode = lambda: pytest.fail('The mouse is in driver mode')
+        if played_before:
+            await session.verify_required_macros(kept)
+        else:
+            with pytest.raises(SessionInterrupted) as refused:
+                await session.verify_required_macros(kept)
+            assert retryable_session_error(refused.value)  # The next session starts with these profiles.
     asyncio.run(check())

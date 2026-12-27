@@ -9,14 +9,15 @@ from gillete.device_action_support import support
 from gillete.device_session import DeviceSession
 from gillete.driver_mode import ModeLease
 from gillete.focus import ProfileCoordinator
-from gillete.hardware import read_journal
+from gillete.durable import read_journal
 from gillete.hid import CONFIG_INTERFACE, READ_CONFIG_INTERFACE, ReadOnlyHID
 from gillete.macros import RecordingOutput
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile
-from gillete.onboard import durable_json
+from gillete.durable import durable_json
 from gillete.profile_from_mouse import MouseProfileDraft
 from gillete.profiles import Configuration
 from gillete.protocol import Command, ProtocolError
+from gillete import recovery
 
 
 def test_ordinary_snapshot_and_copy_are_read_only_without_enabling_onboard_transport(connected):
@@ -39,7 +40,7 @@ def test_unverified_descriptor_driver_or_identity_is_rejected_before_queries(con
     elif changed=='usb-driver': report['descriptors']['00']['usb_driver']='other'
     elif changed=='product': device.product_id=0xE8
     elif changed=='model': device.model=MODELS[0]
-    else: monkeypatch.setattr(backend,'discover',lambda:[])
+    else: monkeypatch.setattr(backend,'discover',list)
     with pytest.raises((OSError,ProtocolError)): backend.inspect_device(device)
     assert not mouse.writes and len(mouse.commands)==before
 
@@ -97,7 +98,7 @@ def test_wired_write_and_recovery_entry_points_fail_before_any_transport_open(co
     durable_json(path,{'version':1,'kind':kind})
     for call in (lambda:hardware.apply(device,snapshot,Profile('x','X'),path),
                  lambda:hardware.apply_settings(device,snapshot,None,path),
-                 lambda:hardware.restore(device,path)):
+                 lambda:recovery.restore(device,path)):
         with pytest.raises(ProtocolError,match='[Ww]ired'): call()
     assert len(mouse.commands)==count and not mouse.writes
 
@@ -110,13 +111,13 @@ def test_owned_mode_recovery_is_idempotent_and_cannot_claim_another_active_journ
               'before':'0000','status':'driver-mode-active'}
     durable_json(path,document)
     mouse.mode=b'\3\0'
-    assert hardware.restore(device,path)['status']=='normal-mode-restored'
-    hardware.restore(device,path)
+    assert recovery.restore(device,path)['status']=='normal-mode-restored'
+    recovery.restore(device,path)
     assert [c.payload for c in mouse.writes]==[bytes(2)]
     other=path.parent/'mode-other.json'
     durable_json(other,document)
     mouse.mode=b'\3\0'
-    with pytest.raises(ProtocolError,match='not the active owned lease'): hardware.restore(device,path)
+    with pytest.raises(ProtocolError,match='not the active owned lease'): recovery.restore(device,path)
     assert len(mouse.writes)==1 and mouse.mode==b'\3\0'
 
 
@@ -136,10 +137,10 @@ def test_default_service_selects_wired_adapter_and_cleans_up_real_mode_lease(con
             super().__init__();self.keymap=self;self.closed=False
         async def prepare_keyboard(self): pass
         async def restore_keyboard(self): pass
-        async def watch(self): await asyncio.Event().wait()
+        async def watch(self, _wake, _sleeping): await asyncio.Event().wait()
         def close(self): self.closed=True
     monkeypatch.setattr(sessions,'UInputOutput',Output)
-    monkeypatch.setattr(DeviceSession,'open_inputs',lambda _:None)
+    monkeypatch.setattr('gillete.mouse_inputs.MouseInputs.open',lambda _:None)
     profile=Profile('default','Default',Layers(normal={c:Action('keys',keys=('KEY_A',)) for c in MODEL_CONTROLS[MODELS[1]]}))
     coordinator=ProfileCoordinator(Configuration(profiles={'default':profile}))
     coordinator.available=True
@@ -153,7 +154,7 @@ def test_default_service_selects_wired_adapter_and_cleans_up_real_mode_lease(con
                 await asyncio.sleep(.001)
             assert session.ready,session.error
             frame=session.hardware.decode(device.model,'02',bytes.fromhex('00001e0000000000'))
-            await session.frames.put((time.monotonic(),session.engine.generation,frame))
+            await session.stream.frames.put((time.monotonic(),session.engine.generation,frame))
             for _ in range(50):
                 if session.output.events: break
                 await asyncio.sleep(.001)

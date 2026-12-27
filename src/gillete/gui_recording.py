@@ -6,9 +6,11 @@ import time
 from pathlib import Path
 
 from evdev import InputDevice, ecodes, list_devices
-from PySide6.QtCore import QSocketNotifier
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout
+from PySide6.QtCore import QSocketNotifier, Qt
+from PySide6.QtWidgets import QCheckBox, QDialog, QFormLayout, QLabel, QPushButton, QVBoxLayout
 
+from .gui_review import size_dialog
+from .gui_widgets import announce, ComboBox, report, SpinBox
 from .recorder import Recorder
 
 
@@ -35,7 +37,7 @@ class RecordingDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Record a macro")
-        self.resize(530, 370)
+        size_dialog(self, 530, 370)
         self.action = None
         self.recorder = None
         self.sources = []
@@ -49,14 +51,15 @@ class RecordingDialog(QDialog):
                              "Input owned by another remapper may not be visible.")
         self.status.setWordWrap(True)
         self.status.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
+        self.status.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # Takes the focus while keys are recorded.
         layout.addWidget(self.status)
         self.movement = QCheckBox("Include pointer movement (optional)")
         layout.addWidget(self.movement)
         timing = QFormLayout()
-        self.timing = QComboBox()
+        self.timing = ComboBox()
         self.timing.addItems(['Recorded timing', 'Fixed delay between events'])
         timing.addRow('Timing', self.timing)
-        self.fixed_delay = QSpinBox()
+        self.fixed_delay = SpinBox()
         self.fixed_delay.setRange(0, 3_600_000)
         self.fixed_delay.setValue(100)
         self.fixed_delay.setSuffix(' ms')
@@ -118,12 +121,33 @@ class RecordingDialog(QDialog):
         if not self.sources:
             self.failed('No readable physical keyboard or mouse. Check input-device permissions.')
             return
-        self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.status.setFocus()  # Before Start goes off: Qt would move the focus to Discard, and Space would press it.
+        self.start_button.setEnabled(False)
         message = f"Recording from {len(self.sources)} input interfaces. Press F12 to finish."
         if failures:
             message += f"\n{len(failures)} interfaces were inaccessible."
         self.status.setText(message)
+        announce(self.status, message)
+
+    def keyPressEvent(self, event):
+        """While recording, a key is something to record: Esc must not close the dialog and lose it."""
+        if self.sources:
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        """The same goes for the desktop's own shortcut to close a window. A question would end up in the recording."""
+        if self.sources:
+            event.ignore()
+            report(self.status, 'Still recording. Press F12 to finish, or choose Discard.', error=True)
+        else:
+            super().closeEvent(event)
+
+    def focusNextPrevChild(self, forward):
+        """While recording, Tab is a key to record as well. Moving on, it would leave Space on a button."""
+        return not self.sources and super().focusNextPrevChild(forward)
 
     def drain(self, device):
         if device not in self.sources or self.recorder is None:
@@ -220,7 +244,9 @@ class RecordingDialog(QDialog):
         self.movement.setEnabled(True)
         self.timing.setEnabled(True)
         self.fixed_delay.setEnabled(self.timing.currentIndex() == 1)
-        self.status.setText(message + '\nYou can start a new recording or discard.')
+        message += '\nYou can start a new recording or discard.'
+        self.status.setText(message)
+        announce(self.status, message, urgent=True)
 
     def cleanup(self):
         for notifier in self.notifiers:

@@ -89,66 +89,78 @@ def test_every_workflow_action_is_pinned_to_a_commit():
         pytest.skip('the sdist carries no workflows')
     references = []
     for workflow in sorted(WORKFLOWS.glob('*.yml')):
-        for line in workflow.read_text(encoding='utf-8').splitlines():
-            if line.strip().startswith(('uses:', '- uses:')):
-                references.append(line.split('uses:', 1)[1].split('#', 1)[0].strip())
+        references += [line.split('uses:', 1)[1].split('#', 1)[0].strip()
+                       for line in workflow.read_text(encoding='utf-8').splitlines()
+                       if line.strip().startswith(('uses:', '- uses:'))]
     assert references
     for reference in references:
         assert re.search(r'@[0-9a-f]{40}$', reference), f'{reference} is not pinned to a commit'
 
 
-def test_the_local_gate_and_ci_take_ruff_from_the_same_pin():
-    pin = check.ruff_pin()
-    assert re.fullmatch(r'\d+\.\d+\.\d+', pin)
+@pytest.mark.parametrize('tool', ['ruff', 'ty'])
+def test_the_local_gate_and_ci_take_a_tool_from_the_same_pin(tool):
+    assert re.fullmatch(r'\d+\.\d+\.\d+', check.pinned(tool))
     if WORKFLOWS.is_dir():
         workflow = (WORKFLOWS / 'test.yml').read_text(encoding='utf-8')
-        assert 'pip install -r requirements-dev.txt' in workflow
-        assert 'ruff==' not in workflow and 'ruff@' not in workflow
+        assert 'pip install -r requirements-dev.txt' in workflow and f'{tool} check' in workflow
+        assert f'{tool}==' not in workflow and f'{tool}@' not in workflow
 
 
-def test_the_local_gate_uses_an_installed_ruff_only_at_the_pinned_version():
-    assert check.ruff_command('1.2.3', '1.2.3', None) == ['ruff', 'check']
-    assert check.ruff_command('1.2.3', '1.2.2', '/usr/bin/uv') == ['/usr/bin/uv', 'tool', 'run', 'ruff@1.2.3', 'check']
-    assert check.ruff_command('1.2.3', None, '/usr/bin/uv') == ['/usr/bin/uv', 'tool', 'run', 'ruff@1.2.3', 'check']
-    with pytest.raises(SystemExit) as refused:
-        check.ruff_command('1.2.3', '1.2.2', None)
-    assert 'ruff 1.2.3 is required' in str(refused.value)
+def test_the_local_gate_uses_an_installed_tool_only_at_the_pinned_version():
+    options = '--python', '/bin/py'
+    assert check.check_command('ty', '1.5.0', '1.5.0', None, *options) == ['ty', 'check', *options]
+    for found in ('1.4.0', None):
+        assert check.check_command('ty', '1.5.0', found, '/usr/bin/uv', *options) == [
+            '/usr/bin/uv', 'tool', 'run', 'ty@1.5.0', 'check', *options]
+    with pytest.raises(SystemExit, match=r'ruff 1\.2\.3 is required \(found: 1\.2\.2\)'):
+        check.check_command('ruff', '1.2.3', '1.2.2', None)
 
 
-def test_a_missing_or_doubled_ruff_pin_is_refused(tmp_path):
-    for body in ('pytest==9.2.0\n', 'ruff==1.0.0\nruff==1.0.1\n', 'ruff>=1.0\n'):
-        requirements = tmp_path / 'requirements-dev.txt'
+@pytest.mark.parametrize('output, code, version', [('ruff 1.2.3\n', 0, '1.2.3'), ('ty 1.2.3 (abc 2026-12-01)\n', 0, '1.2.3'),
+                                                   ('ruff 1.2.3\n', 1, None), ('', 0, None)])
+def test_the_version_of_an_installed_tool_is_read(monkeypatch, output, code, version):
+    monkeypatch.setattr(check.shutil, 'which', lambda _name: None)
+    assert check.installed('ruff') is None
+    monkeypatch.setattr(check.shutil, 'which', lambda _name: '/bin/tool')
+    monkeypatch.setattr(check.subprocess, 'run', lambda command, **_: subprocess.CompletedProcess(command, code, output))
+    assert check.installed('ruff') == version
+
+
+@pytest.mark.parametrize('tool', ['ruff', 'ty'])
+def test_a_missing_or_doubled_pin_is_refused(tmp_path, tool):
+    requirements = tmp_path / 'requirements-dev.txt'
+    for body in ('pytest==9.2.0\n', f'{tool}==1.0.0\n{tool}==1.0.1\n', f'{tool}>=1.0\n'):
         requirements.write_text(body, encoding='utf-8')
         with pytest.raises(SystemExit):
-            check.ruff_pin(requirements)
+            check.pinned(tool, requirements)
 
 
-def test_the_local_gate_and_ci_take_ty_from_the_same_pin():
-    pin = check.ty_pin()
-    assert re.fullmatch(r'\d+\.\d+\.\d+', pin)
-    if WORKFLOWS.is_dir():
-        workflow = (WORKFLOWS / 'test.yml').read_text(encoding='utf-8')
-        assert 'pip install -r requirements-dev.txt' in workflow
-        assert 'ty==' not in workflow and 'ty@' not in workflow
-        assert 'ty check' in workflow
+@pytest.mark.parametrize('failing', [None, 'ruff', 'ty', 'tests'])
+def test_the_gate_runs_lint_types_and_tests_and_stops_at_the_first_failure(monkeypatch, capsys, failing):
+    steps = []
+
+    def run(command, **_):
+        step = 'tests' if 'pytest' in command else 'ty' if any(word.startswith('ty') for word in command) else 'ruff'
+        steps.append(step)
+        return subprocess.CompletedProcess(command, 1 if step == failing else 0)
+    monkeypatch.setattr(check, 'installed', lambda _tool: None)
+    monkeypatch.setattr(check.shutil, 'which', lambda _name: '/usr/bin/uv')
+    monkeypatch.setattr(check.subprocess, 'run', run)
+    everything = ['ruff', 'ty', 'tests']
+    if failing:
+        with pytest.raises(SystemExit, match=f"FAILED at '{failing}'"):
+            check.main([])
+        assert steps == everything[:everything.index(failing) + 1]
+        assert 'ALL CHECKS PASSED' not in capsys.readouterr().out
+        return
+    assert check.main([]) == 0 and steps == everything
+    steps.clear()
+    assert check.main(['--lint-only']) == 0 and steps == ['ruff', 'ty']
 
 
-def test_the_local_gate_uses_an_installed_ty_only_at_the_pinned_version():
-    assert check.ty_command('1.5.0', '1.5.0', None, '/bin/py') == ['ty', 'check', '--python', '/bin/py']
-    assert check.ty_command('1.5.0', '1.4.0', '/usr/bin/uv', '/bin/py') == [
-        '/usr/bin/uv', 'tool', 'run', 'ty@1.5.0', 'check', '--python', '/bin/py'
-    ]
-    assert check.ty_command('1.5.0', None, '/usr/bin/uv', '/bin/py') == [
-        '/usr/bin/uv', 'tool', 'run', 'ty@1.5.0', 'check', '--python', '/bin/py'
-    ]
-    with pytest.raises(SystemExit) as refused:
-        check.ty_command('1.5.0', '1.4.0', None, '/bin/py')
-    assert 'ty 1.5.0 is required' in str(refused.value)
-
-
-def test_the_suite_uses_offscreen_qt_and_no_inherited_git_variables():
+def test_the_suite_uses_plain_offscreen_qt_and_no_inherited_git_variables():
     assert conftest.inherited_git_variables(os.environ) == []
-    assert os.environ['QT_QPA_PLATFORM'] == 'offscreen'
+    assert os.environ['QT_QPA_PLATFORM'] == 'offscreen' and 'QT_QPA_PLATFORMTHEME' not in os.environ
 
 
 def test_the_suite_is_isolated_from_the_launching_shell(tmp_path):
@@ -159,8 +171,9 @@ def test_the_suite_is_isolated_from_the_launching_shell(tmp_path):
         'GIT_INDEX_FILE': str(tmp_path / 'decoy.index'),
         'GIT_WORK_TREE': str(tmp_path),
         'QT_QPA_PLATFORM': 'wayland',
+        'QT_QPA_PLATFORMTHEME': 'qt6ct',
     }
-    inner = f'{Path(__file__).name}::test_the_suite_uses_offscreen_qt_and_no_inherited_git_variables'
+    inner = f'{Path(__file__).name}::test_the_suite_uses_plain_offscreen_qt_and_no_inherited_git_variables'
     # Verify the deliberately insecure directory even under a private umask.
     permissions = ('test_profile_selection.py::'
                    'test_offline_missing_profile_or_insecure_runtime_directory_cannot_mutate_preferences')
@@ -202,4 +215,5 @@ def test_hook_checks_only_the_selected_index(tmp_path):
         output = run.stdout + run.stderr
         assert expected in output, output[-1500:]
         assert (run.returncode == 0) == (staged == "good")
+        assert "CalledProcessError" not in output  # The failed step has said enough.
         assert target.read_text(encoding="utf-8") == disk

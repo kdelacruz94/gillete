@@ -2,95 +2,12 @@ import json
 
 import pytest
 
-from gillete import native_macro_probe as probe
+from gillete import native_state
+from gillete.lab import native_macro_probe as probe
 from gillete.hid import ReadOnlyHID
 from gillete.protocol import Command, DeviceUnavailable, ProtocolError
 from types import SimpleNamespace
-from test_dpi_probe import Mouse as SettingsMouse
-
-
-class Mouse(SettingsMouse):
-    def __init__(self):
-        super().__init__(0xE8)
-        self.assigned = (1,)
-        self.controls += (0xFE,)  # Unknown controls must also be checked for references.
-        self.functions, self.flags, self.macros = {}, {}, {}
-        self.fail_write = None
-        self.ignore = set()
-        self.journal = None
-        self.catalog_extra = False
-
-    def read_binding_record(self, bank, control, layer):
-        self.device_serial()
-        requested = bank
-        bank = bank or self.active
-        function = self.functions.get((bank, control, layer), bytes.fromhex('05020000000000'))
-        return bytes((requested, control, self.flags.get((bank, control), 0))) + function
-
-    def read_binding(self, bank, control, layer):
-        return self.read_binding_record(bank, control, layer)[3:]
-
-    def write_binding(self, bank, control, layer, function):
-        command = Command(2, 12, bytes((bank, control, layer)) + function)
-        self.writes.append(command)
-        if len(self.writes) not in self.ignore:
-            self.functions[bank, control, layer] = function
-            self.flags[bank, control] = layer
-        self.fail()
-
-    def fail(self):
-        if len(self.writes) == self.fail_write:
-            raise DeviceUnavailable('SET applied but ACK lost')
-
-    def execute(self, command):
-        if command.category != 6:
-            raw = super().execute(command)
-            # A bank-zero response echoes requested bank zero, not active bank.
-            return command.payload[:2] + raw[2:] if (command.category, command.operation) == (2, 0x8C) else raw
-        self.device_serial()
-        self.reads.append(command)
-        op, data = command.operation, command.payload
-        ids = sorted(self.macros) + ([30000] if self.catalog_extra else [])
-        if op == 0x8E:
-            return (128).to_bytes(2, 'big') + (307200).to_bytes(4, 'big') + (307200 - 512 * len(ids)).to_bytes(4, 'big') + bytes(4)
-        if op == 0x80: return len(ids).to_bytes(2, 'big')
-        if op == 0x8B:
-            start = int.from_bytes(data[:2], 'big')
-            return data[:2] + bytes(2) + b''.join(v.to_bytes(2, 'big') for v in ids[start:start + (len(data) - 4) // 2])
-        entry = self.macros[int.from_bytes(data[:2], 'big')]
-        if op == 0x88: return data[:2] + len(entry['data']).to_bytes(4, 'big')
-        if op == 0x89:
-            offset = int.from_bytes(data[2:6], 'big')
-            return data[:7] + bytes(entry['data'][offset:offset + data[6]])
-        if op == 0x8C:
-            offset = int.from_bytes(data[2:4], 'big')
-            return data[:4] + b'\0\xfa' + bytes(entry['metadata'][offset:offset + len(data) - 6])
-        raise AssertionError('Unexpected macro read')
-
-    def _exchange(self, command):
-        assert command.category == 6
-        if command.operation >= 0x80:
-            # Getter-only adapters submit queries through the framed exchange.
-            return self.execute(command)
-        if self.journal:
-            assert self.journal.exists() and json.loads(self.journal.read_text())['status'] != 'prepared-read-only'
-        self.writes.append(command)
-        op, data = command.operation, command.payload
-        identifier = int.from_bytes(data[:2], 'big')
-        if len(self.writes) not in self.ignore:
-            if op == 8:
-                assert identifier not in self.macros
-                self.macros[identifier] = {'metadata': bytearray(250), 'data': bytearray(int.from_bytes(data[2:], 'big'))}
-            elif op in (9, 12):
-                offset = int.from_bytes(data[2:6] if op == 9 else data[2:4], 'big')
-                payload = data[7:] if op == 9 else data[6:]
-                self.macros[identifier]['data' if op == 9 else 'metadata'][offset:offset + len(payload)] = payload
-            elif op == 3:
-                # The macro must never be deleted while any bank references it.
-                assert not probe.references(probe.snapshot(self), identifier)
-                self.macros.pop(identifier)
-            else: raise AssertionError('Unexpected macro setter')
-        self.fail()
+from macro_helpers import MacroMouse as Mouse
 
 
 def run(mouse, tmp_path, observe=lambda stopped: {'f24_down': True, 'f24_up': True, 'hold_ms': 80.0}, **kwargs):
@@ -112,7 +29,7 @@ def test_complete_native_roundtrip_checks_unknown_controls_and_restores_flags_be
     assert not mouse.macros and mouse.flags[1, probe.CONTROL] == 1
     assert [c.operation for c in mouse.writes if c.category == 6] == [8, 12, 12, 12, 12, 9, 3]
     assert mouse.writes[-1].operation == 3
-    assert probe.normalized(probe.snapshot(mouse)) == probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
     assert mouse.journal.stat().st_mode & 0o777 == 0o600
 
 
@@ -244,9 +161,15 @@ def test_disk_full_during_observation_still_restores_button_using_existing_durab
     assert mouse.flags[1, probe.CONTROL] == 0
 
 
+def test_the_macro_transport_keeps_the_usb_port_check_of_the_node_it_was_given():
+    found = ReadOnlyHID('/dev/hidraw999', 0xE8, expected_usb_path='/sys/devices/1-2', expected_interface='03')
+    opened = native_state.MacroHID.over(found)
+    assert isinstance(opened, native_state.MacroHID) and vars(opened) == vars(found)
+
+
 def test_experimental_reads_do_not_admit_setters_to_normal_or_macro_transport(monkeypatch):
     regular = ReadOnlyHID('/dev/hidraw999', 0xE8)
-    experimental = probe.MacroHID('/dev/hidraw999', 0xE8)
+    experimental = native_state.MacroHID('/dev/hidraw999', 0xE8)
     calls = []
     monkeypatch.setattr(experimental, '_exchange', lambda c: calls.append(c))
     with pytest.raises(ProtocolError): regular.execute(probe.memory.allocate(7, 6))

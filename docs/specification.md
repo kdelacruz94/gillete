@@ -1,8 +1,8 @@
 # Gillete implementation specification
 
-Status: approved for implementation after three interview rounds. The source
-tree now contains an initial editor and tested macro/profile core; full hardware
-and service integration is not yet complete.
+Status: approved after three interview rounds and implemented. This is the
+agreement the work started from; the [changelog](../CHANGELOG.md) says what each
+release delivered, and the [README](../README.md) what works on which mouse.
 
 ## Product and supported hardware
 
@@ -14,8 +14,10 @@ Required devices and transports:
 
 - Razer Naga V2 HyperSpeed, 2.4 GHz receiver (`1532:00b4`).
 - Razer Naga V3 Pro, 2.4 GHz receiver (`1532:00e8`) and USB wired (`1532:00e7`).
-- The 12-button side plate only. Bluetooth and 6/2-button plates are deferred.
-- RGB control/synchronization is outside the requested scope.
+- The 12-button side plate. Bluetooth is deferred. Plate detection and the
+  2-button plate were added in release 18; the 6-button plate is not mapped.
+- RGB synchronization is outside the requested scope. Basic V3 lighting settings
+  were added in release 18.
 
 Every electronic control must be independently inventoried and remappable:
 the 12 side buttons, left/right/middle click, wheel tilt and scroll directions,

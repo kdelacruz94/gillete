@@ -2,10 +2,17 @@ name: Tests
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  # Every commit on main gets its own result, so its own group: of the runs that wait in one only the newest
+  # is kept. Of a pull request only the newest commit counts.
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -14,17 +21,22 @@ jobs:
     # libxkbcommon meets the 1.11 minimum.
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version pyproject.toml allows, and the one the package is built for.
+        python: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python }}
       - name: System libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgirepository-2.0-dev gir1.2-glib-2.0 libcairo2-dev pkg-config \
-            libegl1 libgl1 libfontconfig1 xkb-data libxkbcommon-dev
+            libegl1 libgl1 libfontconfig1 xkb-data libxkbcommon-dev dbus-daemon lua5.4
       - name: libxkbcommon is at least 1.11
         run: |
           version=$(pkg-config --modversion xkbcommon)
@@ -32,20 +44,22 @@ jobs:
           python -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split(".")[:2])) < (1, 11))' "$version"
       - name: Python packages
         run: |
-          python -m pip install -r requirements-dev.txt
-          python -m pip install --no-deps -e .
+          python -m pip install -r requirements-dev.txt -r requirements-build.txt
+          python -m pip install --no-deps --no-build-isolation -e .
       # tests/conftest.py gives every test a temporary HOME and XDG directories,
       # offscreen Qt, no session bus or compositor, and no picture downloads.
+      # -rs lists the skipped tests: only the one that starts a real systemd unit.
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
       - name: Lint
         run: ruff check
       - name: Type check
         run: ty check --python "$(which python)"
       - name: Build sdist and wheel
         run: |
-          python -m pip install build
-          python -m build --outdir dist-ci
+          python -m venv .build-tools
+          .build-tools/bin/python -m pip install --require-hashes -r requirements-build.txt
+          .build-tools/bin/python -m build --no-isolation --outdir dist-ci
           python -m venv --system-site-packages .wheel-smoke
           .wheel-smoke/bin/python -m pip install --no-deps --force-reinstall dist-ci/*.whl
           .wheel-smoke/bin/python -I -c 'import gillete, sys; from pathlib import Path; assert Path(gillete.__file__).is_relative_to(Path(sys.prefix))'

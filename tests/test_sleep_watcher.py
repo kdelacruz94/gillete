@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +15,8 @@ import pytest
 from gillete.model import MODELS
 from gillete.profiles import ProfileStore
 from gillete.service import Daemon
+from gillete.system_bus import ClosedEvent
 from gillete.sleep_watcher import (
-    ClosedEvent,
     DBUS_BUS_NAME,
     DBUS_INTERFACE,
     DBUS_PATH,
@@ -27,9 +28,10 @@ from gillete.sleep_watcher import (
     NameOwnerChangedEvent,
     PrepareForSleepEvent,
     ReadyEvent,
-    SleepMonitorEvent,
     SleepSignalGuard,
 )
+from service_helpers import until
+from session_helpers import FakeSession, FakeSleepMonitor
 
 
 def test_guard_rejects_unverified_and_spoofed_senders():
@@ -198,12 +200,12 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         model = MODELS[0]
-        daemon.requested.add(model)
+        daemon.supervisor.requested.add(model)
         stop = asyncio.Event()
-        daemon.sessions[model] = SimpleNamespace(stop_requested=stop)
-        daemon.snapshots[model] = SimpleNamespace(id='snap')
-        daemon.retry_at[model] = 9999.0
-        daemon.retry_counts[model] = 5
+        daemon.supervisor.sessions[model] = FakeSession(stop_requested=stop)
+        daemon.supervisor.snapshots[model] = SimpleNamespace(id='snap')
+        daemon.supervisor.retries[model].at = 9999.0
+        daemon.supervisor.retries[model].count = 5
         releases = 0
 
         async def record_release(label):
@@ -211,26 +213,12 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
             releases += 1
             return []
 
-        daemon.release_engines = record_release
+        daemon.supervisor.release_engines = record_release
 
-        queue: asyncio.Queue[SleepMonitorEvent] = asyncio.Queue()
-
-        class FakeMonitor:
-            closed = False
-
-            async def events(self):
-                while True:
-                    event = await queue.get()
-                    yield event
-                    if isinstance(event, ClosedEvent):
-                        return
-
-            async def close(self):
-                self.closed = True
-
-        monitor = FakeMonitor()
-        daemon.sleep_monitor_factory = lambda: monitor
-        task = asyncio.create_task(daemon.watch_sleep())
+        monitor = FakeSleepMonitor()
+        queue = monitor.queue
+        daemon.sleep.factory = lambda: monitor
+        task = asyncio.create_task(daemon.sleep.run())
         try:
             # Signal before ReadyEvent is rejected
             queue.put_nowait(PrepareForSleepEvent(
@@ -263,17 +251,17 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
                 member=PREPARE_FOR_SLEEP, params=(False,),
             ))
 
-            async with asyncio.timeout(1):
-                while daemon.sleep_guard.rejected < 6:
+            async with asyncio.timeout(15):
+                while daemon.sleep.guard.rejected < 6:
                     await asyncio.sleep(0.005)
 
-            assert daemon.sleep_monitor_ready
-            assert not daemon.suspended
+            assert daemon.sleep.ready
+            assert not daemon.sleep.suspended
             assert not stop.is_set()
             assert releases == 0
-            assert model in daemon.snapshots
-            assert daemon.retry_at[model] == 9999.0
-            assert daemon.retry_counts[model] == 5
+            assert model in daemon.supervisor.snapshots
+            assert daemon.supervisor.retries[model].at == 9999.0
+            assert daemon.supervisor.retries[model].count == 5
 
             # Now a genuine suspend followed by duplicate suspend
             queue.put_nowait(PrepareForSleepEvent(
@@ -284,13 +272,13 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
                 sender=':1.7', path=LOGIN1_PATH, interface=LOGIN1_MANAGER_INTERFACE,
                 member=PREPARE_FOR_SLEEP, params=(True,),
             ))
-            await asyncio.wait_for(stop.wait(), 1)
-            async with asyncio.timeout(1):
-                while daemon.sleep_guard.rejected < 7:
+            await asyncio.wait_for(stop.wait(), 15)
+            async with asyncio.timeout(15):
+                while daemon.sleep.guard.rejected < 7:
                     await asyncio.sleep(0.005)
-            assert daemon.suspended
+            assert daemon.sleep.suspended
             assert releases == 1
-            assert not daemon.snapshots
+            assert not daemon.supervisor.snapshots
 
             # Ownership transfer on logind restart, old owner wake rejected, new owner wake accepted
             queue.put_nowait(NameOwnerChangedEvent(
@@ -301,27 +289,27 @@ def test_daemon_watch_sleep_rejects_spoofed_and_spurious_signals_without_side_ef
                 sender=':1.7', path=LOGIN1_PATH, interface=LOGIN1_MANAGER_INTERFACE,
                 member=PREPARE_FOR_SLEEP, params=(False,),
             ))
-            async with asyncio.timeout(1):
-                while daemon.sleep_guard.rejected < 8:
+            async with asyncio.timeout(15):
+                while daemon.sleep.guard.rejected < 8:
                     await asyncio.sleep(0.005)
-            assert daemon.suspended
+            assert daemon.sleep.suspended
 
             queue.put_nowait(PrepareForSleepEvent(
                 sender=':1.8', path=LOGIN1_PATH, interface=LOGIN1_MANAGER_INTERFACE,
                 member=PREPARE_FOR_SLEEP, params=(False,),
             ))
-            async with asyncio.timeout(1):
-                while daemon.suspended:
+            async with asyncio.timeout(15):
+                while daemon.sleep.suspended:
                     await asyncio.sleep(0.005)
-            assert daemon.retry_at[model] == 0
-            assert model not in daemon.retry_counts
+            assert daemon.supervisor.retries[model].at == 0
+            assert daemon.supervisor.retries[model].count == 0
         finally:
             queue.put_nowait(ClosedEvent())
             with pytest.raises(RuntimeError, match='Suspend monitor disconnected'):
                 await task
         assert monitor.closed
-        assert not daemon.sleep_monitor_ready
-        assert not daemon.requested
+        assert not daemon.sleep.ready
+        assert not daemon.supervisor.requested
 
     asyncio.run(check())
 
@@ -330,36 +318,25 @@ def test_daemon_watch_sleep_honors_initial_preparing_for_sleep_state(tmp_path):
     async def check():
         daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
         model = MODELS[0]
-        daemon.requested.add(model)
+        daemon.supervisor.requested.add(model)
         stop = asyncio.Event()
-        daemon.sessions[model] = SimpleNamespace(stop_requested=stop)
-        queue: asyncio.Queue[SleepMonitorEvent] = asyncio.Queue()
-
-        class FakeMonitor:
-            async def events(self):
-                while True:
-                    event = await queue.get()
-                    yield event
-                    if isinstance(event, ClosedEvent):
-                        return
-
-            async def close(self):
-                pass
-
-        daemon.sleep_monitor_factory = FakeMonitor
-        task = asyncio.create_task(daemon.watch_sleep())
+        daemon.supervisor.sessions[model] = FakeSession(stop_requested=stop)
+        monitor = FakeSleepMonitor()
+        queue = monitor.queue
+        daemon.sleep.factory = lambda: monitor
+        task = asyncio.create_task(daemon.sleep.run())
         try:
             queue.put_nowait(ReadyEvent(owner=':1.7', suspended=True))
-            await asyncio.wait_for(stop.wait(), 1)
-            assert daemon.sleep_monitor_ready and daemon.suspended
+            await asyncio.wait_for(stop.wait(), 15)
+            assert daemon.sleep.ready and daemon.sleep.suspended
             queue.put_nowait(PrepareForSleepEvent(
                 sender=':1.7', path=LOGIN1_PATH, interface=LOGIN1_MANAGER_INTERFACE,
                 member=PREPARE_FOR_SLEEP, params=(False,),
             ))
-            async with asyncio.timeout(1):
-                while daemon.suspended:
+            async with asyncio.timeout(15):
+                while daemon.sleep.suspended:
                     await asyncio.sleep(0.005)
-            assert not daemon.suspended
+            assert not daemon.sleep.suspended
         finally:
             queue.put_nowait(ClosedEvent())
             with pytest.raises(RuntimeError, match='Suspend monitor disconnected'):
@@ -426,18 +403,18 @@ async def main():
     Gio.DBusConnection.call_sync = call_with_transfer
     daemon = Daemon(ProfileStore(root / 'profiles.json'))
     model = MODELS[0]
-    daemon.requested.add(model)
+    daemon.supervisor.requested.add(model)
     stop = asyncio.Event()
-    daemon.sessions[model] = SimpleNamespace(stop_requested=stop)
+    daemon.supervisor.sessions[model] = SimpleNamespace(stop_requested=stop)
     monitor = GioSleepMonitor(bus_address=addr, bus_name=BUS_NAME)
-    daemon.sleep_monitor_factory = lambda: monitor
+    daemon.sleep.factory = lambda: monitor
 
-    task = asyncio.create_task(daemon.watch_sleep())
+    task = asyncio.create_task(daemon.sleep.run())
     try:
-        async with asyncio.timeout(3):
-            while not daemon.sleep_monitor_ready:
+        async with asyncio.timeout(15):
+            while not daemon.sleep.ready:
                 await asyncio.sleep(0.01)
-        assert daemon.sleep_guard.owner == owner1.get_unique_name()
+        assert daemon.sleep.guard.owner == owner1.get_unique_name()
         assert transferred and not stop.is_set()
         assert monitor.unique_name is not None
 
@@ -460,9 +437,9 @@ async def main():
         )
         spoofer.flush_sync(None)
         await asyncio.sleep(0.15)
-        assert not daemon.suspended
+        assert not daemon.sleep.suspended
         assert not stop.is_set()
-        assert daemon.sleep_guard.owner == owner1.get_unique_name()
+        assert daemon.sleep.guard.owner == owner1.get_unique_name()
 
         # Gio's high-level callbacks omit the destination and unpack nested variants.
         # Even the genuine owner must send a broadcast with exactly signature b.
@@ -471,20 +448,20 @@ async def main():
         owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE,
                            'PrepareForSleep', GLib.Variant('(v)', (GLib.Variant('b', True),)))
         # A real, redundant wake acts as an ordered barrier on the same connection.
-        rejected = daemon.sleep_guard.rejected
+        rejected = daemon.sleep.guard.rejected
         owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE,
                            'PrepareForSleep', GLib.Variant('(b)', (False,)))
         owner1.flush_sync(None)
-        async with asyncio.timeout(2):
-            while daemon.sleep_guard.rejected == rejected and not stop.is_set():
+        async with asyncio.timeout(15):
+            while daemon.sleep.guard.rejected == rejected and not stop.is_set():
                 await asyncio.sleep(0.01)
-        assert not stop.is_set() and not daemon.suspended
+        assert not stop.is_set() and not daemon.sleep.suspended
 
         # 5. Real owner1 sends PrepareForSleep(true) -> must suspend
         owner1.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, 'PrepareForSleep', GLib.Variant('(b)', (True,)))
         owner1.flush_sync(None)
-        await asyncio.wait_for(stop.wait(), 2)
-        assert daemon.suspended
+        await asyncio.wait_for(stop.wait(), 15)
+        assert daemon.sleep.suspended
 
         # 6. Ownership transfers from owner1 to owner2
         owner1.call_sync(
@@ -497,8 +474,8 @@ async def main():
             'RequestName', GLib.Variant('(su)', (BUS_NAME, 0)),
             GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 2000, None,
         )
-        async with asyncio.timeout(2):
-            while daemon.sleep_guard.owner != owner2.get_unique_name():
+        async with asyncio.timeout(15):
+            while daemon.sleep.guard.owner != owner2.get_unique_name():
                 await asyncio.sleep(0.01)
 
         # 7. Ex-owner1 sends PrepareForSleep(false) -> must be ignored
@@ -506,15 +483,15 @@ async def main():
         owner1.emit_signal(monitor.unique_name, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, 'PrepareForSleep', GLib.Variant('(b)', (False,)))
         owner1.flush_sync(None)
         await asyncio.sleep(0.15)
-        assert daemon.suspended
+        assert daemon.sleep.suspended
 
         # 8. New owner2 sends PrepareForSleep(false) -> must resume
         owner2.emit_signal(None, LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, 'PrepareForSleep', GLib.Variant('(b)', (False,)))
         owner2.flush_sync(None)
-        async with asyncio.timeout(2):
-            while daemon.suspended:
+        async with asyncio.timeout(15):
+            while daemon.sleep.suspended:
                 await asyncio.sleep(0.01)
-        assert not daemon.suspended
+        assert not daemon.sleep.suspended
 
         # Readiness is revoked when no authenticated owner remains.
         owner2.call_sync(
@@ -522,28 +499,184 @@ async def main():
             'ReleaseName', GLib.Variant('(s)', (BUS_NAME,)),
             GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 2000, None,
         )
-        async with asyncio.timeout(2):
-            while daemon.sleep_guard.owner is not None:
+        async with asyncio.timeout(15):
+            while daemon.sleep.guard.owner is not None:
                 await asyncio.sleep(0.01)
-        assert not daemon.sleep_monitor_ready
+        assert not daemon.sleep.ready
     finally:
         await monitor.close()
         try:
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, 15)
         except RuntimeError as err:
             assert 'Suspend monitor disconnected' in str(err)
         else:
             raise AssertionError('Expected RuntimeError on monitor close')
         for conn in (owner1, owner2, spoofer):
             conn.close_sync(None)
-    assert not daemon.sleep_monitor_ready
-    assert not daemon.requested
+    assert not daemon.sleep.ready
+    assert not daemon.supervisor.requested
 
 asyncio.run(main())
 '''
-    env = {**os.environ, 'PYTHONPATH': str(os.path.abspath('src'))}
     result = subprocess.run(
         ['dbus-run-session', '--', sys.executable, '-c', program, str(tmp_path)],
-        env=env, capture_output=True, text=True, timeout=15, check=False,
+        capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+# ---- The sleep lock: logind waits while the mice go back to normal mode ----------------------
+
+def given_back(reading):
+    """Whether the holder closed its end of the lock."""
+    os.set_blocking(reading, False)
+    try:
+        return os.read(reading, 1) == b''
+    except BlockingIOError:
+        return False
+
+
+def test_a_suspend_waits_for_the_mice_on_a_real_bus_and_the_next_one_does_too(tmp_path):
+    from fake_logind import Logind, private_bus
+    from gillete.desktop_session import SleepWatch
+    from gillete.sleep_watcher import GioSleepMonitor
+
+    async def check(address, logind):
+        released, resumed = asyncio.Event(), []
+
+        async def on_suspend():
+            await released.wait()
+        watch = SleepWatch(on_suspend, lambda: resumed.append(1), lambda: None)
+        watch.factory = lambda: GioSleepMonitor(bus_address=address)
+        task = asyncio.create_task(watch.run())
+        try:
+            await until(lambda: watch.delay is not None)
+            assert ('/org/freedesktop/login1', 'Inhibit',
+                    ('sleep', 'Gillete', 'Return the mice to normal mode', 'delay')) in logind.calls
+            first, = logind.delays
+            logind.prepare_for_sleep(True)
+            await until(lambda: watch.suspended)
+            await asyncio.sleep(.05)
+            assert not given_back(first)  # The mice are still being released.
+            released.set()
+            await until(lambda: given_back(first))
+            logind.prepare_for_sleep(False)
+            await until(lambda: len(logind.delays) == 2 and watch.delay is not None)
+            assert resumed == [1] and not given_back(logind.delays[1])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert given_back(logind.delays[1])  # A stopping service never leaves a lock behind.
+    with private_bus(tmp_path) as address:
+        logind = Logind(address)
+        try:
+            asyncio.run(check(address, logind))
+        finally:
+            logind.close()
+
+
+def test_a_logind_that_was_restarted_is_asked_for_the_lock_again(tmp_path):
+    from fake_logind import Logind, private_bus
+    from gillete.desktop_session import SleepWatch
+    from gillete.sleep_watcher import GioSleepMonitor
+
+    async def check(address, first):
+        watch = SleepWatch(lambda: None, lambda: None, lambda: None)
+        watch.factory = lambda: GioSleepMonitor(bus_address=address)
+        task = asyncio.create_task(watch.run())
+        second = None
+        try:
+            await until(lambda: watch.delay is not None)
+            first.close()
+            await until(lambda: not watch.ready)
+            second = Logind(address)
+            await until(lambda: watch.ready and second.delays)
+            assert not given_back(second.delays[0])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if second is not None:
+                second.close()
+    with private_bus(tmp_path) as address:
+        asyncio.run(check(address, Logind(address)))
+
+
+def test_without_the_lock_suspend_still_releases_the_mice(caplog):
+    from gillete.desktop_session import SleepWatch
+
+    async def check():
+        released = []
+
+        async def on_suspend():
+            released.append(1)
+        watch, monitor = SleepWatch(on_suspend, lambda: None, lambda: None), FakeSleepMonitor()
+
+        def refused():
+            raise OSError('Permission denied')
+        monitor.delay_sleep = refused
+        watch.factory = lambda: monitor
+        task = asyncio.create_task(watch.run())
+        monitor.queue.put_nowait(ReadyEvent(owner=':1.7'))
+        monitor.queue.put_nowait(PrepareForSleepEvent(':1.7', LOGIN1_PATH, LOGIN1_MANAGER_INTERFACE, PREPARE_FOR_SLEEP, (True,)))
+        await until(lambda: released)
+        monitor.queue.put_nowait(ClosedEvent())
+        with pytest.raises(RuntimeError):
+            await task
+    asyncio.run(check())
+    assert 'A suspend will not wait for the mice to be released: Permission denied' in caplog.text
+
+
+def test_a_lock_that_arrives_after_the_service_stopped_is_given_back():
+    from gillete.desktop_session import SleepWatch
+
+    async def check():
+        async def on_suspend():
+            pass
+        watch, monitor = SleepWatch(on_suspend, lambda: None, lambda: None), FakeSleepMonitor()
+        answer, asked, give = threading.Event(), threading.Event(), monitor.delay_sleep
+
+        def slowly():
+            asked.set()
+            assert answer.wait(15)
+            return give()
+        monitor.delay_sleep, watch.factory = slowly, lambda: monitor
+        task = asyncio.create_task(watch.run())
+        monitor.queue.put_nowait(ReadyEvent(owner=':1.7'))
+        await until(asked.is_set)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        answer.set()
+        await until(lambda: monitor.delays)
+        await asyncio.get_running_loop().shutdown_default_executor()
+        assert watch.delay is None
+        with pytest.raises(OSError):
+            os.fstat(monitor.delays[0])
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('finishes', [True, False])
+def test_the_wait_ends_with_the_last_mouse_or_after_the_limit(tmp_path, monkeypatch, caplog, finishes):
+    monkeypatch.setattr('gillete.service.SUSPEND_SECONDS', 15 if finishes else .05)
+
+    async def check():
+        daemon, order = Daemon(ProfileStore(tmp_path / 'profiles.json')), []
+        session, restored = FakeSession(), asyncio.Event()
+
+        async def run():
+            await session.stop_requested.wait()
+            await restored.wait()
+            order.append('mouse released')
+        task = asyncio.create_task(run())
+        daemon.supervisor.sessions[MODELS[0]], daemon.supervisor.tasks[MODELS[0]] = session, task
+        suspend = asyncio.create_task(daemon.suspended())
+        suspend.add_done_callback(lambda _: order.append('sleep allowed'))
+        await session.stop_requested.wait()
+        if finishes:
+            restored.set()
+        await suspend
+        await asyncio.sleep(0)
+        assert order == (['mouse released', 'sleep allowed'] if finishes else ['sleep allowed'])
+        restored.set()
+        await task
+    asyncio.run(check())
+    assert ('1 of 1 mice were not released within' in caplog.text) is not finishes

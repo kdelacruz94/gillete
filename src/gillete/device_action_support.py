@@ -71,11 +71,16 @@ def support(action, model, snapshot=None):
 
 
 def issues(profile, model, stored, snapshot):
+    """What is known not to work on this mouse.
+
+    Without a read of the mouse, what only a read can tell is not an issue: support() names it, and the
+    service, which always has a read, checks it when the profile is used.
+    """
     result = []
     for control in MODEL_CONTROLS[model]:
         for shifted in (False, True):
             action = resolve_action(profile, model, control, shifted, stored)
             state = support(action, model, snapshot)
-            if state is not None and state.available is not True:
-                result.append(f'{control} ({"HyperShift" if shifted else "normal"}): {state.message}')
+            if state is not None and state.available is False:
+                result.append(f'{control} ({"HyperShift" if shifted else "Standard"}): {state.message}')
     return result

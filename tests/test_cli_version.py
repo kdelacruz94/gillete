@@ -46,6 +46,14 @@ def test_version_and_status_name_the_same_build_and_tell_stamps_apart(tmp_path, 
     assert len(set(identities)) == 3
 
 
+@pytest.mark.parametrize('columns', ['20', '40', '200'])
+def test_the_version_stays_on_one_line_in_a_narrow_terminal(monkeypatch, capsys, columns):
+    """A bug report and a script both read it as one line."""
+    monkeypatch.setenv('COLUMNS', columns)
+    stamp(monkeypatch, '22', 'a' * 40)
+    assert printed_version(capsys) == gillete.build_identity() and 'a' * 40 in gillete.build_identity()
+
+
 def test_a_build_without_a_stamp_reports_dev(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(gillete, '__version__', '9.9.9')
     # A None entry makes the import fail as if the stamp file were absent.
@@ -56,8 +64,8 @@ def test_a_build_without_a_stamp_reports_dev(tmp_path, monkeypatch, capsys):
 
 
 def test_status_names_the_service_process_and_when_it_started(tmp_path):
-    before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    before = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
     status = daemon_status(tmp_path)
     assert type(status['pid']) is int and status['pid'] == os.getpid()
     started = datetime.datetime.fromisoformat(status['started_at'])
-    assert started.tzinfo is not None and before <= started <= datetime.datetime.now(datetime.timezone.utc)
+    assert started.tzinfo is not None and before <= started <= datetime.datetime.now(datetime.UTC)

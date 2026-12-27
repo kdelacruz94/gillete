@@ -93,6 +93,6 @@ def test_metadata_reads_exact_chunks_preserving_unknown_size_field_and_echo():
     assert memory.read_name(io, 7) == bytes(range(250))
     assert [len(c.payload) for c in io.commands] == [70, 70, 70, 64]
     assert [int.from_bytes(c.payload[2:4], 'big') for c in io.commands] == [0, 64, 128, 192]
-    from test_macro_reads import response
+    from macro_helpers import response
     command = io.commands[0]
     assert not command.matches(response(command, b'\0\7\0\1' + bytes(66)))

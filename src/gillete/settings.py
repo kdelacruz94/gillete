@@ -5,13 +5,10 @@ selection is a one-based ordinal, independent of each record's identifier.
 Original opaque fields are retained. Coupled DPI values are recovered together.
 """
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
-import os
 from pathlib import Path
 
-from .onboard import durable_json
+from .journaled_write import JournaledWrite
 from .protocol import Command, ProtocolError
 
 
@@ -77,7 +74,9 @@ def encode_stages(before, values, active, product):
     result = bytearray(before)
     result[1:3] = bytes((active, len(values)))
     base = original.identifiers[0]
-    if len(values) > len(original.values) and (base not in (0, 1) or original.identifiers != tuple(range(base, base + len(original.values)))):
+    if len(values) > len(original.values) and (
+        base not in (0, 1) or original.identifiers != tuple(range(base, base + len(original.values)))
+    ):
         raise ProtocolError('Cannot add stages to an unrecognized identifier sequence')
     for i, (x, y) in enumerate(values):
         offset = 3 + i * 7
@@ -156,22 +155,22 @@ def describe(name, value, product):
                      for i, (x, y) in enumerate(decoded.values, 1))
 
 
-class SettingsTransaction:
+class SettingsTransaction(JournaledWrite):
+    """DPI, stages and polling. DPI and the stage table are always journaled and checked together."""
+    kind, label, subject, specs = 'device-settings', 'Settings', 'DPI and polling', SPECS
+
     def __init__(self, io, journal: Path, serial, active_profile, mode=0, owner=None):
-        # owner="service" marks a daemon receipt, so it can be pruned once finished.
-        self.io, self.path, self.serial = io, journal, serial
-        self.active_profile, self.mode, self.owner = active_profile, mode, owner
+        super().__init__(io, journal, serial, mode, owner)
+        self.active_profile = active_profile
 
     def guard(self):
-        if self.io.product == 0xE7:
-            raise ProtocolError('Wired DPI and polling writes still need hardware validation')
-        if self.io.product not in DPI_MAX or not self.serial or self.io.device_serial() != self.serial:
-            raise ProtocolError('Settings identity differs from the preview')
-        if self.mode not in (0, 3) or self.io.execute(Command(0, 0x84, bytes(2))) != bytes((self.mode, 0)):
-            raise ProtocolError('Mouse input mode changed before settings operation')
+        super().guard()
         active = 1 if self.io.product == 0xB4 else self.io.execute(Command(5, 0x84, b''))[0]
         if type(self.active_profile) is not int or not 1 <= self.active_profile <= 5 or active != self.active_profile:
             raise ProtocolError('Active onboard profile changed before settings operation')
+
+    def get(self, name):
+        return self.io.execute(query(name))
 
     def validate(self, values):
         if set(values) not in ({'dpi', 'stages'}, {'polling'}, {'dpi', 'stages', 'polling'}):
@@ -179,31 +178,25 @@ class SettingsTransaction:
         for name, raw in values.items():
             validate_value(name, raw, self.io.product)
 
-    def read(self, values):
-        return {name: self.io.execute(query(name)) for name in SPECS if name in values}
+    def body(self, before, after):
+        return {'active_profile': self.active_profile, 'power_cycle_verified': False, **super().body(before, after)}
 
-    def write(self, values, selected=None):
-        for name, (category, setter, _, _) in SPECS.items():
-            if name in values and (selected is None or name in selected):
-                self.io._exchange(Command(category, setter, values[name]))
-        # Check the entire coupled group after the last write, not only the ACK
-        # or each immediate response. A later command may alter an earlier one.
-        if self.read(values) != values:
-            raise ProtocolError('Device settings readback mismatch')
+    def together(self, names):
+        return names | {'dpi'} if 'stages' in names else names  # Writing the table can change the current DPI.
 
-    @contextmanager
-    def _lock(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
+    def changed_since(self, before, after, current):
+        newer = super().changed_since(before, after, current)
+        if 'stages' in newer:
+            return newer | {'dpi'}
+        if 'dpi' in newer and 'stages' in current:
+            # Between the two writes the mouse has the DPI of the table's active stage.
+            table = Stages.decode(current['stages'], self.io.product)
+            if decode_dpi(current['dpi'], self.io.product) == table.values[table.active - 1]:
+                newer.discard('dpi')
+        return newer
 
-    def record(self, document, status):
-        from .journals import finished
-        document['status'] = status
-        durable_json(self.path, document)
-        finished(self.path, document)
+    def matches_target(self, document):
+        return document.get('active_profile') == self.active_profile
 
     def apply(self, proposed: SettingsPlan):
         if not proposed.changes:
@@ -212,59 +205,7 @@ class SettingsTransaction:
         self.validate(proposed.after)
         if proposed.before.keys() != proposed.after.keys():
             raise ProtocolError('Settings plan fields differ')
-        with self._lock():
-            if self.path.exists():
-                raise ProtocolError('Settings journal already exists; use a new path')
-            self.guard()
+        with self.operation():
             if self.read(proposed.before) != proposed.before:
                 raise ProtocolError('Mouse settings changed after inspection; prepare a new preview')
-            document = {'version': 1, 'kind': 'device-settings', 'product': self.io.product,
-                        'serial': self.serial, 'active_profile': self.active_profile,
-                        'power_cycle_verified': False, 'status': 'prepared',
-                        'before': {k: v.hex() for k, v in proposed.before.items()},
-                        'after': {k: v.hex() for k, v in proposed.after.items()},
-                        **({'owner': self.owner} if self.owner else {})}
-            durable_json(self.path, document)
-            try:
-                selected = set(proposed.changes)
-                if 'stages' in selected:
-                    selected.add('dpi')
-                self.write(proposed.after, selected)
-                self.record(document, 'applied-readback-verified')
-            except BaseException as original:
-                try:
-                    self.guard()
-                    self.write(proposed.before)
-                except BaseException as recovery:
-                    try:
-                        document['status'] = 'restore-required'
-                        document['restore_failure'] = str(recovery)
-                        durable_json(self.path, document)
-                    except OSError:
-                        pass
-                    raise ProtocolError(f'Settings recovery required: {self.path}') from recovery
-                try:
-                    self.record(document, 'rolled-back-readback-verified')
-                except OSError:
-                    # The prepared journal already holds every original byte.
-                    pass
-                raise original
-            return document
-
-    def restore(self, document):
-        if (type(document.get('version')) is not int or document.get('version') != 1
-                or document.get('kind') != 'device-settings'
-                or document.get('serial') != self.serial or document.get('product') != self.io.product
-                or document.get('active_profile') != self.active_profile):
-            raise ProtocolError('Invalid settings recovery identity')
-        try:
-            before = {k: bytes.fromhex(v) for k, v in document['before'].items()}
-        except (KeyError, TypeError, ValueError, AttributeError) as error:
-            raise ProtocolError('Malformed settings recovery values') from error
-        self.validate(before)
-        with self._lock():
-            self.guard()
-            self.record(document, 'restore-required')
-            self.write(before)
-            self.record(document, 'restored-readback-verified')
-            return document
+            return self.commit(proposed.before, proposed.after, self.together(set(proposed.changes)))

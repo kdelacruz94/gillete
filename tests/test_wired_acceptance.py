@@ -5,20 +5,21 @@ from pathlib import Path
 
 import pytest
 
-from gillete import guided_service as guided
-from gillete import wired_acceptance as acceptance
-from gillete import wired_probe as wired
+from gillete.lab import guided_service as guided
+from gillete.lab import wired_acceptance as acceptance
+from gillete import wired_routes as wired
 from gillete.device_session import DeviceSession
 from gillete.driver_mode import ModeLease
 from gillete.focus import ProfileCoordinator
-from gillete.hardware import read_journal, transport
+from gillete.durable import read_journal
+from gillete.hardware import transport
 from gillete.hid import CONFIG_INTERFACE, ReadOnlyHID
 from gillete.model import MODEL_CONTROLS, MODELS
-from gillete.onboard import durable_json
+from gillete.durable import durable_json
 from gillete.profiles import ProfileStore
 from gillete.protocol import Command, ProtocolError
 from gillete.reports import decode_wired
-from gillete.wired_probe import WiredQueryHID
+from gillete.wired_routes import WiredQueryHID
 
 
 TRACE = json.loads((Path(__file__).parent / 'fixtures/naga_v3_wired_controls.json').read_text())
@@ -149,12 +150,12 @@ def test_session_factory_keeps_the_wired_adapter_and_report_layout(accepted):
     assert session.hardware.decode(MODELS[1],'02',bytes.fromhex('00002e0000000000')).controls == {'side_12'}
     for raw in (bytes.fromhex('08000000000000000000000000000000'),bytes(9)):
         with pytest.raises(ProtocolError): decode_wired(MODELS[1],'01',raw)
-    assert 'gillete.wired_acceptance' in hardware.daemon_command(directory/'run/profiles.json','controls')
+    assert 'gillete.lab.wired_acceptance' in hardware.daemon_command(directory/'run/profiles.json','controls')
 
 
 def test_captured_frames_route_into_shifted_keys_and_release_every_output(accepted):
     from gillete.control_trace import ControlTrace
-    from gillete.control_validation import build
+    from gillete.lab.control_validation import build
     from gillete.engine import Engine
     from gillete.macros import KeyLedger, RecordingOutput
     from gillete.runtime import Router
@@ -185,16 +186,17 @@ def test_daemon_supervision_uses_the_isolated_factory(accepted, monkeypatch):
     from gillete.service import Daemon
     device, _, _, directory, hardware = accepted
     daemon = Daemon(ProfileStore(directory/'profiles.json'),session_factory=hardware.session,trace_controls=True)
-    daemon.coordinator.available = daemon.sleep_monitor_ready = True
-    daemon.requested.add(MODELS[1])
-    monkeypatch.setattr(service,'discover',lambda:[device])
-    monkeypatch.setattr(service,'journal_directory',lambda:hardware.state)
+    daemon.coordinator.available = daemon.sleep.ready = True
+    daemon.supervisor.requested.add(MODELS[1])
+    monkeypatch.setattr('gillete.supervisor.discover',lambda:[device])
+    monkeypatch.setattr(service, 'journal_directory', lambda:hardware.state)
+    monkeypatch.setattr('gillete.mode_recovery.journal_directory', lambda:hardware.state)
     seen=[]
     async def inert(session): seen.append(session)
     monkeypatch.setattr(DeviceSession,'run',inert)
     async def supervise():
-        await daemon.supervise_once()
-        await asyncio.gather(*daemon.tasks.values())
+        await daemon.supervisor.step()
+        await asyncio.gather(*daemon.supervisor.tasks.values())
     asyncio.run(supervise())
     assert len(seen)==1 and seen[0].hardware is hardware and seen[0].input_trace is not None
 

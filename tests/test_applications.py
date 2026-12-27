@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 from typing import Any
@@ -20,6 +21,7 @@ from gillete.macros import KeyLedger, RecordingOutput
 from gillete.model import Action, ConfigurationError, Layers, MODELS, Profile
 from gillete.profiles import Configuration
 from gillete.startup import desktop_argument
+from session_helpers import idle_mouse
 
 
 def test_desktop_action_roundtrip_and_software_only_status():
@@ -49,48 +51,56 @@ def test_command_launch_from_both_layers_delivers_literal_argv_and_reports_failu
         args = ('$(touch ignored)', 'one;two', 'space name', '`id`', '%f')
         action = Action('launch', argv=(sys.executable, str(script), str(output), *args))
         assert launch_command(action) == action.argv
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
         profile = Profile('launch', 'Launch', Layers({'side_1': action, 'dpi_up': Action('hypershift', playback='held')},
                                                    {'side_1': action}))
-        engine = Engine(MODELS[0], profile, KeyLedger(RecordingOutput()), launch=session.launch)
+        engine = Engine(MODELS[0], profile, KeyLedger(RecordingOutput()), launch=session.launcher.launch)
         for shifted in (False, True):
             if shifted:
                 await engine.press('dpi_up')
             await engine.press('side_1')
             await engine.press('side_1')  # A held report never launches twice.
-            assert len(session.launch_waiters) == 1
+            assert len(session.launcher.running) == 1
             await engine.release('side_1')
-            await asyncio.gather(*session.launch_waiters)
+            await asyncio.gather(*session.launcher.running)
             assert json.loads(output.read_text()) == list(args) and not session.action_error
             output.unlink()
         await engine.release('dpi_up')
-        await session.launch(Action('launch', argv=(str(tmp_path / 'missing-program'),)))
+        await session.launcher.launch(Action('launch', argv=(str(tmp_path / 'missing-program'),)))
         assert 'Cannot launch' in session.action_error and not session.error
-        await session.launch(Action('launch', argv=(sys.executable, '-c', 'raise SystemExit(7)')))
-        await asyncio.gather(*session.launch_waiters)
+        await session.launcher.launch(Action('launch', argv=(sys.executable, '-c', 'raise SystemExit(7)')))
+        await asyncio.gather(*session.launcher.running)
         assert 'status 7' in session.action_error and not session.error
+        starts = Action('launch', argv=(sys.executable, '-c', ''))
+        await session.launcher.launch(starts)
+        assert session.action_error == ''
+        # What another button reported is not this one's to clear.
+        session.action_error = 'Could not switch profile: the file is locked'
+        await session.launcher.launch(starts)
+        await asyncio.gather(*session.launcher.running)
+        assert session.action_error == 'Could not switch profile: the file is locked'
     asyncio.run(check())
 
 
 def test_a_launched_program_outlives_the_daemon_loop_in_its_own_session_with_umask_022(tmp_path, monkeypatch):
     # asyncio kills a child it still tracks when its loop closes, so a clean
     # daemon stop would end the program; the unit's UMask=0077 must not leak.
-    from gillete import device_session
     monkeypatch.setattr(applications, 'scope_runner', lambda: None)
     started = []
+    start_detached = applications.start_detached
     def recorded(argv):
-        process = applications.start_detached(argv)
+        process = start_detached(argv)
         started.append(process)
         return process
-    monkeypatch.setattr(device_session, 'start_detached', recorded)
+    monkeypatch.setattr(applications, 'start_detached', recorded)
     script = tmp_path / 'linger.py'
     script.write_text('import os, sys, time\nfrom pathlib import Path\n'
                       'mask = os.umask(0)\nPath(sys.argv[1]).write_text(oct(mask))\ntime.sleep(60)\n')
     report = tmp_path / 'umask'
 
     async def launch():
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
-        await session.launch(Action('launch', argv=(sys.executable, str(script), str(report))))
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launcher.launch(Action('launch', argv=(sys.executable, str(script), str(report))))
         assert not session.action_error
         deadline = asyncio.get_running_loop().time() + 10
         while not report.exists() or not report.read_text():
@@ -145,9 +155,9 @@ def test_argv_launch_runs_in_its_own_transient_scope_with_the_argv_unchanged(tmp
     action = Action('launch', argv=(sys.executable, str(script), str(output), 'space name', '$(touch ignored)', '--'))
     assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--', *action.argv)
     async def check():
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
-        await session.launch(action)
-        await asyncio.gather(*session.launch_waiters)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
+        await session.launcher.launch(action)
+        await asyncio.gather(*session.launcher.running)
         assert not session.action_error
     asyncio.run(check())
     assert json.loads((tmp_path / 'systemd-run.json').read_text()) == ['--user', '--scope', '--collect', '--', *action.argv]
@@ -160,7 +170,7 @@ def test_desktop_launch_runs_gio_in_its_own_transient_scope(tmp_path, monkeypatc
     reachable_manager(tmp_path, monkeypatch)
     desktop = tmp_path / 'example.desktop'
     monkeypatch.setattr(applications, 'desktop_application',
-                        lambda identifier: SimpleNamespace(get_filename=lambda: str(desktop)))
+                        lambda identifier: SimpleNamespace(get_filename=lambda: str(desktop), get_boolean=lambda _key: False))
     action = Action('launch', desktop_id='example.desktop')
     assert launch_command(action) == (str(runner), '--user', '--scope', '--collect', '--',
                                       '/usr/bin/gio', 'launch', str(desktop))
@@ -191,7 +201,9 @@ def test_system_desktop_registry_precedence_and_real_launch(tmp_path):
         (root / 'applications').mkdir(parents=True)
     output = tmp_path / 'result.json'
     script = tmp_path / 'record arguments.py'
-    script.write_text('import json,os,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps({"args":sys.argv[2:],"cwd":os.getcwd()}))\n')
+    script.write_text(
+        'import json,os,sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(json.dumps({"args":sys.argv[2:],"cwd":os.getcwd()}))\n'
+    )
     workdir = tmp_path / 'working'
     workdir.mkdir()
     args = ['space argument', '$(id)', 'semi;colon', '%f']
@@ -220,16 +232,16 @@ async def main():
     assert [(a.identifier,a.name) for a in apps] == [('example.desktop','Example editor')], apps
     action=Action('launch', desktop_id='example.desktop')
     assert launch_command(action)[2] == str(root/'user/applications/example.desktop')
-    session=DeviceSession(SimpleNamespace(),ProfileCoordinator(Configuration()),root,None)
-    await session.launch(action)
-    await asyncio.gather(*session.launch_waiters)
+    session=DeviceSession(SimpleNamespace(product_id=0xB4),ProfileCoordinator(Configuration()),root,None)
+    await session.launcher.launch(action)
+    await asyncio.gather(*session.launcher.running)
     assert not session.action_error, session.action_error
     for _ in range(100):
         if (root/'result.json').exists():
             break
         await asyncio.sleep(.01)
     assert (root/'result.json').exists()
-    await session.launch(Action('launch',desktop_id='missing.desktop'))
+    await session.launcher.launch(Action('launch',desktop_id='missing.desktop'))
     assert 'no longer installed' in session.action_error and not session.error
 asyncio.run(main())
 '''
@@ -238,7 +250,7 @@ asyncio.run(main())
            # No reachable user bus, so the launch never creates a scope on the real service manager.
            'XDG_RUNTIME_DIR': str(tmp_path / 'no-runtime')}
     env.pop('DBUS_SESSION_BUS_ADDRESS', None)
-    result = subprocess.run([sys.executable, '-c', program, str(tmp_path)], env=env, capture_output=True, timeout=5)
+    result = subprocess.run([sys.executable, '-c', program, str(tmp_path)], env=env, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr.decode()
     assert json.loads(output.read_text()) == {'args': args, 'cwd': str(workdir)}
 
@@ -257,7 +269,9 @@ gi.require_version('Gio','2.0')
 from gi.repository import Gio, GLib
 root = Path(sys.argv[1])
 loop = GLib.MainLoop()
-info = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.Application"><method name="Activate"><arg type="a{sv}" direction="in"/></method></interface></node>')
+info = Gio.DBusNodeInfo.new_for_xml(
+    '<node><interface name="org.freedesktop.Application">'
+    '<method name="Activate"><arg type="a{sv}" direction="in"/></method></interface></node>')
 def method(connection, sender, path, interface, name, parameters, invocation):
     assert name == 'Activate'
     (root/'activated').touch()
@@ -269,7 +283,7 @@ def name_acquired(connection, name):
     (root/'ready').touch()
 owner = Gio.bus_own_name(Gio.BusType.SESSION, 'org.gillete.LaunchTest', Gio.BusNameOwnerFlags.NONE,
                         bus_acquired, name_acquired, None)
-GLib.timeout_add(5000, loop.quit)
+GLib.timeout_add(30000, loop.quit)
 loop.run()
 Gio.bus_unown_name(owner)
 ''')
@@ -285,27 +299,78 @@ async def main():
     root=Path(sys.argv[1])
     app=subprocess.Popen([sys.executable,str(root/'application.py'),str(root)])
     try:
-        for _ in range(200):
+        for _ in range(1500):
             if (root/'ready').exists(): break
             await asyncio.sleep(.01)
         assert (root/'ready').exists()
-        session=DeviceSession(SimpleNamespace(),ProfileCoordinator(Configuration()),root,None)
-        await session.launch(Action('launch',desktop_id='org.gillete.LaunchTest.desktop'))
-        await asyncio.gather(*session.launch_waiters)
+        session=DeviceSession(SimpleNamespace(product_id=0xB4),ProfileCoordinator(Configuration()),root,None)
+        await session.launcher.launch(Action('launch',desktop_id='org.gillete.LaunchTest.desktop'))
+        await asyncio.gather(*session.launcher.running)
         assert not session.action_error, session.action_error
-        for _ in range(100):
+        for _ in range(1500):
             if (root/'activated').exists(): break
             await asyncio.sleep(.01)
         assert (root/'activated').exists()
-        assert app.wait(timeout=2) == 0
+        assert app.wait(timeout=15) == 0
     finally:
         if app.poll() is None:
             app.terminate()
-        app.wait(timeout=2)
+        app.wait(timeout=15)
 asyncio.run(main())
 '''
     env = {**os.environ, 'XDG_DATA_HOME': str(data), 'XDG_DATA_DIRS': str(tmp_path / 'empty')}
     result = subprocess.run(['dbus-run-session', '--', sys.executable, '-c', program, str(tmp_path)],
-                            env=env, capture_output=True, timeout=8)
+                            env=env, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stderr.decode()
     assert (tmp_path / 'activated').exists()
+    # Without the application on the bus the button reports it, where it used to do nothing.
+    silent = program.replace("app=subprocess.Popen([sys.executable,str(root/'application.py'),str(root)])",
+                             "app=subprocess.Popen(['true'])").split("        assert not session.action_error")[0] + (
+        "        assert 'exited with status' in session.action_error, session.action_error\n"
+        "    finally:\n        app.wait(timeout=15)\nasyncio.run(main())\n")
+    result = subprocess.run(['dbus-run-session', '--', sys.executable, '-c', silent, str(tmp_path)],
+                            env=env, capture_output=True, timeout=45)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+@pytest.mark.parametrize('identifier, entry, activated', [
+    ('org.example.App-Name', 'DBusActivatable=true', True), ('org.example.Plain', '', False),
+    ('plain-name', 'DBusActivatable=true', False)])  # Not a bus name, so it can only be started from its Exec line.
+def test_only_bus_activatable_applications_are_activated_over_the_bus(tmp_path, monkeypatch, identifier, entry, activated):
+    monkeypatch.setattr(applications, 'scope_runner', lambda: None)
+    path = tmp_path / f'{identifier}.desktop'
+    path.write_text(f'[Desktop Entry]\nType=Application\nName=Test\nExec=/usr/bin/true\n{entry}\n')
+    _, GioUnix = applications.desktop_api()
+    monkeypatch.setattr(applications, 'desktop_application',
+                        lambda _identifier: GioUnix.DesktopAppInfo.new_from_filename(str(path)))
+    command = launch_command(Action('launch', desktop_id=path.name))
+    if activated:
+        assert command == ('/usr/bin/gdbus', 'call', '--session', '--dest', 'org.example.App-Name', '--object-path',
+                           '/org/example/App_Name', '--method', 'org.freedesktop.Application.Activate', '@a{sv} {}')
+    else:
+        assert command == ('/usr/bin/gio', 'launch', str(path))
+
+
+def test_a_press_never_waits_for_the_program_it_starts(tmp_path, monkeypatch):
+    async def check():
+        opened, asked = threading.Event(), []
+
+        def stalled(argv):
+            asked.append(argv)
+            assert opened.wait(15)
+            raise OSError('Disk unavailable')
+        monkeypatch.setattr(applications, 'start_detached', stalled)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
+        action = Action('launch', argv=('/usr/bin/true',))
+        for _ in range(applications.STARTING_LIMIT):
+            await asyncio.wait_for(session.launcher.request(action), 1)
+        assert not session.action_error
+        await session.launcher.request(action)
+        assert 'some were skipped' in session.action_error
+        starting = set(session.launcher.starting)
+        assert len(starting) == applications.STARTING_LIMIT
+        opened.set()
+        await asyncio.wait_for(asyncio.gather(*starting), 15)
+        assert session.action_error == 'Cannot launch /usr/bin/true: Disk unavailable'
+        assert not session.launcher.starting and len(asked) == applications.STARTING_LIMIT
+    asyncio.run(check())

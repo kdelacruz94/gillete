@@ -10,26 +10,18 @@ from PySide6.QtWidgets import QApplication
 import pytest
 import shiboken6
 
-from gillete import control_pad
-from gillete.control_validation import validate_results
+from gillete.lab import control_pad
+from gillete.lab.control_validation import validate_results
 from gillete.model import MODELS
-from gillete.onboard import durable_json
-from test_control_validation import Clock, NONCE, complete_report
+from gillete.durable import durable_json
+from gui_helpers import own_windows
+from lab_helpers import Clock, complete_report, NONCE
 
 
 @pytest.fixture(scope='module')
 def app(app):
-    """The shared application, with the windows this module left behind deleted at its end.
-
-    Windows from earlier modules are left alone: deleting them can crash.
-    """
-    earlier = {shiboken6.getCppPointer(window)[0] for window in app.topLevelWidgets()}
-    yield app
-    app.closeAllWindows()
-    app.processEvents()
-    for window in app.topLevelWidgets():
-        if shiboken6.getCppPointer(window)[0] not in earlier:
-            shiboken6.delete(window)
+    with own_windows(app):
+        yield app
 
 
 def create(tmp_path, monkeypatch, model=MODELS[0]):
@@ -76,7 +68,13 @@ def test_guided_window_observes_every_pair_and_rotates_trigger_profile_without_a
             pad.refresh()
             assert pad.trial is not None and pad.index == index
             assert 'READY' in pad.status.text()
-            assert result['step']['control'].replace('_', ' ').split()[0] in pad.prompt.text().lower() or result['step']['control'] in ('dpi_up', 'dpi_down', 'top_front', 'top_rear', 'profile_button')
+            assert result['step']['control'].replace('_', ' ').split()[0] in pad.prompt.text().lower() or result['step']['control'] in (
+                'dpi_up',
+                'dpi_down',
+                'top_front',
+                'top_rear',
+                'profile_button',
+            )
             for event in result['qt']: deliver(pad, clock, event)
             final = deepcopy(result['final_packet'])
             final['trace']['entries'] = result['physical']

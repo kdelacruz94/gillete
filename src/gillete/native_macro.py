@@ -91,3 +91,15 @@ def metadata(compiled: CompiledMacro, guid: str, name: str) -> bytes:
         raise ProtocolError('Invalid native macro UUID') from error
     encoded = name.encode('utf-8')
     return identity + compiled.items.to_bytes(4, 'little') + encoded + bytes(100 - len(encoded)) + bytes(130)
+
+
+@dataclass(frozen=True)
+class MacroAsset:
+    identifier: int
+    guid: str
+    name: str
+    data: bytes
+    metadata: bytes
+    items: int
+    allocation_bytes: int
+    reused: bool = False

@@ -1,12 +1,14 @@
 from copy import deepcopy
 from dataclasses import replace
+import shlex
 from types import SimpleNamespace
 
 import pytest
 
 from gillete import profile_transfer as transfer
-from gillete.model import Action, ConfigurationError, Layers, MODELS, Profile, sequence
+from gillete.model import Action, ConfigurationError, Layers, MAX_PROFILE_NAME, MODELS, Profile, Step, sequence
 from gillete.profiles import Configuration, ProfileStore, Rule, Window
+from gui_helpers import NINE, risky_document
 
 
 def library():
@@ -34,7 +36,7 @@ def test_bundle_with_held_wheel_playback_can_only_be_imported_disabled():
         'wheel_down': Action('turbo', keys=('KEY_F7',), playback='held')}))
     plan = transfer.plan_import(Configuration(), transfer.Bundle(source.id, {source.id: source}))
     assert plan.configuration().profiles[source.id].common.shifted['wheel_down'] == Action('disabled')
-    with pytest.raises(ConfigurationError, match='Wheel Down'):
+    with pytest.raises(ConfigurationError, match='Wheel down'):
         plan.configuration(allow_actions=True)
 
 
@@ -239,10 +241,10 @@ def test_atomic_export_size_limit_private_permissions_and_interrupted_replacemen
         transfer.read_bundle(path)
     assert path.read_bytes() == before
     monkeypatch.undo()
-    from gillete import onboard
+    from gillete import durable
     def fail_replace(*args):
         raise OSError('Simulated disk error')
-    monkeypatch.setattr(onboard.os, 'replace', fail_replace)
+    monkeypatch.setattr(durable.os, 'replace', fail_replace)
     with pytest.raises(OSError, match='disk'):
         transfer.write_export(path, {'version': 2})
     assert path.read_bytes() == before
@@ -256,29 +258,19 @@ def test_excessively_nested_file_reports_a_configuration_error(tmp_path):
         transfer.read_bundle(path)
 
 
-def risky_document():
-    """An exported profile whose buttons type keys, run things or change mouse settings."""
-    source = Configuration()
-    source.profiles['risky'] = Profile('risky', 'Risky', Layers(normal={
-        'left_click': Action('launch', argv=('sh', '-c', 'touch /tmp/x')),
-        'side_1': sequence(('KEY_A',)),
-        'side_2': Action('keys', keys=('KEY_POWER',)),
-        'side_3': Action('keys', keys=('KEY_LEFTMETA', 'KEY_ENTER')),
-        'side_4': Action('keys', keys=('KEY_A',)),
-        'side_5': Action('turbo', keys=('BTN_LEFT',), playback='held'),
-        'side_6': Action('scroll', axis='REL_WHEEL', value=1),
-        'side_7': Action('dpi', target='up'),
-        'side_9': Action('profile', target='risky'),
-        'side_10': Action('disabled'),
-    }), overrides={MODELS[1]: Layers(normal={'side_8': Action('device', target='wheel_mode_cycle')})})
-    return transfer.export_document(source, 'risky')
-
-
 def risky_bundle():
     return transfer.parse_bundle(risky_document())
 
 
-NINE = ['left_click', 'side_1', 'side_2', 'side_3', 'side_4', 'side_5', 'side_6', 'side_7', 'side_8']
+def test_a_name_that_hides_characters_is_imported_as_the_review_shows_it():
+    local = Configuration()
+    bundle = transfer.parse_bundle(transfer.export_document(Configuration(), 'default'))
+    bundle.profiles['default'].name = 'De\u200bfault'
+    plan = transfer.plan_import(local, bundle)
+    assert plan.configuration().profiles[plan.root].name == 'De\\u200bfault imported'
+    bundle.profiles['default'].name = '\u202e' * MAX_PROFILE_NAME
+    name = transfer.plan_import(local, bundle).profiles[0][1]
+    assert len(name) == MAX_PROFILE_NAME and name.startswith('\\u202e') and name.isprintable()
 
 
 def test_import_lists_every_imported_action_that_emits_input_highlighting_the_risky_ones():
@@ -327,3 +319,52 @@ def test_import_lists_standalone_and_hypershift_layers_too():
     blocked = plan.configuration().profiles[plan.root]
     assert blocked.common.shifted['side_1'] == Action('disabled')
     assert blocked.standalone[MODELS[0]].normal['side_2'] == Action('disabled')
+
+
+def test_an_import_spells_out_characters_that_would_hide_what_a_command_is():
+    """Right-to-left marks turn "moc.elpmaxe" into "example.com" on the screen."""
+    action = Action('launch', argv=('/usr/bin/curl', '\u202emoc.elpmaxe', 'a\u200bb', 'naïve ☂'))
+    assert transfer.action_label(action) == "Launch /usr/bin/curl '\\u202emoc.elpmaxe' 'a\\u200bb' 'naïve ☂'"
+
+
+def test_the_reason_an_import_cannot_be_allowed_spells_them_out_too():
+    profile = Profile('a', 'My\u202eevil', Layers(normal={'wheel_up': Action('scroll', target='vertical', value=1, playback='held')}))
+    config = Configuration({'a': profile}, dict.fromkeys(MODELS, 'a'))
+    plan = transfer.plan_import(Configuration(), transfer.parse_bundle(transfer.export_document(config, 'a')))
+    assert plan.activation_issue.startswith('My\\u202eevil · Both mice · ')
+
+
+def test_a_macro_is_reviewed_with_everything_it_does():
+    steps = [Step('down', key='KEY_LEFTMETA'), Step('down', key='KEY_ENTER'), Step('up', key='KEY_ENTER'), Step('up', key='KEY_LEFTMETA'),
+             Step('wait', milliseconds=300)]
+    for key in ('KEY_C', 'KEY_U', 'KEY_R', 'KEY_L', 'KEY_ENTER'):
+        steps += [Step('down', key=key), Step('up', key=key)]
+    steps += [Step('relative', axis='REL_X', value=4), Step('relative', axis='REL_Y', value=4),
+              Step('down', key='KEY_LEFTCTRL'), Step('relative', axis='REL_WHEEL', value=1), Step('up', key='KEY_LEFTCTRL'),
+              Step('relative', axis='REL_HWHEEL', value=-1), Step('down', key='BTN_LEFT'), Step('up', key='BTN_LEFT')]
+    macro = Action('macro', steps=tuple(steps), playback='once')
+    assert transfer.action_label(macro) == (
+        'Macro · 23 steps · once: Super+Enter, C, U, R, L, Enter, pointer movement, Ctrl+scroll up, scroll left, LeftClick')
+    long = [*(Step('down', key='KEY_A'), Step('up', key='KEY_A')) * 400, Step('down', key='KEY_Z'), Step('up', key='KEY_Z')]
+    label = transfer.action_label(Action('macro', steps=tuple(long), playback='once'))
+    # What a very long one ends with is what it has typed last, such as Enter.
+    assert label.count('A') == 299 and 'A, … 101 of 401 steps not shown here …, A' in label and label.endswith('A, Z')
+
+
+def test_the_review_of_a_huge_command_shows_both_ends_and_says_how_much_it_leaves_out():
+    argv = ('/bin/sh', '-c', *['x' * 16000] * 100, 'curl example.invalid')
+    label, length = transfer.action_label(Action('launch', argv=argv)), len('Launch ' + shlex.join(argv))
+    assert label.startswith('Launch /bin/sh -c ') and label.endswith("curl example.invalid'")
+    assert f' … {length - 4000} of {length} characters not shown here … ' in label and len(label) < 5000
+    assert transfer.shortened('x' * 4000) == 'x' * 4000
+
+
+def test_a_file_with_half_a_character_is_refused_before_the_review(tmp_path):
+    path, source = tmp_path / 'import.json', library()
+    transfer.write_export(path, transfer.export_document(source, 'work'))
+    assert transfer.read_bundle(path).root == 'work'
+    path.write_text(path.read_text().replace('"Work"', '"Work \\ud83d\\ude00"'))
+    assert transfer.read_bundle(path).profiles['work'].name == 'Work 😀'
+    path.write_text(path.read_text().replace('\\ude00', ''))
+    with pytest.raises(ConfigurationError, match='not valid Unicode'):
+        transfer.read_bundle(path)

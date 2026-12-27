@@ -2,16 +2,17 @@
 
 from copy import deepcopy
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                               QDialogButtonBox, QFormLayout, QHBoxLayout,
                               QHeaderView, QLabel, QLineEdit, QPushButton,
-                              QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout)
+                              QSizePolicy, QTableWidgetItem)
 
-from .gui_review import review_table, size_dialog
+from .gui_review import review_table, review_page
 from .model import MODELS
 from .mapping_view import MODEL_NAMES
 from .profiles import Configuration, Window
+from .gui_widgets import announce, ComboBox, FocusReturn, plain, report, Table
 
 
 class RulePreviewDialog(QDialog):
@@ -21,14 +22,15 @@ class RulePreviewDialog(QDialog):
         super().__init__(parent)
         self.config = Configuration.parse(deepcopy(config.json()))
         self.setWindowTitle('Preview program profiles')
-        size_dialog(self, 880, 560)
-        layout = QVBoxLayout(self)
+        self.focus = FocusReturn(self)
+        layout, footer = review_page(self, 'Rule preview', 880, 560)
         note = QLabel('Uses the rules currently shown in the editor, including unsaved edits. '
                       'Save rules to apply changes. Mapping readiness is checked when software control is enabled.')
         note.setWordWrap(True)
         layout.addWidget(note)
         row = QHBoxLayout()
-        self.windows = QComboBox()
+        self.windows = ComboBox()
+        self.windows.setAccessibleName('Window to test')
         self.windows.setMinimumContentsLength(24)
         self.windows.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.windows.addItem('Enter window details manually', None)
@@ -67,7 +69,7 @@ class RulePreviewDialog(QDialog):
         tie_note = QLabel('Higher priority wins. Ties use the first matching row in the editor. Manual pins override program rules.')
         tie_note.setWordWrap(True)
         layout.addWidget(tie_note)
-        self.rules = QTableWidget(len(self.config.rules), 5)
+        self.rules = Table(len(self.config.rules), 5)
         review_table(self.rules, 'Program matching results')
         self.rules.setHorizontalHeaderLabels(('Rule', 'Profile', 'Priority', 'V2 HyperSpeed', 'V3 Pro'))
         self.rules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -77,11 +79,12 @@ class RulePreviewDialog(QDialog):
         layout.addWidget(self.rules, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer.addWidget(buttons)
         self.render()
 
     def request_windows(self):
-        self.load_button.setEnabled(False)
+        with self.focus.leaving():
+            self.load_button.setEnabled(False)
         self.window_status.setText('Reading running windows…')
         self.load_windows_requested.emit()
 
@@ -93,14 +96,17 @@ class RulePreviewDialog(QDialog):
         for window in sorted(windows, key=lambda w: (w.app_class.casefold(), w.title.casefold())):
             self.windows.addItem(f'{window.app_class or window.executable} · {window.title}'[:180], window)
         self.windows.blockSignals(False)
-        self.load_button.setEnabled(True)
-        self.window_status.setText(f'{len(windows)} running windows loaded. Select one to preview it as focused.'
-                                   if windows else 'No selectable windows are open. You can still enter window details manually.')
+        self.windows_read(f'{len(windows)} running windows loaded. Select one to preview it as focused.' if windows else
+                          'No selectable windows are open. You can still enter window details manually.')
 
     @Slot(str)
     def windows_failed(self, error):
+        self.windows_read('Could not read running windows: ' + str(error) + '. Manual preview remains available.', error=True)
+
+    def windows_read(self, outcome, *, error=False):
         self.load_button.setEnabled(True)
-        self.window_status.setText('Could not read running windows: ' + str(error) + '. Manual preview remains available.')
+        self.focus.back()
+        report(self.window_status, outcome, error=error)
 
     def use_window(self, _index):
         window = self.windows.currentData()
@@ -108,11 +114,12 @@ class RulePreviewDialog(QDialog):
             return
         if any(len(getattr(window, name)) > field.maxLength() for name, field in self.fields.items()):
             self.windows.setCurrentIndex(0)
-            self.window_status.setText('Window details exceed the preview limit; the previous input has been kept.')
+            report(self.window_status, 'Window details exceed the preview limit; the previous input has been kept.', error=True)
             return
         self.no_window.setChecked(False)
         for name, field in self.fields.items():
-            field.setText(getattr(window, name))
+            with QSignalBlocker(field):
+                field.setText(getattr(window, name))
         self.render()
 
     def manual_details(self, _text):
@@ -139,12 +146,15 @@ class RulePreviewDialog(QDialog):
         for field in self.fields.values():
             field.setEnabled(not self.no_window.isChecked())
         automatic = {model: self.config.decision(model, window, automatic=True) for model in MODELS}
+        news = []
         for model in MODELS:
             actual = self.config.decision(model, window)
             text = f'{MODEL_NAMES[model]}: {self.describe(actual)}'
             if actual.source == 'pinned':
                 text += '\nAutomatic would choose: ' + self.describe(automatic[model])
-            self.results[model].setText(text)
+            if text != self.results[model].text():
+                self.results[model].setText(text)
+                news.append(text)
         for index, rule in enumerate(self.config.rules):
             cells = [str(index + 1), self.config.profiles[rule.profile].name, str(rule.priority)]
             for model in MODELS:
@@ -163,6 +173,7 @@ class RulePreviewDialog(QDialog):
                 cells.append(value)
             for column, value in enumerate(cells):
                 item = QTableWidgetItem(value)
-                item.setToolTip(value)
+                item.setToolTip(plain(value))
                 self.rules.setItem(index, column, item)
-        self.rules.resizeRowsToContents()
+        if news and self.isVisible():  # The focus is in the box that was typed in.
+            announce(self.results[MODELS[0]], '\n'.join(news))

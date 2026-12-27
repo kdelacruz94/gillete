@@ -3,11 +3,12 @@
 import time
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton
 
-from .gui_review import size_dialog
+from .gui_review import review_page
 from .devices import discover
-from .gui_hardware import HardwareJob
+from .gui_jobs import HardwareJob
+from .gui_widgets import FocusReturn, report
 from .persistence import Verification
 from .protocol import DeviceStatusError, DeviceUnavailable
 
@@ -16,14 +17,14 @@ class PersistenceDialog(QDialog):
     def __init__(self, device, source, directory, parent=None, *, seconds=300):
         super().__init__(parent)
         self.verification = Verification(device, source, directory)
+        self.focus = FocusReturn(self)
         self.job = None
         self.pending_close = None
         self.retry = None
         self.seconds = seconds
         self.deadline = None
         self.setWindowTitle('Verify saved bindings after restart')
-        size_dialog(self, 720, 370)
-        layout = QVBoxLayout(self)
+        layout, footer = review_page(self, 'Check of the saved assignments', 720, 370)
         heading = QLabel(f'{device.name} — {device.transport}\n'
                          'This check reads saved and active button assignments. It changes no mouse settings.\n'
                          'Stop software control first. You will power-cycle the mouse, then unplug and '
@@ -55,7 +56,7 @@ class PersistenceDialog(QDialog):
         self.close_button = QPushButton('Cancel')
         self.close_button.clicked.connect(self.reject)
         row.addWidget(self.close_button)
-        layout.addLayout(row)
+        footer.addLayout(row)
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.tick)
@@ -72,7 +73,8 @@ class PersistenceDialog(QDialog):
             self.deadline = time.monotonic() + self.seconds
             self.timer.start()
         self.retry = None
-        self.action.setEnabled(False)
+        with self.focus.leaving():
+            self.action.setEnabled(False)
         self.status.setText('Reading and comparing bindings… Keep this mouse awake. No assignments are being changed.')
         def read():
             try:
@@ -99,11 +101,16 @@ class PersistenceDialog(QDialog):
                 self.failed(error)
                 return
             self.retry = operation
-            self.status.setText('Read incomplete: ' + error + '\nMove the mouse to wake it, then retry this read.')
+            report(self.status, 'Read incomplete: ' + error + '\nMove the mouse to wake it, then retry this read.')
             self.action.setText('Retry read')
-            self.action.setEnabled(True)
+            self.allow_action(True)
             return
         self.render()
+
+    def allow_action(self, allowed):
+        self.action.setEnabled(allowed)
+        if allowed:
+            self.focus.back()
 
     def job_finished(self):
         if self.job is not None:
@@ -127,10 +134,10 @@ class PersistenceDialog(QDialog):
                                  'and observed receiver replug. Physical button output still needs its separate test.',
         }.get(phase)
         if text:
-            self.status.setText(text)
+            report(self.status, text)
         self.action.setText('I power-cycled the mouse — check' if phase == 'awaiting-power-cycle'
                             else 'Receiver reconnected — check')
-        self.action.setEnabled(phase == 'awaiting-power-cycle')
+        self.allow_action(phase == 'awaiting-power-cycle')
         if phase == 'verified-readback':
             self.timer.stop()
             self.time_left.clear()
@@ -153,7 +160,7 @@ class PersistenceDialog(QDialog):
             if phase != self.verification.phase:
                 self.render()
             if self.verification.phase == 'awaiting-reconnect':
-                self.action.setEnabled(present)
+                self.allow_action(present)
         except (OSError, ValueError) as error:
             self.failed(str(error))
 
@@ -165,7 +172,7 @@ class PersistenceDialog(QDialog):
             self.verification.finish('failed', error)
         except OSError as receipt_error:
             error += '\nCould not update the receipt: ' + str(receipt_error)
-        self.status.setText('Verification failed: ' + error + '\nNo assignments were changed by this check.')
+        report(self.status, 'Verification failed: ' + error + '\nNo assignments were changed by this check.', error=True)
         if self.verification.owned:
             self.receipt.setText('Verification receipt: ' + str(self.verification.path))
         self.action.setEnabled(False)

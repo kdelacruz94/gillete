@@ -10,6 +10,7 @@ from gillete.model import MODELS
 from gillete.profiles import Configuration, ProfileStore
 from gillete.service import Daemon
 from gillete.stop_shortcut import DEFAULT, StopShortcut
+from service_helpers import bound, chords, Desktop
 
 
 def test_old_configuration_defaults_and_new_preferences_roundtrip_without_other_changes(tmp_path):
@@ -35,59 +36,6 @@ def test_invalid_or_injected_shortcuts_cannot_enter_saved_configuration(value):
     data = Configuration().json()
     data['emergency_shortcut'] = value
     with pytest.raises(ValueError): Configuration.parse(data)
-
-
-def chords(desktop):
-    return sorted((binding['key'], binding['modmask']) for binding in desktop.bindings)
-
-
-def bound(shortcut):
-    """The configured chord and every modifier superset Gillete binds for it."""
-    return sorted((chord.key, chord.mask) for chord in (shortcut.shortcut, *shortcut.shortcut.variants))
-
-
-class Desktop:
-    """Inert bind registry at the compositor IPC boundary, not a desktop."""
-    def __init__(self, shortcut, *, backend='lua'):
-        self.shortcut, self.backend = shortcut, backend
-        self.bindings, self.calls = [], []
-        self.refuse_unbind = False
-
-    async def __call__(self, *args):
-        self.calls.append(args)
-        if args == ('-j', 'binds'):
-            return json.dumps(self.bindings)
-        if args[0] == 'eval' and self.backend == 'legacy':
-            return 'unknown request'
-        if (args[0] == 'eval' and args[1].startswith('hl.bind(')
-                or args[:2] == ('keyword', 'bind')):
-            if self.backend == 'lua':
-                chord = StopShortcut.parse(json.JSONDecoder().raw_decode(args[1], len('hl.bind('))[0])
-                assert args[1].startswith('hl.bind(' + json.dumps(chord.lua) + ', ')
-            else:
-                mods, key, rest = args[2].split(', ', 2)
-                chord = StopShortcut.parse('+'.join((*mods.split(), key)))
-                assert rest == 'exec, ' + self.shortcut.command
-            # Only the configured chord and its modifier supersets are ever bound.
-            assert chord == self.shortcut.shortcut or chord in self.shortcut.shortcut.variants
-            self.bindings.append({'key': chord.key, 'keycode': 0, 'modmask': chord.mask,
-                'dispatcher': 'HL.Dispatcher(exec_cmd)' if self.backend == 'lua' else 'exec',
-                'arg': '100' if self.backend == 'lua' else self.shortcut.command,
-                'description': self.shortcut.description, 'submap': ''})
-        elif args[0] == 'eval' and args[1].startswith('hl.unbind('):
-            chord = args[1][len('hl.unbind('):-1]
-            decoded = json.loads(chord)
-            if not self.refuse_unbind:
-                self.bindings[:] = [binding for binding in self.bindings
-                    if StopShortcut.parse(decoded).matches(binding) is False]
-        elif args[:2] == ('keyword', 'unbind'):
-            mods, key = args[2].split(', ')
-            chord = StopShortcut.parse('+'.join((*mods.split(), key)))
-            if not self.refuse_unbind:
-                self.bindings[:] = [b for b in self.bindings if not chord.matches(b)]
-        else:
-            raise AssertionError(args)
-        return 'ok'
 
 
 @pytest.mark.parametrize('backend', ['lua', 'legacy'])
@@ -297,23 +245,23 @@ def test_saving_preference_during_service_run_keeps_installed_shortcut_until_res
         config.emergency_shortcut = 'Alt+F8'
         store.save(config, expected_revision=0)
         daemon = Daemon(store)
-        desktop = Desktop(daemon.emergency)
-        daemon.emergency.receipt = tmp_path / 'receipt.json'
-        daemon.emergency.hyprctl = desktop
-        daemon.coordinator.available, daemon.sleep_monitor_ready = True, True
+        desktop = Desktop(daemon.emergency.shortcut)
+        daemon.emergency.shortcut.receipt = tmp_path / 'receipt.json'
+        daemon.emergency.shortcut.hyprctl = desktop
+        daemon.coordinator.available, daemon.sleep.ready = True, True
         await daemon.command({'command': 'enable', 'model': MODELS[0]})
         before = deepcopy(desktop.bindings)
         config = store.read()
         config.emergency_shortcut = 'Ctrl+F9'
         store.save(config, expected_revision=config.revision)
-        await daemon.reload_config()
-        await daemon.pin(MODELS[1], 'default')
+        await daemon.config.reload()
+        await daemon.config.pin(MODELS[1], 'default')
         status = daemon.status()
         assert status['emergency_shortcut'] == status['emergency_shortcut_configured'] == 'Alt+F8'
         assert status['emergency_shortcut_saved'] == 'Ctrl+F9' and status['emergency_shortcut_restart_required']
         await daemon.command({'command': 'enable', 'model': MODELS[1]})
         assert desktop.bindings == before  # A second mouse still uses the active shortcut.
-        await daemon.emergency.remove()
+        await daemon.emergency.shortcut.remove()
         restarted = Daemon(store)
-        assert restarted.emergency.label == 'Ctrl+F9' and not restarted.status()['emergency_shortcut_restart_required']
+        assert restarted.emergency.shortcut.label == 'Ctrl+F9' and not restarted.status()['emergency_shortcut_restart_required']
     asyncio.run(check())

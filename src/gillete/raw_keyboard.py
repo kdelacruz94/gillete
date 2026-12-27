@@ -5,20 +5,26 @@ The 314-byte composite descriptor's report 1 uses one modifier byte followed
 by fourteen keyboard usages. Non-keyboard reports are ignored, not guessed.
 """
 
-from .protocol import ProtocolError
+from .protocol import UnexpectedInput
+
+# In every slot while more keys are down than the report has room for.
+ROLLOVER = 1
 
 
 def keyboard_usages(report: bytes, *, numbered: bool) -> frozenset[int] | None:
+    """The keys that are down. None for a report that does not say: another kind, or a rollover."""
     if numbered:
         if not report or report[0] != 1:
             return None
         if len(report) != 16:
-            raise ProtocolError("Unexpected composite keyboard input length")
+            raise UnexpectedInput("Unexpected composite keyboard input length")
         modifiers, keys = report[1], report[2:]
     else:
         if len(report) != 8:
-            raise ProtocolError("Unexpected boot keyboard input length")
+            raise UnexpectedInput("Unexpected boot keyboard input length")
         modifiers, keys = report[0], report[2:]
-    if any(key in (1, 2, 3) for key in keys):
-        raise ProtocolError("Keyboard rollover/error report")
+    if ROLLOVER in keys:
+        return None  # As the kernel does. The keys are named again once fewer are down.
+    if any(key in (2, 3) for key in keys):
+        raise UnexpectedInput("Keyboard error report")
     return frozenset({key for key in keys if key} | {0xE0 + bit for bit in range(8) if modifiers & (1 << bit)})

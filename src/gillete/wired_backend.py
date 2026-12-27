@@ -2,12 +2,13 @@
 
 import hashlib
 
-from . import wired_probe as wired
+from . import wired_routes as wired
 from .devices import discover
 from .driver_mode import ModeLease
-from .hardware import Snapshot, read_journal
+from .durable import read_journal
+from .mouse_snapshot import Snapshot
 from .model import MODELS
-from .onboard import Location
+from .bindings import Location
 from .protocol import DeviceUnavailable, ProtocolError
 from .reports import decode_wired
 from .wired_transport import SessionHID, read_state

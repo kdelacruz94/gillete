@@ -1,11 +1,11 @@
 # Complete receiver control/layer software acceptance
 
-Status: on2026-11-11 the V3 receiver completed all50 physical control/layer pairs
-and the V2 receiver completed all42, with restored normal mode and unchanged saved
+Status: on 2026-11-11 the V3 receiver completed all 50 physical control/layer pairs
+and the V2 receiver completed all 42, with restored normal mode and unchanged saved
 state on each. V2's original input-remapper preset was restored afterward.
 Source:
-`control_validation.py`, `control_pad.py`, `control_trace.py`, `guided_service.py`,
-`runtime.py` and `validation_plan.py`.
+`control_trace.py` and `runtime.py`, and in `lab/` `control_validation.py`,
+`control_pad.py`, `guided_service.py` and `validation_plan.py`.
 
 ## Temporary behavior and scope
 
@@ -45,8 +45,8 @@ than being stopped automatically. Suspend another remapper for this mouse
 before the separately authorized run. The other mouse remains available.
 
 ```bash
-python -m gillete.guided_service prepare --product 00e8 --suite controls --directory evidence/v3-all-controls1.local
-python -m gillete.guided_service run --directory evidence/v3-all-controls1.local --seconds 600
+python -m gillete.lab.guided_service prepare --product 00e8 --suite controls --directory evidence/v3-all-controls1.local
+python -m gillete.lab.guided_service run --directory evidence/v3-all-controls1.local --seconds 600
 ```
 
 Use `00b4` for V2 and a new directory for each attempt. Preparation queries current
@@ -125,7 +125,7 @@ No hardware capability is promoted automatically from any receipt.
 
 ## V3 receiver result — 2026-11-11
 
-`evidence/v3-controls-20261111-01.local/run/coverage.json` is complete with50
+`evidence/v3-controls-20261111-01.local/run/coverage.json` is complete with 50
 passing receipts. Independent replay against the prepared recipe, readiness
 nonce and captured service epoch passes. Four failed attempts remain recorded:
 normal left-click received an unexpected Meta key, shifted sides8/9 crossed
@@ -135,25 +135,25 @@ No cause is attributed beyond the recorded errors.
 
 The live controller exited0 after validating the source/Qt evidence within its
 captured run interval. `restoration.json` verifies normal mode, unchanged stored
-state and all50 original descriptors with no errors. Its owned mode lease is
-`normal-mode-restored`; there are no shutdown notes. Saved DPI was1600×1600 in
+state and all 50 original descriptors with no errors. Its owned mode lease is
+`normal-mode-restored`; there are no shutdown notes. Saved DPI was 1600×1600 in
 the verified unchanged baseline. No permanent binding, setting or native object
 write was required. The test's daemon and window exited.
 
 This also exercises real virtual-keyboard F13–F24 delivery for the recipe's
 base/Shift/Alt/Shift+Alt combinations plus Ctrl and Ctrl+Alt on F13. It does not
-test all256 modifier masks live, physical onboard F-key mapping, every application,
+test all 256 modifier masks live, physical onboard F-key mapping, every application,
 layout/reload handling or the other lifecycle requirements above.
 
 ## V2 receiver result — 2026-11-11
 
 The initial V2 attempt was blocked by another application's exclusive grab.
-It verified normal mode and unchanged42 descriptors/settings without starting
+It verified normal mode and unchanged 42 descriptors/settings without starting
 coverage. A direct read of input-remapper's existing daemon reported the V2
 preset RUNNING. The owner explicitly authorized stopping only that preset for
 the test and restarting the same preset after cleanup.
 
-`evidence/v2-controls-20261111-02.local/run/coverage.json` is complete with42
+`evidence/v2-controls-20261111-02.local/run/coverage.json` is complete with 42
 passing receipts. Replay against its prepared recipe, nonce and service epoch
 passes. Seven failed attempts are retained: initial normal left-click lost
 focus; shifted rear-index/sides1/3/4/10 crossed the arming boundary; another
@@ -161,8 +161,8 @@ shifted side1 attempt had a desktop order/count mismatch. Retries passed, withou
 attributing a cause beyond the recorded errors or treating failures as passes.
 
 The controller exited0, its mode lease is normal-mode-restored, and restoration
-verifies unchanged stored state/all42 original descriptors with no errors or
-shutdown notes. Its verified baseline was1800×1800 DPI. The owner-authorized
+verifies unchanged stored state/all 42 original descriptors with no errors or
+shutdown notes. Its verified baseline was 1800×1800 DPI. The owner-authorized
 handoff receipt is `original-preset-restored`; the exact original preset was
 independently rechecked RUNNING through the existing daemon proxy. Preset,
 config and xmodmap file hashes match their pre-stop values. Other devices were
@@ -175,7 +175,7 @@ The separate 2026-11-11 wired raw capture identified all 25 controls and two
 simultaneous holds, with normal mode and saved state restored at 1600 DPI.
 It did not generate virtual keys or claim software HyperShift acceptance.
 
-`gillete.wired_acceptance prepare --capture <completed-wired-capture> --directory <new-directory>`
+`gillete.lab.wired_acceptance prepare --capture <completed-wired-capture> --directory <new-directory>`
 requires the completed capture, matching before/after getter snapshots and
 restored mode journal. It replays the reports and requires all controls,
 both requested combinations and no held controls. Preparation then reads a
@@ -183,7 +183,7 @@ fresh normal-mode snapshot using only getters already proven on wired E7.
 Firmware/serial and the tested assigned slot must match. It builds the same
 50-tap controls recipe with an isolated configuration, without activating it.
 
-After separate approval, `gillete.wired_acceptance run --directory <directory>`
+After separate approval, `gillete.lab.wired_acceptance run --directory <directory>`
 uses an adapter-specific daemon with this exact configuration and journal root.
 It takes input ownership and generates markers for up to 600 seconds; Escape
 ends the pad. Its runtime decoder enforces wired lengths/report IDs, rejecting
@@ -198,14 +198,14 @@ The same source/Qt matcher, readiness/epoch fencing, cleanup and independent
 receipt replay apply. Restoration compares the 50 known stored descriptors,
 slot, saved settings and firmware; it does not compare all flash or unsupported
 macro bodies. After interruption, with software control stopped, use
-`gillete.wired_acceptance recover --directory <directory>`. Recovery permits
+`gillete.lab.wired_acceptance recover --directory <directory>`. Recovery permits
 new enumeration only with matching raw descriptors, serial and firmware. It
 restores owned mode journals and compares the saved snapshot, preserving any
 unrelated differences. It does not start input control or generate keys.
 
 The isolated path admits no saved-state setters. The normal app now shares its
 checked decoder/mode guards through a separate wired read/software backend,
-requiring the captured hid-generic descriptors, firmware01010000 and sole slot1.
+requiring the captured hid-generic descriptors, firmware 01010000 and sole slot 1.
 Ordinary onboard saves/settings stay gated. Unknown/device-setting fallbacks
 need explicit software replacements or disabling. No main profile/startup choice
 was changed by integration. Standalone writes/persistence and wider lifecycle

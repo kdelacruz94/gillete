@@ -1,5 +1,6 @@
 """Battery reports for one mouse session and their presentation to local clients."""
 
+import asyncio
 from dataclasses import asdict, dataclass
 
 from .model import MODELS
@@ -58,6 +59,39 @@ class Battery:
         age = max(0, int(now - self.sampled_at))
         return {'percent': self.percent, 'age_seconds': age,
                 'stale': self.failed or age >= 2 * REFRESH_SECONDS}
+
+
+def miss_delay(misses: int, usual: float) -> float:
+    """After an unanswered query: a minute, then five, then the usual interval."""
+    return min(usual, {1: 60, 2: 300}.get(misses, usual))
+
+
+async def watch(session, used: asyncio.Event):
+    """Keep one running session's reading fresh.
+
+    A cached reconnect or a cable session has no fresh inspection reading. The
+    mouse just answered the mode check, so ask once now. Thereafter a timer
+    alone never sends a packet over the radio: `used` must be set by input too.
+    A fresh receiver inspection already tried, even if it failed.
+    """
+    wired = session.device.product_id == 0xE7
+    delay = 0 if wired or session.cached_inspection else refresh_interval(session.battery.percent, wired=wired)
+    misses = 0
+    while True:
+        if delay:
+            await asyncio.sleep(delay)
+            if not wired:
+                used.clear()
+                await used.wait()
+        if session.busy:
+            delay = 1
+            continue
+        percent = await session.hardware_call(read_percent, session.io)
+        session.record_battery(percent)
+        delay = refresh_interval(session.battery.percent, wired=wired)
+        misses = 0 if percent is not None else misses + 1
+        if misses:
+            delay = miss_delay(misses, delay)
 
 
 @dataclass(frozen=True)

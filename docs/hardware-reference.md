@@ -16,9 +16,10 @@ own checks. The guides themselves are not stored in the repository.
 - **12-button thumb grid:** 4 columns × 3 rows. With the front to the left, the front column
   is 1 (bottom), 2, 3 (top); then 4–6, 7–9, and 10–12 at the rear.
 - **Underside:** slider switch Bluetooth / Off / HyperSpeed 2.4 GHz.
-- **Power:** one AA battery (alkaline or lithium, not rechargeable); about 250 h on
-  2.4 GHz, 400 h on Bluetooth. There is no cable mode. The dongle is stored under the top
-  cover.
+- **Power:** one AA battery; about 250 h on 2.4 GHz, 400 h on Bluetooth. Razer's guide
+  allows alkaline and lithium cells only. The mouse also has a discharge curve for NiMH
+  rechargeable cells, which the power card offers under **Battery type**; it does not
+  charge them. There is no cable mode. The dongle is stored under the top cover.
 - **Bluetooth pairing:** hold side 12 + DPI up + DPI down for 3 s.
 - **Default DPI stages:** 400 / 800 / 1600 / 3200 / 6400. The owner's mouse is at 1800.
 
@@ -43,7 +44,8 @@ own checks. The guides themselves are not stored in the repository.
   - ring finger toggle;
   - cover puck (interchangeable with Razer's charging puck).
 - **Side plates (interchangeable):** 12-button (installed), 6-button, 2-button. Gillete
-  supports only the 12-button plate and has no plate detection; another plate shows up as
+  supports the 12-button plate. A swap is detected over the receiver; the 2-button plate's
+  buttons act as Side 1 and Side 2, and presses on an unknown plate end the session with
   "Unsupported button plate or pointer report bits".
 - **12-button plate:** same order as the V2 (front column 1 bottom → 3 top; 10–12 rear).
 - **Power:** rechargeable over USB-C; about 4 h from empty; usable wired while charging.
@@ -57,17 +59,16 @@ own checks. The guides themselves are not stored in the repository.
 - **Receiver pairing** (re-pairing after a lost link): see the receiver pairing protocol in
   progress.md (2026-11-28).
 
-## Implications for the UI (feed into the next design revision)
+## What the editor makes of this
 
-- Draw the V2's scroll mode button behind the wheel as "handled by the mouse, not
-  remappable".
-- Name the V3's `top_front` / `top_rear` "Scroll mode button" and "AI Prompt button" in
-  the UI.
-- Where the V3's HyperShift trigger matters, note that the ring finger button's lock
-  switch must be unlocked.
-- Label the V3 "12-button plate". Give any other plate an explicit unsupported state that
-  pauses remapping, rather than a decoder error.
-- Low battery: "Replace the AA battery" (V2), "Charge with the USB-C cable; it works wired
-  while charging" (V3).
-- A mouse switched to Bluetooth can't be remapped by Gillete (no BT transport); say so, and
-  suggest the 2.4 GHz position.
+- The V2's scroll mode button is drawn behind the wheel, as one that the mouse handles and
+  that cannot be remapped (`photo_layout.SCROLL_MODE`).
+- The V3's `top_front` and `top_rear` are called **Scroll mode** and **AI Prompt**.
+- Where HyperShift is held with the V3's ring finger button, the editor says to unlock it
+  first (`mapping_labels.hypershift_line`).
+- The Status page names the V3's side plate. Buttons of a plate Gillete does not know end
+  the session with an error that says so.
+- The Status page says how each mouse is powered: replace the AA battery, or charge with
+  the cable.
+- A mouse switched to Bluetooth looks like one that is off: Gillete has no Bluetooth
+  transport. The hint is to check the receiver and the switch underneath.

@@ -114,9 +114,9 @@ Commands (prepare is read-only; run requires explicit approval for the new
 macro-storage writes):
 
 ```sh
-.venv/bin/python -m gillete.native_macro_probe prepare --directory evidence/v3-native-macro-01.local
-.venv/bin/python -m gillete.native_macro_probe run --directory evidence/v3-native-macro-01.local
-.venv/bin/python -m gillete.native_macro_probe recover --directory evidence/v3-native-macro-01.local
+python -m gillete.lab.native_macro_probe prepare --directory evidence/v3-native-macro-01.local
+python -m gillete.lab.native_macro_probe run --directory evidence/v3-native-macro-01.local
+python -m gillete.lab.native_macro_probe recover --directory evidence/v3-native-macro-01.local
 ```
 
 V2, wired V3, HyperShift macros, battery-removal retention, native repetition
@@ -244,9 +244,9 @@ an interrupted run. No service activation, mode change, input grab, key
 injection, DPI write, formatting or defragmentation is part of this experiment.
 
 ```sh
-.venv/bin/python -m gillete.native_profile_probe prepare --directory evidence/v3-native-profile-01.local
-.venv/bin/python -m gillete.native_profile_probe run --directory evidence/v3-native-profile-01.local
-.venv/bin/python -m gillete.native_profile_probe recover --directory evidence/v3-native-profile-01.local
+python -m gillete.lab.native_profile_probe prepare --directory evidence/v3-native-profile-01.local
+python -m gillete.lab.native_profile_probe run --directory evidence/v3-native-profile-01.local
+python -m gillete.lab.native_profile_probe recover --directory evidence/v3-native-profile-01.local
 ```
 
 The run requires new approval for uploading two native objects and changing
@@ -390,9 +390,9 @@ requires explicit approval for three uploads, four mappings and actual Ctrl+K/M
 input into the dedicated test window. The window is not opened by preparation.
 
 ```sh
-.venv/bin/python -m gillete.native_sequence_probe prepare --directory evidence/v3-native-combined-01.local
-.venv/bin/python -m gillete.native_sequence_probe run --directory evidence/v3-native-combined-01.local
-.venv/bin/python -m gillete.native_sequence_probe recover --directory evidence/v3-native-combined-01.local
+python -m gillete.lab.native_sequence_probe prepare --directory evidence/v3-native-combined-01.local
+python -m gillete.lab.native_sequence_probe run --directory evidence/v3-native-combined-01.local
+python -m gillete.lab.native_sequence_probe recover --directory evidence/v3-native-combined-01.local
 ```
 
 Production multi-key/count gates are not cleared merely by implementing this

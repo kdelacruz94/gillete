@@ -302,7 +302,7 @@ generic parser. [N1][L1]
 ### Local wired getter result — 2026-11-11
 
 With owner authorization limited to descriptors/getters, the actual E7 cable
-passed `gillete.wired_probe --query-routes`. The retained private report is
+passed `gillete.lab.wired_probe --query-routes`. The retained private report is
 `evidence/v3-wired-read-20261111-01.local.json`:225 explicit getter requests,
 no setting opcodes, route00, and identical before/after state in normal mode.
 The E8 receiver was absent at inspection; the B4 receiver remained connected.
@@ -336,7 +336,7 @@ it removes private identity/paths/bindings and rebases elapsed times without
 changing raw input frames. Both the full private trace and excerpt replay to
 the same complete control/combination coverage.
 
-`gillete.wired_acceptance` now prepares a separately gated 50-tap software test
+`gillete.lab.wired_acceptance` now prepares a separately gated 50-tap software test
 from the completed capture and restoration proof. It reuses the receiver's
 guided source/Qt matcher through an injected hardware adapter. The wired
 decoder rejects receiver-only report IDs and differing lengths. The adapter

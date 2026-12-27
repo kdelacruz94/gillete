@@ -3,11 +3,11 @@ from types import SimpleNamespace
 import pytest
 
 from gillete import native_profile_review as review
-from gillete.hardware import Snapshot
+from gillete.mouse_snapshot import Snapshot
 from gillete.model import MODELS
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.protocol import ProtocolError
-from test_native_cleanup import library
+from macro_helpers import library
 
 
 def inputs(tmp_path, monkeypatch):
@@ -17,7 +17,7 @@ def inputs(tmp_path, monkeypatch):
         {Location(e['bank'], e['control'], e['layer']): bytes.fromhex(e['raw'])
          for e in before['records'] if e['bank'] == 1}, before['settings'], {'firmware': '0101'})
     device = SimpleNamespace(model=MODELS[1], product_id=0xE8)
-    monkeypatch.setattr(review.hardware, 'journal_directory', lambda: tmp_path)
+    monkeypatch.setattr(review, 'journal_directory', lambda: tmp_path)
     monkeypatch.setattr(review, '_transport', lambda selected: mouse)
     return mouse, prepared, snapshot, device
 

@@ -2,32 +2,15 @@
 
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QHeaderView, QLabel,
-                              QPushButton, QTableWidget, QTableWidgetItem,
+                              QPushButton, QTableWidgetItem,
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .devices import discover
 from .mapping_view import MODEL_NAMES
 from .diagnostics import device_key, feature_validation, findings, label
-
-
-class DetailsTable(QTableWidget):
-    def __init__(self, columns):
-        super().__init__(0, columns)
-        self.fit = QTimer(self)
-        self.fit.setSingleShot(True)
-        self.fit.timeout.connect(self.resizeRowsToContents)
-        self.horizontalHeader().sectionResized.connect(lambda *_: self.fit.start(0))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.fit.start(0)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        # Hidden tabs were populated before their final viewport width existed.
-        self.fit.start(0)
+from .gui_widgets import ComboBox, plain, Table
 
 
 class DiagnosticsPanel(QWidget):
@@ -46,7 +29,7 @@ class DiagnosticsPanel(QWidget):
         description.setWordWrap(True)
         layout.addWidget(description)
         row = QHBoxLayout()
-        self.selector = QComboBox()
+        self.selector = ComboBox()
         self.selector.setAccessibleName('Connection to inspect')
         self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         row.addWidget(self.selector, 1)
@@ -78,12 +61,13 @@ class DiagnosticsPanel(QWidget):
         self.selector.currentIndexChanged.connect(self.render)
 
     def table(self, headings):
-        table = DetailsTable(len(headings))
+        table = Table(0, len(headings))
+        table.fit_rows()
         table.setAccessibleName(headings[0])
         table.setHorizontalHeaderLabels(headings)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setEditTriggers(Table.EditTrigger.NoEditTriggers)
         table.setWordWrap(True)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setSelectionBehavior(Table.SelectionBehavior.SelectRows)
         table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(len(headings) - 1, QHeaderView.ResizeMode.Stretch)
@@ -134,7 +118,7 @@ class DiagnosticsPanel(QWidget):
 
     def render_journals(self):
         """Interrupted recovery journals; read-only, never opens a device."""
-        from .hardware import journal_directory
+        from .durable import journal_directory
         from .journals import scan_interrupted
         self.owned_leases = frozenset((self.service or {}).get('owned_leases', ()))
         entries = scan_interrupted(journal_directory(), self.owned_leases)
@@ -147,9 +131,8 @@ class DiagnosticsPanel(QWidget):
         for row, cells in enumerate(rows):
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
-                item.setToolTip(text)
+                item.setToolTip(plain(text))
                 table.setItem(row, column, item)
-        table.resizeRowsToContents()
 
     def render(self):  # ty: ignore[incompatible-method-override]
         device = self.selector.currentData()

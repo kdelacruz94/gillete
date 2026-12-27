@@ -1,7 +1,7 @@
 """Read-only binding persistence checks; recovery journals are never modified."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import hashlib
 import json
 from pathlib import Path
@@ -10,10 +10,11 @@ from typing import Any
 
 from .compile_onboard import CONTROL_IDS
 from .devices import discover
-from .hardware import inventory, profile_slots, read_records
+from .mouse_snapshot import inventory, profile_slots, read_records
 from .hid import BindingHID, CONFIG_INTERFACE, ReadOnlyHID
 from .model import MODELS
-from .onboard import Location, durable_json
+from .bindings import Location
+from .durable import durable_json
 from .protocol import Command, ProtocolError
 
 
@@ -184,7 +185,7 @@ class Verification:
 
     def record(self):
         if self.owned:
-            self.document['updated_at'] = datetime.now(timezone.utc).isoformat()
+            self.document['updated_at'] = datetime.now(UTC).isoformat()
             durable_json(self.path, self.document)
 
     def transition(self, phase):

@@ -2,10 +2,9 @@
 import pytest
 from evdev import ecodes
 
-from gillete import native_sequence_probe as seq
+from gillete.lab import native_sequence_probe as seq
 from gillete.protocol import ProtocolError
-from test_native_profile_probe import prepared_mouse
-from test_native_macro_observer import setup, event
+from macro_helpers import event, observed_macro as setup, prepared_mouse
 
 
 def prepared():

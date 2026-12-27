@@ -6,48 +6,48 @@ written before the marker existed are kept. The scan is read-only.
 """
 
 import fcntl
-import json
 import os
 from pathlib import Path
-import stat
+import time
+from uuid import uuid4
+
+from .durable import read_journal
+from .protocol import ProtocolError
 
 SERVICE = 'service'
 KEEP = 10  # Newest finished service journals kept per kind.
-MAX_BYTES = 1024 * 1024  # Matches hardware.read_journal.
+ORPHAN_SECONDS = 60  # A lock file is made just before its journal is.
 MAX_FILES = 4096
 
+SUPERSEDED = 'left-to-the-next-session'  # See journaled_write.by_itself.
+CHANGED_SINCE = 'changed-since-nothing-restored'  # Every value was set to something else after the write.
+INTERRUPTED = frozenset({'prepared', 'restore-required', 'recovery-required'})  # Something is still to be restored.
 FINISHED = frozenset({'normal-mode-restored', 'applied-readback-verified', 'rolled-back-readback-verified',
-                      'restored-readback-verified'})
-SERVICE_KINDS = frozenset({'driver-mode', 'device-setting', 'device-settings', 'device-power', 'device-extras'})
+                      'restored-readback-verified', SUPERSEDED, CHANGED_SINCE})
+# What the file names of the journals start with that the service writes, by kind.
+SERVICE_NAMES = {'driver-mode': 'mode', 'device-setting': 'setting', 'device-settings': 'settings',
+                 'device-power': 'power', 'device-extras': 'extras'}
 
 MODE_STEP = 'Unplug and replug the receiver, or enable and disable the mouse'
-NATIVE_STEP = ('Undo or recover it from the native save view: '
-               'on the mouse page choose Restore from recovery journal and pick this receipt')
-CLEANUP_STEP = 'Reopen Storage review for this mouse; no uncertain deletion is retried'
+# The buttons on the Mouse memory page that the next steps below send the user to.
+RESTORE_BUTTON = 'Restore from journal…'
+STORAGE_BUTTON = 'Manage native macro storage…'
+NATIVE_STEP = f'In the editor, read the mouse on its Mouse memory page, choose {RESTORE_BUTTON} and pick this receipt'
+CLEANUP_STEP = (f'In the editor, read the mouse on its Mouse memory page and choose {STORAGE_BUTTON}; '
+                'no uncertain deletion is retried')
 
 
-def _read(path):
-    """A regular, bounded JSON object, or None. Never follows a link."""
+def new_journal(directory: Path, kind: str) -> Path:
+    """The path of a new journal of one of SERVICE_NAMES' kinds."""
+    return directory / f'{SERVICE_NAMES[kind]}-{uuid4().hex}.json'
+
+
+def read(path):
+    """A journal, or None when it cannot be read as one. Never follows a link."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError:
+        return read_journal(path, nofollow=True)
+    except (OSError, ProtocolError):
         return None
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return None
-        with os.fdopen(descriptor, 'rb', closefd=False) as stream:
-            raw = stream.read(MAX_BYTES + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(descriptor)
-    if len(raw) > MAX_BYTES:
-        return None
-    try:
-        document = json.loads(raw)
-    except (UnicodeError, ValueError):
-        return None
-    return document if isinstance(document, dict) else None
 
 
 def _paths(directory, pattern):
@@ -60,7 +60,7 @@ def _paths(directory, pattern):
 
 def finished(path, document):
     """After a durable status write: prune that kind if a service journal finished."""
-    if (document.get('owner') == SERVICE and document.get('kind') in SERVICE_KINDS
+    if (document.get('owner') == SERVICE and document.get('kind') in SERVICE_NAMES
             and document.get('status') in FINISHED):
         try:
             prune(Path(path).parent, document['kind'], finished_now=Path(path))
@@ -74,11 +74,11 @@ def prune(directory, kind, keep=KEEP, finished_now=None):
     `finished_now`, the journal that just finished, always counts as kept.
     """
     candidates = []
-    for path in _paths(directory, '*.json'):
+    for path in _paths(directory, SERVICE_NAMES[kind] + '-*.json'):
         if finished_now is not None and path.name == finished_now.name:
             keep -= 1
             continue
-        document = _read(path)
+        document = read(path)
         if (document is None or document.get('owner') != SERVICE or document.get('kind') != kind
                 or document.get('status') not in FINISHED):
             continue
@@ -121,9 +121,16 @@ def _unlink_lock(lock_path: Path):
 
 
 def _prune_orphan_locks(directory):
-    """Remove leftover transaction .lock files whose matching .json journal is gone."""
+    """Remove leftover transaction .lock files whose matching .json journal is gone.
+
+    A new one may belong to an operation on the other mouse that has yet to take it or to write its journal.
+    """
     for lock_path in _paths(directory, '*.lock'):
-        if not lock_path.with_suffix('.json').exists():
+        try:
+            age = time.time() - lock_path.lstat().st_mtime
+        except OSError:
+            continue
+        if age > ORPHAN_SECONDS and not lock_path.with_suffix('.json').exists():
             _unlink_lock(lock_path)
 
 
@@ -136,14 +143,14 @@ def _recover_step(path, document):
     product = document.get('product')
     command = (f'gillete recover --product {product:x} {path}' if type(product) is int
                else f'gillete recover --product <id> {path}')
-    return f'Restore it with: {command} (or Restore from recovery journal on the mouse page)'
+    return f'Restore it with: {command} (or {RESTORE_BUTTON} on the Mouse memory page)'
 
 
 def native_status(path, document):
     """Older Undo operations only marked the child before restoring bindings."""
     status = document.get('status')
     if status == 'saved-readback-verified':
-        child = _read(path.with_name('profile-binding-recovery.json'))
+        child = read(path.with_name('profile-binding-recovery.json'))
         # Even a verified child leaves parent-level verification and cleanup.
         if (child and child.get('version') == 1 and isinstance(child.get('entries'), list)
                 and child.get('status') in ('restore-required', 'restored-readback-verified')):
@@ -161,7 +168,7 @@ def scan_interrupted(directory, owned_leases=()):
     owned = {Path(p).name for p in owned_leases}  # mode-<uuid>.json names are unique.
     result = []
     for path in _paths(directory, '*.json'):
-        document = _read(path)
+        document = read(path)
         if document is None or document.get('version') != 1:
             continue
         kind, status = document.get('kind'), document.get('status')
@@ -171,10 +178,10 @@ def scan_interrupted(directory, owned_leases=()):
         elif kind in (None, 'device-setting', 'device-settings', 'device-power', 'device-extras'):
             if kind is None and not isinstance(document.get('entries'), list):
                 continue
-            if status in ('prepared', 'restore-required', 'recovery-required'):
+            if status in INTERRUPTED:
                 result.append(_entry(path, document, _recover_step(path, document)))
     for path in _paths(directory, '*/profile.json'):
-        document = _read(path)
+        document = read(path)
         if not document or document.get('kind') != 'native-macro-profile-transaction':
             continue
         status = native_status(path, document)
@@ -183,7 +190,7 @@ def scan_interrupted(directory, owned_leases=()):
                                          or status.startswith(('allocating-', 'uploading-'))):
             result.append(_entry(path, dict(document, status=status), NATIVE_STEP))
     for path in _paths(directory, '*/cleanup.json'):
-        document = _read(path)
+        document = read(path)
         status = document and document.get('status')
         if (document and document.get('kind') == 'native-managed-macro-cleanup' and isinstance(status, str)
                 and (status in ('armed', 'cleanup-incomplete') or status.startswith('deleting-'))):

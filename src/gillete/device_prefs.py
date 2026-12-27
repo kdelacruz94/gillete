@@ -14,7 +14,7 @@ import logging
 from pathlib import Path
 
 from .model import MODELS
-from .onboard import durable_json
+from .durable import durable_json
 from .profiles import read_capped_bytes
 from .settings import DPI_MAX, POLLING
 
@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 FILE_NAME = 'devices.json'
 VERSION = 1
-MAX_BYTES = 64 * 1024
+# More than the longest document this module writes: four maps (two for each
+# mouse) of MAX_TUNED identifiers of 256 characters, each up to 12 bytes long
+# once escaped.
+MAX_BYTES = 4 * 1024 * 1024
+MAX_TUNED = 200
 # The largest DPI either supported mouse accepts; each mouse's own limit is
 # checked when the DPI is written to it.
 DPI_LIMIT = max(DPI_MAX.values())
@@ -44,24 +48,22 @@ def valid_pair(value):
             and all(type(v) is int and 100 <= v <= DPI_LIMIT for v in value))
 
 
+def valid_profile_id(value):
+    return isinstance(value, str) and 1 <= len(value) <= 256
+
+
 def valid_profile_polling(value):
-    if not isinstance(value, dict) or len(value) > 200:
+    if not isinstance(value, dict) or len(value) > MAX_TUNED:
         return None
-    cleaned = {}
-    for profile_id, hz in value.items():
-        if isinstance(profile_id, str) and 1 <= len(profile_id) <= 256 and type(hz) is int and hz in POLLING:
-            cleaned[profile_id] = hz
-    return cleaned
+    return {profile_id: hz for profile_id, hz in value.items()
+            if valid_profile_id(profile_id) and type(hz) is int and hz in POLLING}
 
 
 def valid_profile_sensitivity(value):
-    if not isinstance(value, dict) or len(value) > 200:
+    if not isinstance(value, dict) or len(value) > MAX_TUNED:
         return None
-    cleaned = {}
-    for profile_id, pct in value.items():
-        if isinstance(profile_id, str) and 1 <= len(profile_id) <= 256 and type(pct) is int and 25 <= pct <= 300:
-            cleaned[profile_id] = pct
-    return cleaned
+    return {profile_id: pct for profile_id, pct in value.items()
+            if valid_profile_id(profile_id) and type(pct) is int and 25 <= pct <= 300}
 
 
 class DevicePreferences:
@@ -136,8 +138,8 @@ class DevicePreferences:
             raise ValueError('Supported receiver polling rates are 125, 500 and 1000 Hz')
         if mapping.get(profile_id) == hz:
             return False
-        if len(mapping) >= 200 and profile_id not in mapping:
-            raise ValueError('Too many per-profile polling overrides')
+        if len(mapping) >= MAX_TUNED and profile_id not in mapping:
+            raise ValueError(f'At most {MAX_TUNED} profiles can have a polling rate of their own on each mouse')
         mapping[profile_id] = hz
         return True
 
@@ -157,8 +159,8 @@ class DevicePreferences:
             raise ValueError('Per-profile sensitivity must be an integer between 25 and 300 percent')
         if mapping.get(profile_id) == percent:
             return False
-        if len(mapping) >= 200 and profile_id not in mapping:
-            raise ValueError('Too many per-profile sensitivity overrides')
+        if len(mapping) >= MAX_TUNED and profile_id not in mapping:
+            raise ValueError(f'At most {MAX_TUNED} profiles can have a speed of their own on each mouse')
         mapping[profile_id] = percent
         return True
 

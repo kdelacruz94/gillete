@@ -18,13 +18,13 @@ onboard state directory. It hashes every discovered receipt and validates the
 matching unit's compiled native artifacts. Only finished receipts can establish
 ownership; interrupted saves need recovery first. Foreign units supply no owned
 objects. Missing, corrupt, linked or oversized receipts cannot authorize cleanup.
-The scan is bounded to256 receipts,1MiB each and20seconds between file checks;
+The scan is bounded to 256 receipts, 1 MiB each and 20 seconds between file checks;
 older history may be archived manually outside that namespace. No receipt is
 rewritten, removed or automatically archived.
 
 `native_cleanup.prepare` captures all reported controls in all six banks, both
 layers, selector-zero DPI, settings and profile identity. Every macro-reference
-family03/04/05/0f protects its referenced object, including unknown controls,
+family 03/04/05/0f protects its referenced object, including unknown controls,
 unassigned banks and active mirrors. Referenced objects cannot be selected.
 
 For catalog IDs matching an uploaded artifact from a validated receipt, review
@@ -54,7 +54,7 @@ transaction against arbitrary noncooperating external writers.
 A new private1MiB-bounded receipt reaches durable storage before the first SET.
 It includes the exact selected metadata/event bytes and original protected state.
 Each delete intent is durable before submission, with cancellation checked again
-after that write. Only class06/op03 deletion is sent; no binding, mode, DPI,
+after that write. Only class 06/op 03 deletion is sent; no binding, mode, DPI,
 format, defragmentation or upload command is issued. Every deletion and the
 final protected-state/catalog result are read back. The receipt records confirmed
 deleted IDs and whether mappings/settings verified unchanged.

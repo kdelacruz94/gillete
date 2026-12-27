@@ -1,6 +1,6 @@
 """Focused key-check window for physical acceptance tests; logs JSON lines.
 
-Usage: .venv/bin/python tools/keycheck_window.py LOG.jsonl "Window title"
+Usage: python tools/keycheck_window.py LOG.jsonl "Window title"
 
 Records key down/up (with modifiers, autorepeat and scan code), mouse buttons,
 wheel deltas and focus changes with monotonic timestamps, so a test checks the
@@ -87,6 +87,8 @@ class Logger(QWidget):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
     app = QApplication(sys.argv[:1])
     app.setDesktopFileName('gillete-keycheck')
     window = Logger(sys.argv[1], sys.argv[2])

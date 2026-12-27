@@ -1,10 +1,8 @@
 # Gillete feasibility and evidence ledger
 
-Status: interview complete and implementation authorized. Native editor/service,
-onboard binding transactions and driver-mode routing are implemented. Both mice
-passed initial onboard power-cycle/HyperShift and control-capture tests; the V3
-passed core live software acceptance. Full-product acceptance remains incomplete.
-See `progress.md` for the latest implementation and active hardware-test state.
+This is the evidence from before and during the first implementation, kept as it was
+written. "Now" and "remaining" below mean at that time. The [development log](progress.md)
+has what was built and tested since, and the [user guide](user-guide.md) what works today.
 
 ## Requested outcome
 

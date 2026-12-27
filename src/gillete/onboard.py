@@ -6,31 +6,14 @@ persistence. A completed transaction never claims that physical test occurred.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-import fcntl
-import json
-import os
 from pathlib import Path
-import stat
-import tempfile
 from typing import Protocol
 
+from .bindings import MACRO_PRODUCTS, Location, macro_references
+from .durable import durable_json, journal_lock, read_journal
+from .journals import CHANGED_SINCE, INTERRUPTED
+from .native_macro_library import capture_references, validate_references, verify_references
 from .protocol import ProtocolError
-
-
-MACRO_FAMILIES = (3, 4, 5, 15)  # Stored function families that name a native macro ID.
-MACRO_PRODUCTS = (0xE8,)  # Gillete creates and deletes native macros only on the V3 receiver.
-
-
-def macro_references(functions) -> set[int]:
-    """Native macro IDs that seven-byte stored functions point at.
-
-    Zero and IDs above the 15-bit catalog range can never name a stored macro.
-    """
-    return {identifier for function in functions
-            if len(function) == 7 and function[0] in MACRO_FAMILIES
-            and 1 <= (identifier := int.from_bytes(function[2:4], "big")) <= 0x7FFF}
 
 
 class BindingIO(Protocol):
@@ -39,35 +22,6 @@ class BindingIO(Protocol):
     def require_normal_mode(self) -> None: ...
     def read_binding(self, bank: int, control: int, layer: int) -> bytes: ...
     def write_binding(self, bank: int, control: int, layer: int, function: bytes): ...
-
-
-@dataclass(frozen=True, order=True)
-class Location:
-    bank: int
-    control: int
-    layer: int
-
-    def json(self) -> dict:
-        return {"bank": self.bank, "control": self.control, "layer": self.layer}
-
-
-def durable_json(path: Path, document: dict):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(prefix=".journal-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as file:
-            json.dump(document, file, indent=2)
-            file.write("\n")
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
 
 
 class Programmer:
@@ -89,14 +43,6 @@ class Programmer:
             if not isinstance(function, bytes) or len(function) != 7:
                 raise ProtocolError("Malformed binding function")
 
-    @contextmanager
-    def _lock(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
-
     def _write_verified(self, where: Location, function: bytes):
         self.io.write_binding(where.bank, where.control, where.layer, function)
         if self.io.read_binding(where.bank, where.control, where.layer) != function:
@@ -116,7 +62,6 @@ class Programmer:
         identifiers = macro_references(values) if self.io.product in MACRO_PRODUCTS else set()
         if not identifiers:
             return None
-        from .native_macro_library import capture_references
         return capture_references(self.io, identifiers)
 
     def _verify_macros(self, values, document, dependencies):
@@ -124,7 +69,6 @@ class Programmer:
         identifiers = macro_references(values) if self.io.product in MACRO_PRODUCTS else set()
         if not identifiers:
             return
-        from .native_macro_library import validate_references, verify_references
         own = document.get("macro_dependencies", [])
         extra = [] if dependencies is None else list(dependencies)
         validate_references(own)
@@ -161,33 +105,38 @@ class Programmer:
         # Shifted writes precede normal writes, including during restoration.
         return sorted(locations, key=lambda w: (w.bank, -w.layer, w.control))
 
+    def _observe(self, targets):
+        """Read every planned location, adding companions whose reply metadata a write changes."""
+        targets = dict(targets)
+        observations = {}
+        # A normal write clears reply metadata changed by a shifted write.
+        # Preserve its original function if this plan only edits the layer.
+        for where in list(targets):
+            if where.layer == 1:
+                normal = Location(where.bank, where.control, 0)
+                if normal not in targets:
+                    observations[normal] = self._read(normal)
+                    targets[normal] = observations[normal][0]
+        for where in targets:
+            if where not in observations:
+                observations[where] = self._read(where)
+        for where, (_, flag) in list(observations.items()):
+            if flag == 1:
+                companion = Location(where.bank, where.control, 1 - where.layer)
+                if companion not in targets:
+                    observations[companion] = self._read(companion)
+                    targets[companion] = observations[companion][0]
+                if observations[companion][1] != flag:
+                    raise ProtocolError("Inconsistent reply flags; restore behavior is not established")
+        return targets, observations
+
     def apply(self, targets: dict[Location, bytes]) -> dict:
         self._validate(targets)
-        with self._lock():
+        with journal_lock(self.path):
             self._identity()
             if self.path.exists():
                 raise ProtocolError("This journal already exists; restore it or choose a new transaction path")
-            targets = dict(targets)
-            observations = {}
-            # A normal write clears reply metadata changed by a shifted write.
-            # Preserve its original function if this plan only edits the layer.
-            for where in list(targets):
-                if where.layer == 1:
-                    normal = Location(where.bank, where.control, 0)
-                    if normal not in targets:
-                        observations[normal] = self._read(normal)
-                        targets[normal] = observations[normal][0]
-            for where in targets:
-                if where not in observations:
-                    observations[where] = self._read(where)
-            for where, (_, flag) in list(observations.items()):
-                if flag == 1:
-                    companion = Location(where.bank, where.control, 1 - where.layer)
-                    if companion not in targets:
-                        observations[companion] = self._read(companion)
-                        targets[companion] = observations[companion][0]
-                    if observations[companion][1] != flag:
-                        raise ProtocolError("Inconsistent reply flags; restore behavior is not established")
+            targets, observations = self._observe(targets)
             before = {w: value for w, (value, _) in observations.items()}
             flags = {w: flag for w, (_, flag) in observations.items()}
             if any(len(value) != 7 for value in before.values()):
@@ -230,68 +179,72 @@ class Programmer:
                 self._record_best_effort(document)
                 raise failure
 
+    def _originals(self, document):
+        """The journaled functions and reply flags, checked to be a complete restore, and what the save wrote."""
+        entries = document.get("entries", [])
+        if not isinstance(entries, list):
+            raise ProtocolError("Malformed recovery journal entries")
+        before = {}
+        after = {}
+        flags = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ProtocolError("Malformed recovery journal entry")
+            try:
+                bank, control, layer = entry["bank"], entry["control"], entry["layer"]
+                if any(type(v) is not int for v in (bank, control, layer)):
+                    raise ProtocolError("Invalid recovery location")
+                where = Location(bank, control, layer)
+                if where in before:
+                    raise ProtocolError("Duplicate recovery location")
+                before[where] = bytes.fromhex(entry["before"])
+                after[where] = bytes.fromhex(entry["after"]) if "after" in entry else None
+            except (KeyError, TypeError, ValueError) as error:
+                raise ProtocolError(f"Malformed recovery journal entry: {error}") from error
+            flag = entry.get("reply_flag_before")
+            if flag is not None and (type(flag) is not int or flag not in (0, 1)):
+                raise ProtocolError("Invalid recovery metadata")
+            flags[where] = flag
+        if before:
+            self._validate(before)
+        # Journals must contain the companion normal binding, even if its
+        # function was unchanged, so restores clear shifted reply metadata.
+        if any(w.layer == 1 and Location(w.bank, w.control, 0) not in before for w in before):
+            raise ProtocolError("Recovery journal is missing a normal-layer companion")
+        if any(flag == 1 and (Location(w.bank, w.control, 1 - w.layer) not in before
+                              or flags.get(Location(w.bank, w.control, 1 - w.layer)) != 1)
+               for w, flag in flags.items()):
+            raise ProtocolError("Recovery journal is missing a reply-metadata companion")
+        return before, after, flags
+
+    def _changed_since(self, before, after):
+        """The buttons of an interrupted save with an assignment that it neither found nor wrote."""
+        # A backup says the same twice: nothing was written then.
+        saved = {(w.bank, w.control) for w in before if after[w] not in (None, before[w])}
+        return {(w.bank, w.control) for w in before
+                if (w.bank, w.control) in saved and self._read(w)[0] not in (before[w], after[w])}
+
     def restore(self, dependencies=None) -> dict:
-        """Write back journaled originals.
+        """Write back journaled originals. After an interrupted save, a button that was assigned
+        something else since keeps that; restoring any other journal is an undo somebody chose.
 
         `dependencies` are a parent transaction's validated macro fingerprints,
         for journals that reference native macros but carry none of their own.
         """
-        with self._lock():
+        with journal_lock(self.path):
             self._identity()
-            descriptor = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-            try:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                    raise ProtocolError("Recovery journal must be a regular file")
-                with os.fdopen(descriptor, "rb", closefd=False) as file:
-                    raw = file.read(1024 * 1024 + 1)
-            finally:
-                os.close(descriptor)
-            if len(raw) > 1024 * 1024:
-                raise ProtocolError("Oversized recovery journal")
-            try:
-                document = json.loads(raw)
-            except (UnicodeError, ValueError, RecursionError) as error:
-                raise ProtocolError(f"Malformed recovery journal: {error}") from error
-            if (not isinstance(document, dict) or type(document.get("version")) is not int
-                    or document.get("version") != 1 or document.get("kind") is not None
-                    or document.get("product") != self.io.product or document.get("serial") != self.serial):
+            document = read_journal(self.path)
+            if (document.get("kind") is not None or document.get("product") != self.io.product or document.get("serial") != self.serial):
                 raise ProtocolError("Recovery journal belongs to another device or format")
-            entries = document.get("entries", [])
-            if not isinstance(entries, list):
-                raise ProtocolError("Malformed recovery journal entries")
-            before = {}
-            flags = {}
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    raise ProtocolError("Malformed recovery journal entry")
-                try:
-                    bank, control, layer = entry["bank"], entry["control"], entry["layer"]
-                    if any(type(v) is not int for v in (bank, control, layer)):
-                        raise ProtocolError("Invalid recovery location")
-                    where = Location(bank, control, layer)
-                    if where in before:
-                        raise ProtocolError("Duplicate recovery location")
-                    before[where] = bytes.fromhex(entry["before"])
-                except (KeyError, TypeError, ValueError) as error:
-                    raise ProtocolError(f"Malformed recovery journal entry: {error}") from error
-                flag = entry.get("reply_flag_before")
-                if flag is not None and (type(flag) is not int or flag not in (0, 1)):
-                    raise ProtocolError("Invalid recovery metadata")
-                flags[where] = flag
-            if before:
-                self._validate(before)
-            # Journals must contain the companion normal binding, even if its
-            # function was unchanged, so restores clear shifted reply metadata.
-            if any(w.layer == 1 and Location(w.bank, w.control, 0) not in before for w in before):
-                raise ProtocolError("Recovery journal is missing a normal-layer companion")
-            if any(flag == 1 and (Location(w.bank, w.control, 1 - w.layer) not in before
-                                  or flags.get(Location(w.bank, w.control, 1 - w.layer)) != 1)
-                   for w, flag in flags.items()):
-                raise ProtocolError("Recovery journal is missing a reply-metadata companion")
+            before, after, flags = self._originals(document)
+            newer = self._changed_since(before, after) if document.get("status") in INTERRUPTED else set()
+            before, flags = ({w: value for w, value in values.items() if (w.bank, w.control) not in newer}
+                             for values in (before, flags))
             self._verify_macros(before.values(), document, dependencies)
             document["status"] = "restore-required"
+            document["changed_since"] = [f"button {control:#04x}" for _bank, control in sorted(newer)]
             self._record_best_effort(document)
             self._restore_values(before, flags)
-            document["status"] = "restored-readback-verified"
+            document["status"] = "restored-readback-verified" if before or not newer else CHANGED_SINCE
             self._record_best_effort(document)
             return document

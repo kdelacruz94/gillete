@@ -3,20 +3,11 @@ from copy import deepcopy
 import pytest
 
 from gillete import native_profile_review as review
-from gillete.native_profile_support import save_issues
+from gillete.native_profile_review import save_issues
 from gillete.protocol import ProtocolError
 from gillete.model import Action, Layers, Profile, Step
-from test_native_profile_review import inputs
-
-
-def fixture():
-    mouse, prepared, snapshot, device = inputs()
-    mouse.firmware = b'\1\1'
-    source = Profile.parse(prepared['profile'])
-    for control in ('side_11', 'side_12'):
-        source.common.shifted[control] = Action('macro', steps=(Step('down', 'KEY_A'),
-                                         Step('wait', milliseconds=80), Step('up', 'KEY_A')))
-    return mouse, review.tx.prepare(mouse, source), device
+from gillete import recovery
+from macro_helpers import fixture
 
 
 def test_verified_receiver_firmware_and_single_key_once_profile_pass_save_gate():
@@ -27,11 +18,21 @@ def test_verified_receiver_firmware_and_single_key_once_profile_pass_save_gate()
     assert any('firmware 1.1' in issue for issue in save_issues(altered))
 
 
-@pytest.mark.parametrize('action', [Action('turbo', keys=('KEY_1',), playback='toggle'),
-    Action('macro', steps=(Step('down', 'KEY_F23'), Step('up', 'KEY_F23'))),
-    Action('macro', steps=(Step('down', 'KEY_F24'), Step('up', 'KEY_F24')), playback='held'),
-    Action('macro', steps=(Step('down', 'KEY_LEFTCTRL'), Step('down', 'KEY_K'), Step('up', 'KEY_K'), Step('up', 'KEY_LEFTCTRL')), playback='count', count=3),
-    Action('macro', steps=(Step('down', 'BTN_LEFT'), Step('up', 'BTN_LEFT')))])
+@pytest.mark.parametrize(
+    'action',
+    [
+        Action('turbo', keys=('KEY_1',), playback='toggle'),
+        Action('macro', steps=(Step('down', 'KEY_F23'), Step('up', 'KEY_F23'))),
+        Action('macro', steps=(Step('down', 'KEY_F24'), Step('up', 'KEY_F24')), playback='held'),
+        Action(
+            'macro',
+            steps=(Step('down', 'KEY_LEFTCTRL'), Step('down', 'KEY_K'), Step('up', 'KEY_K'), Step('up', 'KEY_LEFTCTRL')),
+            playback='count',
+            count=3,
+        ),
+        Action('macro', steps=(Step('down', 'BTN_LEFT'), Step('up', 'BTN_LEFT'))),
+    ],
+)
 def test_unaccepted_native_modes_remain_blocked_but_linux_action_is_preserved(action):
     mouse, _, _ = fixture()
     profile = Profile('unaccepted', 'Unaccepted', Layers(normal={'side_12': action}))
@@ -41,7 +42,7 @@ def test_unaccepted_native_modes_remain_blocked_but_linux_action_is_preserved(ac
 
 
 def test_accepted_combined_keyboard_cases_pass_native_save_gate():
-    from gillete.native_sequence_probe import test_profile
+    from gillete.lab.native_sequence_probe import test_profile
     mouse, _, _ = fixture()
     prepared = review.tx.prepare(mouse, test_profile())
     assert save_issues(prepared) == []
@@ -74,7 +75,7 @@ def test_desktop_explicit_save_and_hardware_restore_route_share_asset_aware_back
     path = tmp_path / 'native-save/profile.json'
     result = review.save_review(device, prepared, path)
     assert result['status'] == 'saved-readback-verified' and len(mouse.macros) == 2
-    result = review.hardware.restore(device, path)
+    result = recovery.restore(device, path)
     assert result['original_state_restored'] and not mouse.macros
 
 

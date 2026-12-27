@@ -1,13 +1,13 @@
-"""hardware.restore: the identity check and which restorer receives a journal."""
+"""recovery.restore: the identity check and which restorer receives a journal."""
 
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from gillete import device_controls, driver_mode, hardware
 from gillete.model import MODELS
 from gillete.protocol import ProtocolError
+from gillete import hardware, recovery
 
 
 class Receiver:
@@ -55,19 +55,26 @@ def world(tmp_path, monkeypatch):
             received.append(('device-settings', *self.args, document['kind']))
             return {'status': 'restored-readback-verified'}
 
-    def restore_setting(transport_io, journal, document):
-        received.append(('device-setting', transport_io, journal, document['kind']))
-        return {'status': 'restored-readback-verified'}
+    class Button:
+        @classmethod
+        def recorded(cls, transport_io, journal, serial, document):
+            button = cls()
+            button.args = (transport_io, journal, serial)
+            return button
+
+        def restore(self, document):
+            received.append(('device-setting', *self.args, document['kind']))
+            return {'status': 'restored-readback-verified'}
 
     def programmer(*_args):
         received.append(('button-bindings',))
         raise AssertionError('A typed journal reached the binding restorer')
 
     monkeypatch.setattr(hardware, 'transport', transport)
-    monkeypatch.setattr(driver_mode, 'ModeLease', Lease)
-    monkeypatch.setattr(hardware, 'SettingsTransaction', Settings)
-    monkeypatch.setattr(device_controls, 'restore_setting', restore_setting)
-    monkeypatch.setattr(hardware, 'Programmer', programmer)
+    monkeypatch.setattr(recovery, 'ModeLease', Lease)
+    monkeypatch.setattr(recovery, 'SettingsTransaction', Settings)
+    monkeypatch.setattr(recovery, 'ButtonSetting', Button)
+    monkeypatch.setattr(recovery, 'Programmer', programmer)
 
     def journal(kind, **fields):
         path = tmp_path / f'{kind}.json'
@@ -82,20 +89,20 @@ def test_restore_refuses_a_journal_for_another_mouse_before_dispatching(world, f
     path = world.journal('driver-mode', **{field: value})
     written = path.read_bytes()
     with pytest.raises(ProtocolError, match='belongs to a different mouse'):
-        hardware.restore(world.device, path)
+        recovery.restore(world.device, path)
     assert world.io.opened == 1 and world.received == [] and path.read_bytes() == written
 
 
 def test_restore_hands_a_driver_mode_journal_to_the_mode_lease(world):
     path = world.journal('driver-mode')
-    assert hardware.restore(world.device, path) == {'status': 'normal-mode-restored'}
+    assert recovery.restore(world.device, path) == {'status': 'normal-mode-restored'}
     assert world.received == [('driver-mode', world.io, path)]
 
 
 @pytest.mark.parametrize('kind', ['device-settings', 'device-setting'])
 def test_restore_hands_a_settings_journal_to_its_settings_restorer(world, kind):
     path = world.journal(kind, active_profile=2)
-    assert hardware.restore(world.device, path) == {'status': 'restored-readback-verified'}
+    assert recovery.restore(world.device, path) == {'status': 'restored-readback-verified'}
     expected = ((kind, world.io, path, 'test-mouse', 2, kind) if kind == 'device-settings'
-                else (kind, world.io, path, kind))
+                else (kind, world.io, path, 'test-mouse', kind))
     assert world.received == [expected]

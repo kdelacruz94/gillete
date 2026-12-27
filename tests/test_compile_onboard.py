@@ -2,7 +2,7 @@ import pytest
 
 from gillete.compile_onboard import CONTROL_IDS, SoftwareOnly, compile_profile, encode_action
 from gillete.model import Action, Layers, MODELS, Profile, sequence
-from gillete.onboard import Location
+from gillete.bindings import Location
 
 
 def baseline(model):

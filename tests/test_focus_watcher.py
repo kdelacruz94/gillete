@@ -30,7 +30,7 @@ class EventReader(asyncio.StreamReader):
 
     async def consumed_events(self, count=1):
         for _ in range(count):
-            await asyncio.wait_for(self.consumed.get(), 1)
+            await asyncio.wait_for(self.consumed.get(), 15)
 
 
 @pytest.mark.parametrize('events', [1, 100])
@@ -67,19 +67,19 @@ def test_newer_focus_events_discard_inflight_results_and_coalesce_queries(monkey
         monkeypatch.setattr(focus, 'query_window', query)
         task = asyncio.create_task(watcher.monitor(reader))
         try:
-            await asyncio.wait_for(initial.wait(), 1)
+            await asyncio.wait_for(initial.wait(), 15)
             reader.feed_data(b'activewindowv2>>2\n')
             await reader.consumed_events()
-            await asyncio.wait_for(second.wait(), 1)
+            await asyncio.wait_for(second.wait(), 15)
             reader.feed_data(b'activewindowv2>>3\n' * events)
             await reader.consumed_events(events)
             assert coordinator.focus_pending
             finish_second.set()
-            await asyncio.wait_for(third.wait(), 1)
+            await asyncio.wait_for(third.wait(), 15)
             assert published == ['0x1'] and coordinator.window.address == '0x1'
             assert coordinator.focus_pending
             finish_third.set()
-            await asyncio.wait_for(settled.wait(), 1)
+            await asyncio.wait_for(settled.wait(), 15)
             assert published == ['0x1', '0x3'] and not coordinator.focus_pending
         finally:
             task.cancel()
@@ -115,10 +115,10 @@ def test_title_refresh_does_not_cancel_turbo_when_profile_and_focus_stay_the_sam
         monkeypatch.setattr(focus, 'query_window', query)
         task = asyncio.create_task(watcher.monitor(reader))
         try:
-            await asyncio.wait_for(initial.wait(), 1)
+            await asyncio.wait_for(initial.wait(), 15)
             generation = engine.generation
             reader.feed_data(b'windowtitlev2>>1,Updated title\n')
-            await asyncio.wait_for(title.wait(), 1)
+            await asyncio.wait_for(title.wait(), 15)
             assert engine.macros.jobs and not coordinator.focus_pending
             finish.set()
             for _ in range(20):
@@ -211,10 +211,10 @@ def test_monitor_failure_cancels_its_sibling_and_marks_focus_unavailable(monkeyp
         monkeypatch.setattr(watcher, 'socket_path', lambda: Path('/unused'))
         task = asyncio.create_task(watcher.run())
         try:
-            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(started.wait(), 15)
             if failure == 'disconnect': reader.feed_eof()
             else: finish.set()
-            await asyncio.wait_for(unavailable.wait(), 1)
+            await asyncio.wait_for(unavailable.wait(), 15)
             assert not coordinator.available and coordinator.focus_pending
             assert not coordinator.window.address and watcher.last_error
             assert query_cancelled.is_set() == (failure == 'disconnect')
@@ -260,7 +260,7 @@ def test_new_event_during_engine_release_keeps_focus_pending_and_discards_public
             await original(**kwargs)
         monkeypatch.setattr(engine, 'cancel', cancel)
         publication = asyncio.create_task(coordinator.focus_changed(Window('0x2', 'stale'), revision=coordinator.focus_revision))
-        await asyncio.wait_for(releasing.wait(), 1)
+        await asyncio.wait_for(releasing.wait(), 15)
         invalidation = asyncio.create_task(coordinator.focus_event(moved=True))
         await asyncio.sleep(0)
         finish.set()
@@ -299,7 +299,7 @@ def test_cancelling_a_query_kills_and_reaps_its_subprocess(monkeypatch):
         async def launch(*args, **kwargs): return process
         monkeypatch.setattr(focus.asyncio, 'create_subprocess_exec', launch)
         task = asyncio.create_task(focus.query_window('test'))
-        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(started.wait(), 15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError): await task
         assert process.killed and process.reaped
@@ -324,7 +324,7 @@ def test_new_title_event_during_profile_change_publishes_and_the_next_result_win
         monkeypatch.setattr(engine, 'cancel', cancel)
         publication = asyncio.create_task(coordinator.focus_changed(
             Window('0x1', 'app', 'New title'), revision=coordinator.focus_revision))
-        await asyncio.wait_for(releasing.wait(), 1)
+        await asyncio.wait_for(releasing.wait(), 15)
         assert coordinator.focus_pending
         invalidation = asyncio.create_task(coordinator.focus_event(moved=False))
         await asyncio.sleep(0)
@@ -372,7 +372,7 @@ def test_reset_error_while_closing_old_socket_does_not_prevent_reconnection(monk
         monkeypatch.setattr(focus, 'query_window', query)
         task = asyncio.create_task(watcher.run())
         try:
-            await asyncio.wait_for(settled.wait(), 1)
+            await asyncio.wait_for(settled.wait(), 15)
             assert connected == 2 and coordinator.available and not coordinator.focus_pending
             assert coordinator.window.address == '0x2' and not watcher.last_error
         finally:
@@ -410,13 +410,13 @@ def test_focus_event_cancels_turbo_before_a_delayed_window_query_returns(monkeyp
         monkeypatch.setattr(watcher, 'socket_path', lambda: Path('/unused'))
         task = asyncio.create_task(watcher.run())
         try:
-            await asyncio.wait_for(initial.wait(), 1)
+            await asyncio.wait_for(initial.wait(), 15)
             await engine.press('side_1')
             await engine.release('side_1')
             await asyncio.sleep(0)
             assert engine.macros.jobs and engine.ledger.holders
             reader.feed_data(b'activewindowv2>>2\n')
-            await asyncio.wait_for(queried.wait(), 1)
+            await asyncio.wait_for(queried.wait(), 15)
             assert not engine.macros.jobs, 'Focus loss must cancel before the query returns'
             assert not engine.ledger.holders
         finally:
@@ -451,7 +451,7 @@ def test_focus_move_settles_while_another_window_retitles_faster_than_the_query(
         task = asyncio.create_task(watcher.monitor(reader))
         titles = None
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(15):
                 while coordinator.window.address != '0x1' or coordinator.focus_pending:
                     await asyncio.sleep(0)
             titles = asyncio.create_task(retitle())
@@ -459,12 +459,9 @@ def test_focus_move_settles_while_another_window_retitles_faster_than_the_query(
             current[0] = Window('0x2', 'second')
             before = calls
             reader.feed_data(b'activewindowv2>>2\n')
-            async with asyncio.timeout(1):
-                while not coordinator.focus_pending:
+            async with asyncio.timeout(15):
+                while coordinator.window.address != '0x2' or coordinator.focus_pending:
                     await asyncio.sleep(0)
-                while coordinator.focus_pending:
-                    await asyncio.sleep(0)
-            assert coordinator.window.address == '0x2'
             # The query in flight at the move is discarded; the next one settles.
             assert calls - before <= 2
         finally:

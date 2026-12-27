@@ -2,24 +2,12 @@ import json
 
 import pytest
 
+from gillete import native_state
 from gillete import native_profile_transaction as tx
-from gillete.model import Action, Layers, Profile, Step
+from gillete.native_profile_undo import undo
+from gillete.model import Profile
 from gillete.protocol import DeviceUnavailable, ProtocolError
-from test_native_macro_probe import Mouse
-
-
-def profile():
-    def macro(key):
-        return Action('macro', steps=(Step('down', key), Step('wait', milliseconds=80), Step('up', key)))
-    return Profile('native-game', 'Native game', Layers(normal={'side_11': macro('KEY_F23'),
-        'side_12': macro('KEY_F24'), 'ring_finger': Action('hypershift', playback='held')}))
-
-
-def setup(tmp_path, mouse=None):
-    mouse = mouse or Mouse()
-    prepared = tx.prepare(mouse, profile())
-    mouse.journal = tmp_path / 'profile.json'
-    return mouse, prepared
+from macro_helpers import MacroMouse as Mouse, profile, transaction as setup
 
 
 def test_multiple_asset_profile_save_leaves_verified_bindings_and_explicit_undo(tmp_path):
@@ -32,7 +20,7 @@ def test_multiple_asset_profile_save_leaves_verified_bindings_and_explicit_undo(
     assert sum(c.operation == 9 for c in mouse.writes[:first_binding]) == 2
     tx.restore(mouse, result, mouse.journal)
     assert result['original_state_restored'] and not mouse.macros
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
 
 
 @pytest.mark.parametrize('write', [1, 2, 7, 12, 13])
@@ -44,7 +32,7 @@ def test_lost_ack_never_repeats_upload_and_rollback_preserves_unknown_partial_ob
     assert result['status'] in ('failed-restored', 'recovery-required')
     allocations = [int.from_bytes(c.payload[:2], 'big') for c in mouse.writes if c.category == 6 and c.operation == 8]
     assert len(allocations) == len(set(allocations))
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
     if write in (1, 2, 7): assert result['status'] == 'recovery-required'
     else: assert result['original_state_restored'] and not mouse.macros
 
@@ -59,6 +47,25 @@ def test_existing_macro_data_and_sequence_references_are_preserved(tmp_path):
     result = tx.apply(mouse, prepared, mouse.journal)
     tx.restore(mouse, result, mouse.journal)
     assert set(mouse.macros) == {1} and mouse.macros[1]['data'] == b'original'
+
+
+def test_an_undo_during_which_a_macro_it_must_keep_changed_is_not_reported_as_complete(tmp_path):
+    mouse = Mouse()
+    mouse.macros[1] = {'data': bytearray(b'original'), 'metadata': bytearray(250)}
+    mouse.functions[1, 0x4B, 0] = bytes.fromhex('03020001000000')  # The button that gets a new macro plays this one now.
+    mouse, prepared = setup(tmp_path, mouse)
+    result = tx.apply(mouse, prepared, mouse.journal)
+    exchange = mouse._exchange
+
+    def changed_meanwhile(command):
+        reply = exchange(command)
+        if (command.category, command.operation) == (6, 3) and set(mouse.macros) == {1}:  # The last new macro is gone.
+            mouse.macros[1]['data'][:] = b'replaced'
+        return reply
+    mouse._exchange = changed_meanwhile
+    with pytest.raises(ProtocolError, match='Existing native macro 1 changed'):
+        tx.restore(mouse, result, mouse.journal)
+    assert not json.loads(mouse.journal.read_text()).get('original_state_restored')
 
 
 def test_stale_preparation_and_forged_artifacts_cannot_submit_setters(tmp_path):
@@ -101,7 +108,7 @@ def test_undo_is_discoverable_before_the_first_binding_write_and_until_verified(
         during.append(scan_interrupted(tmp_path))
         write(*args)
     monkeypatch.setattr(mouse, 'write_binding', observe)
-    tx.undo(mouse, mouse.journal, preserve_unrelated=scoped)
+    undo(mouse, mouse.journal, preserve_unrelated=scoped)
     assert during
     for results in during:
         assert [entry['path'] for entry in results] == [str(mouse.journal)]
@@ -111,10 +118,10 @@ def test_undo_is_discoverable_before_the_first_binding_write_and_until_verified(
 def test_undo_reloads_parent_and_is_repeatable_without_redeleting_assets(tmp_path):
     mouse, prepared = setup(tmp_path)
     tx.apply(mouse, prepared, mouse.journal)
-    result = tx.undo(mouse, mouse.journal)
+    result = undo(mouse, mouse.journal)
     assert result['status'] == 'restored-readback-verified'
     writes = len(mouse.writes)
-    assert tx.undo(mouse, mouse.journal)['original_state_restored']
+    assert undo(mouse, mouse.journal)['original_state_restored']
     assert len(mouse.writes) == writes
 
 
@@ -130,7 +137,7 @@ def test_disk_full_after_binding_restores_buttons_and_retains_unbound_assets(tmp
     mouse.write_binding = write
     with pytest.raises(OSError): tx.apply(mouse, prepared, mouse.journal)
     assert len(mouse.macros) == 2
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(prepared['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(prepared['before'])
 
 
 def test_transport_counters_are_copied_into_durable_save_and_undo_receipts(tmp_path):
@@ -140,7 +147,7 @@ def test_transport_counters_are_copied_into_durable_save_and_undo_receipts(tmp_p
     mouse.reply_health['malformed_reports'] = 2
     assert saved['transport_health']['malformed_reports'] == 1
     assert json.loads(mouse.journal.read_text())['transport_health']['malformed_reports'] == 1
-    restored = tx.undo(mouse, mouse.journal)
+    restored = undo(mouse, mouse.journal)
     assert restored['transport_health']['malformed_reports'] == 2
 
 
@@ -184,14 +191,14 @@ def test_earlier_receipt_undoes_and_reviews_storage_after_a_compiler_change(tmp_
         tx.validate_strict(json.loads(mouse.journal.read_text()))
     reviewed = cleanup.prepare(mouse, tmp_path)
     assert {row['name'] for row in reviewed['rows']} == {'Native game macro 1', 'Native game macro 2'}
-    result = tx.undo(mouse, mouse.journal, preserve_unrelated=scoped)
+    result = undo(mouse, mouse.journal, preserve_unrelated=scoped)
     assert result['original_state_restored'] and not mouse.macros
-    assert tx.probe.normalized(tx.probe.snapshot(mouse)) == tx.probe.normalized(saved['before'])
+    assert native_state.normalized(native_state.snapshot(mouse)) == native_state.normalized(saved['before'])
 
 
 def test_storage_review_and_selection_of_an_earlier_receipt_show_names_and_sizes(tmp_path, monkeypatch):
     from gillete import native_cleanup as cleanup
-    from test_native_cleanup import library, row
+    from macro_helpers import library, row
     mouse, _ = library(tmp_path)
     later_release(monkeypatch)
     prepared = cleanup.prepare(mouse, tmp_path)
@@ -222,6 +229,8 @@ def _corrupt_child(document, path):
 
 
 RULES = {
+    'kind of another journal': (False, lambda d, p: d.update(kind='settings'), 'Unknown profile transaction'),
+    'version of a later release': (False, lambda d, p: d.update(version=3), 'Unknown profile transaction'),
     'bank 2 binding': (False, lambda d, p: d['artifacts']['bindings'][0].update(bank=2), 'outside bank 1'),
     'duplicate location': (False, lambda d, p: d['artifacts']['bindings'].append(dict(d['artifacts']['bindings'][0])),
                            'Duplicate stored binding'),
@@ -248,7 +257,7 @@ RULES = {
 @pytest.mark.parametrize('rule', RULES)
 def test_recovery_decoder_rejects_a_receipt_crafted_to_break_each_rule(tmp_path, rule):
     from copy import deepcopy
-    from test_native_macro_reuse import first_save, second_save
+    from macro_helpers import first_save, second_save
     reuse, mutate, message = RULES[rule]
     if reuse:
         mouse, _ = first_save(tmp_path)
@@ -274,7 +283,7 @@ def test_parent_without_child_validates_and_an_undone_receipt_still_reviews(tmp_
     assert not path.with_name('profile-binding-recovery.json').exists()
     assert len(tx.validate_recovery(armed, path).uploads) == 2
     mouse, _, saved = earlier_receipt(tmp_path / 'saved')
-    tx.undo(mouse, mouse.journal)
+    undo(mouse, mouse.journal)
     child = json.loads(mouse.journal.with_name('profile-binding-recovery.json').read_text())
     assert child['status'] == 'restored-readback-verified'
     receipts, owners = native_history.scan(tmp_path / 'saved', saved['before'])
@@ -291,7 +300,7 @@ def test_gui_restore_preview_and_restore_review_accept_an_earlier_receipt_but_sa
     from gillete.model import MODELS
     mouse, prepared, _ = earlier_receipt(tmp_path)
     later_release(monkeypatch)
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
+    monkeypatch.setattr(gui_hardware, 'discover', list)
     panel = gui_hardware.HardwarePanel(lambda: Profile('default', 'Default'))
     try:
         panel.devices.clear()
@@ -314,8 +323,8 @@ def test_gui_restore_preview_and_restore_review_accept_an_earlier_receipt_but_sa
     strict = []
     monkeypatch.setattr(review.tx, 'validate_strict', lambda document: strict.append(document) or SimpleNamespace(assets=()))
     monkeypatch.setattr(review.tx, 'prepare', lambda io, profile: prepared)
-    from gillete.hardware import Snapshot
-    from gillete.onboard import Location
+    from gillete.mouse_snapshot import Snapshot
+    from gillete.bindings import Location
     before = prepared['before']
     snapshot = Snapshot(0xE8, MODELS[1], before['serial'], 1, (1,), 1, set(before['controls']),
                         {Location(e['bank'], e['control'], e['layer']): bytes.fromhex(e['raw'])

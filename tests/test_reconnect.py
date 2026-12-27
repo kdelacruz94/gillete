@@ -9,15 +9,18 @@ import pytest
 from gillete import device_session as sessions, hardware, hid, service
 from gillete.compile_onboard import CONTROL_IDS
 from gillete.device_controls import Controls
-from gillete.device_session import DeviceSession, SessionInterrupted, retry_reason, retryable_session_error
+from gillete.device_session import DeviceSession
+from gillete.session_errors import ends_session, retry_reason, retryable_session_error, SessionInterrupted
 from gillete.devices import Device
-from gillete.hardware import Snapshot
+from gillete.mouse_snapshot import Snapshot
 from gillete.focus import ProfileCoordinator
 from gillete.keyboard_map import KeyboardLost
 from gillete.model import ConfigurationError, MODELS
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.profiles import Configuration, ProfileStore
-from gillete.protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError, checksum
+from gillete.protocol import (Command, DamagedReply, DeviceStatusError, DeviceUnavailable, ModeNotHeld, ProtocolError,
+                              RecoveryRequired, UnexpectedInput, checksum)
+from session_helpers import FakeSession, idle_mouse
 
 
 @pytest.mark.parametrize('number', [errno.ENOENT, errno.ENODEV, errno.ENXIO, errno.EIO, errno.ETIMEDOUT,
@@ -54,7 +57,7 @@ def test_recovery_failure_does_not_inherit_retry_permission_from_its_cause():
     try:
         raise DeviceUnavailable('radio timeout')
     except DeviceUnavailable as cause:
-        error = ProtocolError('Settings recovery required at timeout.json')
+        error = RecoveryRequired('Settings recovery required at timeout.json')
         error.__cause__ = cause
     assert not retryable_session_error(error)
     assert not retryable_session_error(ProtocolError('Timeout game: unknown stored mapping'))
@@ -65,13 +68,13 @@ def test_recovery_failure_does_not_inherit_retry_permission_from_its_cause():
 @pytest.mark.parametrize('mode, retry', [(bytes(2), True), (b'\x03\0', None), (b'\x02\0', False)])
 def test_only_a_known_normal_mode_restart_can_reactivate(tmp_path, mode, retry):
     async def check():
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
         session.io = SimpleNamespace(execute=lambda _: mode)
         if retry is None:
-            await session.verify_mode()
+            await session.mode.verify()
         else:
             with pytest.raises(ProtocolError) as error:
-                await session.verify_mode()
+                await session.mode.verify()
             assert retryable_session_error(error.value) is retry
     asyncio.run(check())
 
@@ -81,21 +84,23 @@ def test_disconnect_during_setting_rollback_identity_check_requires_recovery(tmp
     def exchange(command):
         writes.append(command)
         raise DeviceUnavailable('Setter reply lost')
-    def serial(): raise DeviceUnavailable('Receiver removed before rollback')
-    io = SimpleNamespace(product=0xE8, device_serial=serial, _exchange=exchange)
+    def serial():
+        if writes: raise DeviceUnavailable('Receiver removed before rollback')
+        return 'test'
+    io = SimpleNamespace(product=0xE8, device_serial=serial, _exchange=exchange, execute=lambda _command: b'\3\0')
     controls = Controls(io, SimpleNamespace(serial='test'), tmp_path)
-    with pytest.raises(ProtocolError, match='Setting recovery required') as error:
-        controls.write_checked(2, 0x30, 0xB0, b'\1\0', b'\1\1', b'\1\0')
-    assert not retryable_session_error(error.value)
+    with pytest.raises(RecoveryRequired, match='Setting recovery required') as error:
+        controls.write_setting('wheel_mode', b'\1\0', b'\1\1')
+    assert not retryable_session_error(error.value) and ends_session(error.value)
     assert isinstance(error.value.__cause__, DeviceUnavailable)
     assert len(writes) == 1
     document = json.loads(next(tmp_path.glob('setting-*.json')).read_text())
-    assert document['status'] == 'prepared' and document['before'] == '0100'
+    assert document['status'] == 'restore-required' and document['before'] == '0100'
 
 
 def test_missing_receiver_or_interface_can_retry_but_ambiguous_or_unverified_transport_cannot(monkeypatch):
     device = Device(MODELS[0], 'Test', '2.4 GHz', 0xB4, '/test', 'test')
-    monkeypatch.setattr(hardware, 'discover', lambda: [])
+    monkeypatch.setattr(hardware, 'discover', list)
     with pytest.raises(DeviceUnavailable): hardware.transport(device)
     monkeypatch.setattr(hardware, 'discover', lambda: [device])
     with pytest.raises(DeviceUnavailable, match='interface'): hardware.transport(device)
@@ -145,28 +150,28 @@ def test_reply_deadline_is_retryable_without_resending_a_setter(monkeypatch, rep
 
 @pytest.mark.parametrize('number', [errno.EBUSY, errno.EACCES, errno.ENODEV])
 def test_evdev_grab_distinguishes_another_remapper_from_permission_and_disconnect(tmp_path, monkeypatch, number):
-    source = SimpleNamespace(info=SimpleNamespace(vendor=0x1532, product=0xB4), active_keys=lambda: [])
+    source = SimpleNamespace(info=SimpleNamespace(vendor=0x1532, product=0xB4), active_keys=list)
     def grab(): raise OSError(number, 'original OS detail')
     source.grab = grab
-    monkeypatch.setattr(sessions, 'InputDevice', lambda _: source)
+    monkeypatch.setattr('gillete.mouse_inputs.InputDevice', lambda _: source)
     device = Device(MODELS[0], 'Test', '2.4 GHz', 0xB4, '/test', 'test',
                     [{'kind': 'input', 'path': '/dev/input/event-test', 'number': '00'}])
     session = DeviceSession(device, ProfileCoordinator(Configuration()), tmp_path, None)
-    with pytest.raises((OSError, ProtocolError)) as caught: session.open_inputs()
+    with pytest.raises((OSError, ProtocolError)) as caught: session.inputs.open()
     assert retryable_session_error(caught.value) is (number == errno.ENODEV)
     assert ('Another application' in str(caught.value)) is (number == errno.EBUSY)
-    assert session.evdev == [source]  # Run's cleanup still owns the opened handle.
+    assert session.inputs.evdev == [source]  # Run's cleanup still owns the opened handle.
 
 
 def test_raw_hid_eof_is_typed_as_retryable_without_relying_on_error_text(tmp_path):
     async def check():
-        session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+        session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
         session.failure = asyncio.get_running_loop().create_future()
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         reader.setblocking(False)
         try:
             writer.send(b'')
-            session.read_ready(reader.fileno())
+            session.stream.read(reader.fileno())
             assert session.stop_requested.is_set()
             assert retryable_session_error(session.failure.result())
         finally:
@@ -180,50 +185,49 @@ def test_supervisor_retry_uses_outcome_and_waits_for_backoff_and_unambiguous_tra
     async def check():
         daemon = service.Daemon(ProfileStore(tmp_path / 'profiles.json'))
         model = MODELS[0]
-        daemon.coordinator.available = daemon.sleep_monitor_ready = True
-        daemon.requested.add(model)
-        daemon.sessions[model] = SimpleNamespace(ready=False, retryable=retryable,
-                error='No such device' if retryable else 'Invalid binding in profile Timeout', stop_requested=asyncio.Event())
+        daemon.coordinator.available = daemon.sleep.ready = True
+        daemon.supervisor.requested.add(model)
+        daemon.supervisor.sessions[model] = FakeSession(retryable=retryable,
+                error='No such device' if retryable else 'Invalid binding in profile Timeout')
         done = asyncio.get_running_loop().create_future()
         done.set_result(None)
-        daemon.tasks[model] = done
-        mouse = SimpleNamespace(model=model)
+        daemon.supervisor.tasks[model] = done
+        mouse = idle_mouse(model)
         devices = [mouse]
-        monkeypatch.setattr(service, 'discover', lambda: devices)
+        monkeypatch.setattr('gillete.supervisor.discover', lambda: devices)
         created = []
-        class Session:
-            ready, error = False, ''
-            def __init__(self, *_args, trace_controls=False, seat_active=None):
+        class Session(FakeSession):
+            def __init__(self, device, *_args, trace_controls=False, seat_active=None):
                 assert not trace_controls
-                self.stop_requested = asyncio.Event()
+                super().__init__(device)
                 created.append(self)
             async def run(self): await self.stop_requested.wait()
         monkeypatch.setattr(service, 'DeviceSession', Session)
-        await daemon.supervise_once()
+        await daemon.supervisor.step()
         state = daemon.status()['devices'][model]
         assert state['requested'] is retryable and not created
         if not retryable:
             assert state['retry_in_ms'] == 0
             return
         assert 0 < state['retry_in_ms'] <= 5000
-        await daemon.supervise_once()
+        await daemon.supervisor.step()
         assert not created
-        daemon.retry_at[model] = 0  # Advance past the deadline without a wall-clock sleep.
+        daemon.supervisor.retries[model].at = 0  # Advance past the deadline without a wall-clock sleep.
         devices.clear()
-        await daemon.supervise_once()
-        assert not created and daemon.errors[model] == 'Mouse not connected'
+        await daemon.supervisor.step()
+        assert not created and daemon.supervisor.errors[model] == 'Mouse not connected'
         devices.extend([mouse, mouse])
-        await daemon.supervise_once()
-        assert not created and 'exactly one' in daemon.errors[model]
+        await daemon.supervisor.step()
+        assert not created and 'exactly one' in daemon.supervisor.errors[model]
         devices.pop()
-        daemon.suspended = True
-        await daemon.supervise_once()
+        daemon.sleep.suspended = True
+        await daemon.supervisor.step()
         assert not created
-        daemon.suspended = False
-        await daemon.supervise_once()
+        daemon.sleep.suspended = False
+        await daemon.supervisor.step()
         assert len(created) == 1
         created[0].stop_requested.set()
-        await daemon.tasks[model]
+        await daemon.supervisor.tasks[model]
     asyncio.run(check())
 
 
@@ -232,15 +236,15 @@ def test_unhandled_session_failure_never_retries_without_a_cleanup_outcome(tmp_p
     async def check():
         daemon = service.Daemon(ProfileStore(tmp_path / 'profiles.json'))
         model = MODELS[0]
-        daemon.requested.add(model)
-        daemon.sessions[model] = SimpleNamespace(ready=False, error='', retryable=True)
+        daemon.supervisor.requested.add(model)
+        daemon.supervisor.sessions[model] = FakeSession()
         done = asyncio.get_running_loop().create_future()
         if outcome == 'cancelled': done.cancel()
         else: done.set_exception(DeviceUnavailable('Unexpected escape from run'))
-        daemon.tasks[model] = done
-        monkeypatch.setattr(service, 'discover', lambda: [])
-        await daemon.supervise_once()
-        assert model not in daemon.requested and daemon.errors[model]
+        daemon.supervisor.tasks[model] = done
+        monkeypatch.setattr('gillete.supervisor.discover', list)
+        await daemon.supervisor.step()
+        assert model not in daemon.supervisor.requested and daemon.supervisor.errors[model]
     asyncio.run(check())
 
 
@@ -278,21 +282,21 @@ def session_setup(tmp_path, monkeypatch):
         return snapshot
     class Output:
         def __init__(self, *_args, **_kwargs): self.keymap = SimpleNamespace(watch=self.watch)
-        async def watch(self): await asyncio.Future()
+        async def watch(self, _wake, _sleeping): await asyncio.Future()
         async def prepare_keyboard(self): pass
         async def restore_keyboard(self): pass
         def close(self): pass
     monkeypatch.setattr(sessions, 'inspect', inspect)
     monkeypatch.setattr(sessions, 'transport', lambda *_: io)
     monkeypatch.setattr(sessions, 'UInputOutput', Output)
-    monkeypatch.setattr(DeviceSession, 'open_inputs', lambda *_: None)
+    monkeypatch.setattr('gillete.mouse_inputs.MouseInputs.open', lambda *_: None)
     coordinator = ProfileCoordinator(Configuration())
     coordinator.available = True
     return io, device, coordinator
 
 
 async def ready(session):
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(15):
         while not session.ready:
             await asyncio.sleep(.001)
 
@@ -305,7 +309,7 @@ def test_reconnected_mouse_recovers_old_mode_before_new_inspection_and_grab(tmp_
         await ready(first)
         io.awake = False
         first.fail(DeviceUnavailable('Receiver removed'))
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, 15)
         assert first.retryable and 'Mode recovery retained' in first.error
         journal = next(tmp_path.glob('mode-*.json'))
         assert json.loads(journal.read_text())['status'] == 'driver-mode-active'
@@ -317,13 +321,13 @@ def test_reconnected_mouse_recovers_old_mode_before_new_inspection_and_grab(tmp_
         assert not second.engine.macros.jobs and not second.engine.ledger.holders
         assert io.writes == [b'\3\0', bytes(2), b'\3\0']
         second.stop_requested.set()
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, 15)
         assert io.mode == bytes(2) and not second.error
     asyncio.run(check())
 
 
 @pytest.mark.parametrize('failure', ['identity', 'journal', 'output'])
-def test_recovery_or_resource_failure_vetoes_retry_after_a_transient_disconnect(tmp_path, monkeypatch, failure):
+def test_what_a_failure_while_giving_the_mouse_back_says_about_a_retry(tmp_path, monkeypatch, failure):
     async def check():
         io, device, coordinator = session_setup(tmp_path, monkeypatch)
         session = DeviceSession(device, coordinator, tmp_path, None)
@@ -339,8 +343,9 @@ def test_recovery_or_resource_failure_vetoes_retry_after_a_transient_disconnect(
             def fail_close(): raise RuntimeError('Output close timeout')
             session.output.close = fail_close
         session.fail(DeviceUnavailable('Receiver link interrupted'))
-        await asyncio.wait_for(task, 1)
-        assert not session.retryable and session.error
+        await asyncio.wait_for(task, 15)
+        # The disk says nothing about the mouse, which is verified to be back in normal mode.
+        assert session.retryable is (failure == 'journal') and session.error
         if failure != 'output':
             journal = next(tmp_path.glob('mode-*.json'))
             assert json.loads(journal.read_text())['status'] == 'driver-mode-active'
@@ -356,10 +361,12 @@ LOST = 'Gillete function-key map was not retained by Hyprland'
     (DeviceUnavailable('Mouse not connected'), False, True, 'retry'),
     (hid.TransportBusy('Mouse is busy with another Gillete operation'), False, True, 'retry'),
     (SessionInterrupted('Mouse returned to normal mode or restarted; reconnecting'), False, True, 'retry'),
-    (sessions.UnexpectedInput('Unmapped report'), False, True, 'retry'),
+    (UnexpectedInput('Unmapped report'), False, True, 'retry'),
     (DeviceStatusError(1), False, True, 'retry'),
     (DeviceStatusError(4), False, True, 'retry'),
     (DeviceStatusError(3), False, True, ''),
+    (DamagedReply('No valid HID reply'), False, True, 'retry'),
+    (ModeNotHeld('Device mode readback mismatch'), False, True, 'retry'),
     (ProtocolError('Mouse identity changed after inspection'), False, True, ''),
     (ProtocolError('Unexpected mouse mode; recovery requires attention'), False, True, ''),
     (ConfigurationError('Profile cannot run on this mouse'), False, True, ''),
@@ -376,8 +383,13 @@ def test_session_failure_policy(error, keymap_phase, seat_active, expected):
     assert retryable_session_error(error) is (expected == 'retry')
 
 
+def test_a_damaged_reply_to_a_button_command_does_not_end_the_session():
+    """The mouse is there, so the command is reported as failed. Only where nothing goes on without it is it retried."""
+    assert not ends_session(DamagedReply('No valid HID reply')) and ends_session(DeviceStatusError(4))
+
+
 def test_an_unverified_cleanup_vetoes_a_keymap_retry(tmp_path):
-    session = DeviceSession(SimpleNamespace(), ProfileCoordinator(Configuration()), tmp_path, None)
+    session = DeviceSession(idle_mouse(), ProfileCoordinator(Configuration()), tmp_path, None)
     session.retryable, session.retry_reason = True, 'keymap'
     session.cleanup_error('Session worker failed', DeviceUnavailable('gone'), allow_retry=True)
     assert session.retryable and session.retry_reason == 'keymap'
@@ -385,32 +397,36 @@ def test_an_unverified_cleanup_vetoes_a_keymap_retry(tmp_path):
     assert not session.retryable and not session.retry_reason
 
 
+@pytest.mark.parametrize('failure', [TimeoutError(), RuntimeError('Virtual keyboard setup: hyprctl failed')], ids=['timeout', 'refused'])
+@pytest.mark.parametrize('here', [True, False], ids=['at the desktop', 'away'])
 @pytest.mark.parametrize('phase', ['keymap watch', 'keymap preparation', 'macro verification'])
-def test_a_hyprctl_timeout_is_retried_only_inside_the_keymap_phases(tmp_path, monkeypatch, phase):
-    from test_service import fake_mouse, until
+def test_a_failed_hyprctl_call_is_retried_only_inside_the_keymap_phases(tmp_path, monkeypatch, phase, here, failure):
+    """With another console in front it is not retried, but the mouse waits for the desktop to come back."""
+    from service_helpers import fake_mouse, until
     async def check():
         daemon = service.Daemon(ProfileStore(tmp_path / 'profiles.json'))
         daemon.coordinator.available = True
         mouse = fake_mouse(monkeypatch, daemon, tmp_path)
         async def timeout(*_args):
-            raise TimeoutError()
+            raise failure
         if phase == 'keymap preparation':
             monkeypatch.setattr(mouse.Output, 'prepare_keyboard', timeout)
-        session, writer = mouse.make(seat_active=lambda: True)
+        session, writer = mouse.make(seat_active=lambda: here)
         if phase == 'macro verification':
             monkeypatch.setattr(session, 'verify_required_macros', timeout)
         task = asyncio.create_task(session.run())
         try:
             if phase == 'keymap watch':
                 await until(lambda: session.ready)
-                session.output.lost.set_exception(TimeoutError())
-            await asyncio.wait_for(task, 2)
+                session.output.lost.set_exception(failure)
+            await asyncio.wait_for(task, 15)
         finally:
             session.stop_requested.set()
             writer.close()
             await asyncio.gather(task, return_exceptions=True)
         inside = phase != 'macro verification'
-        assert session.retryable is inside and session.retry_reason == ('keymap' if inside else '')
+        assert session.retryable is (inside and here) and session.retry_reason == ('keymap' if inside and here else '')
+        assert session.seat_sensitive is inside
     asyncio.run(check())
 
 

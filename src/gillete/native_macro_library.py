@@ -3,11 +3,12 @@
 from hashlib import sha256
 import time
 
-from .dpi_probe import ReadBudget
+from .read_budget import ReadBudget
 from . import macro_memory as memory
 from .macro_reads import MAX_ID, MAX_IDS, MAX_MACRO_BYTES, catalog
-from .native_macro_plan import MacroAsset
+from .native_macro import MacroAsset
 from .protocol import DeviceUnavailable, ProtocolError
+from .stored_native import Reads
 
 MAX_REFERENCES = 1024  # Every binding of every bank on the largest inventory.
 
@@ -78,7 +79,6 @@ def _getters(io):
     A plain binding transport keeps its own allowlist; macro getters go
     through stored_native.Reads instead. Each use gets a fresh read budget.
     """
-    from .stored_native import Reads
     return Reads(io)
 
 

@@ -1,12 +1,13 @@
 """Profile file: schema version guard, size cap, nesting depth and the shared parser."""
 
+from copy import deepcopy
 import json
 
 import pytest
 
 from gillete import profiles
 from gillete.model import Action, ConfigurationError, Layers, Profile, SCHEMA_VERSION, Step
-from gillete.profiles import Configuration, ProfileStore, Rule
+from gillete.profiles import Configuration, ConflictError, ProfileStore, Rule
 
 
 # Field names each stored object accepts, by schema version. When a stored
@@ -101,6 +102,13 @@ def test_version_one_stays_readable_and_bad_versions_are_refused():
         Configuration.parse(data)
 
 
+def test_two_profiles_with_one_id_are_refused_rather_than_one_of_them_lost():
+    data = Configuration().json()
+    data['profiles'].append(data['profiles'][0] | {'name': 'Another'})
+    with pytest.raises(ConfigurationError, match='Duplicate profile ID'):
+        Configuration.parse(data)
+
+
 def test_store_rejects_an_oversized_file_before_parsing_it(tmp_path, monkeypatch):
     store = ProfileStore(tmp_path / 'profiles.json')
     store.path.write_bytes(b' ' * (5 * 1024 * 1024))
@@ -126,3 +134,82 @@ def test_store_read_and_parse_bytes_agree_and_a_missing_file_is_the_default(tmp_
     assert encoded == store.path.read_bytes()
     assert profiles.parse_bytes(encoded).json() == store.read().json()
     assert json.loads(encoded)['revision'] == 1
+
+
+def test_a_profile_changed_to_something_invalid_is_not_saved(tmp_path):
+    store = ProfileStore(tmp_path / 'profiles.json')
+    config = store.read()
+    config.profiles['default'].name = 'x' * 257  # Past the check in the constructor.
+    with pytest.raises(ConfigurationError):
+        store.save(config, expected_revision=0)
+    config = store.read()
+    config.profiles['other'] = config.profiles['default']
+    with pytest.raises(ConfigurationError, match='identity'):
+        store.save(config, expected_revision=0)
+    assert not store.path.exists()
+
+
+@pytest.mark.parametrize('profiles, rules, accepted', [(0, 0, False), (1, 0, True), (1000, 1000, True), (1001, 0, False), (1, 1001, False)])
+def test_the_number_of_profiles_and_rules_is_limited(profiles, rules, accepted):
+    document = Configuration(rules=[Rule('default', app_class='a')]).json()
+    document['rules'] *= rules
+    document['profiles'] = [Profile('default' if i == 0 else f'p{i}', 'P').json() for i in range(profiles)]
+    if accepted:
+        assert len(Configuration.parse(document).rules) == rules
+    else:
+        with pytest.raises(ConfigurationError, match='Too many'):
+            Configuration.parse(document)
+
+
+@pytest.mark.parametrize('linked', [False, True])
+def test_a_file_changed_without_counting_its_revision_is_not_overwritten(tmp_path, linked):
+    """By hand, or by a folder that is synchronized: the revision can be any number, also the same."""
+    store = ProfileStore(tmp_path / 'profiles.json')
+    if linked:
+        (tmp_path / 'dotfiles').mkdir()
+        store.path.symlink_to(tmp_path / 'dotfiles/gillete.json')
+    first = store.read()
+    store.save(first, expected_revision=0)
+    opened, own = store.read(), store.read()
+    text = json.loads(store.path.read_text())
+    text['profiles'][0]['name'] = 'By hand'
+    store.path.write_text(json.dumps(text))
+    for config in (opened, first, deepcopy(own)):
+        with pytest.raises(ConflictError):
+            store.save(config, expected_revision=1)
+    assert store.read().profiles['default'].name == 'By hand'
+    now = store.read()
+    store.save(now, expected_revision=1)
+    store.save(now, expected_revision=2)  # Its own save is no change.
+    assert store.read().revision == 3 and store.read() == now
+    assert 'digest' not in json.loads(store.path.read_text())
+
+
+@pytest.mark.parametrize('revision', [0, None])
+def test_a_file_put_in_place_after_the_window_opened_without_one_is_not_overwritten(tmp_path, revision):
+    """Written by hand, it may have the revision that a configuration without a file has."""
+    store = ProfileStore(tmp_path / 'profiles.json')
+    opened = store.read()
+    by_hand = deepcopy(opened)
+    by_hand.profiles['default'].name = 'By hand'
+    document = by_hand.json()
+    document['revision'] = revision
+    if revision is None:
+        del document['revision']
+    store.path.write_text(json.dumps(document))
+    assert store.read().revision == opened.revision == 0
+    with pytest.raises(ConflictError):
+        store.save(opened, expected_revision=0)
+    now = store.read()
+    now.profiles['default'].name = 'Edited'
+    store.save(now, expected_revision=0)
+    assert store.read().profiles['default'].name == 'Edited'
+
+
+def test_text_that_is_not_valid_unicode_is_refused_with_a_plain_message(tmp_path):
+    store = ProfileStore(tmp_path / 'profiles.json')
+    config = store.read()
+    config.profiles['default'].name = 'half \ud800'
+    with pytest.raises(ConfigurationError, match='not valid Unicode'):
+        store.save(config, expected_revision=0)
+    assert not store.path.exists()

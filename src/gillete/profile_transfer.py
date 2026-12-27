@@ -4,20 +4,27 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import json
 import shlex
+import unicodedata
 from uuid import uuid4
 
+from .device_prefs import preference_path
 from .hypershift import pulse_playback_issue
+from .macro_library import library_path
 from .mapping_view import MODEL_NAMES
-from .model import Action, ConfigurationError, MODELS, PROFILE_TARGETS, Profile, object_fields
-from .onboard import durable_json
-from .profiles import Configuration, ProfileStore, Rule, read_capped_bytes
-from .shortcuts import describe
+from .model import ACTION_KINDS, Action, ConfigurationError, MAX_PROFILE_NAME, MODELS, PROFILE_TARGETS, Profile, object_fields
+from .durable import durable_json, journal_directory
+from .profiles import Configuration, ProfileStore, Rule, encode_text, read_capped_bytes
+from .shortcuts import describe, macro_events
 
-# Imported actions of these kinds type keys, scroll, run macros, launch
+# Imported actions of every other kind type keys, scroll, run macros, launch
 # programs or change mouse settings, so an import saves them disabled unless
-# the user enables them.
-INPUT_KINDS = frozenset({'keys', 'turbo', 'macro', 'scroll', 'launch', 'dpi', 'device'})
-SETTINGS_KINDS = frozenset({'dpi', 'device'})
+# the user enables them. A new kind counts as one of those.
+INPUT_KINDS = ACTION_KINDS - {'passthrough', 'disabled', 'hypershift', 'profile'}
+# Control, format (such as bidirectional overrides), surrogate, private and line separator characters.
+UNSEEN = {'Cc', 'Cf', 'Cs', 'Co', 'Zl', 'Zp'}
+# In the review of an import. A command can be megabytes long, and a table that lays one out stands still.
+FIRST_EVENTS, LAST_EVENTS = 200, 100  # Of a very long macro.
+START_SHOWN, END_SHOWN = 3000, 1000
 SYSTEM_KEYS = frozenset({'KEY_POWER', 'KEY_SLEEP', 'KEY_SUSPEND', 'KEY_SYSRQ', 'KEY_WAKEUP'})
 
 
@@ -40,7 +47,7 @@ def available_name(name, suffix, used, *, force=False):
         return name
     for number in range(1, 2002):
         tail = suffix + (f' {number}' if number > 1 else '')
-        candidate = name[:256 - len(tail)] + tail
+        candidate = name[:MAX_PROFILE_NAME - len(tail)] + tail
         if candidate not in used:
             return candidate
     raise ConfigurationError('Could not choose a distinct profile name')
@@ -84,6 +91,15 @@ def export_document(config, root):
     ordered = [root, *(identifier for identifier in config.profiles if identifier in included and identifier != root)]
     return {'version': 2, 'root': root, 'profiles': [config.profiles[identifier].json() for identifier in ordered],
             'rules': [asdict(rule) for rule in config.rules if rule.profile in included]}
+
+
+def refuse_own_file(path, store_path):
+    """An export or a backup never replaces a file Gillete works with, whatever the file dialog asked about it."""
+    chosen = path.resolve()
+    if chosen in {own.resolve() for own in (store_path, library_path(store_path), preference_path(store_path))}:
+        raise ConfigurationError(f'Gillete itself uses {path}. Choose another name.')
+    if chosen.is_relative_to(journal_directory().resolve()):
+        raise ConfigurationError(f'{path} is in the folder of the recovery records. Choose another folder.')
 
 
 def write_export(path, document):
@@ -140,7 +156,9 @@ def read_bundle(path):
             raise ConfigurationError('Profile file is too large') from error
         raise
     try:
-        return parse_bundle(json.loads(raw))
+        data = json.loads(raw)
+        encode_text(json.dumps(data, ensure_ascii=False))  # Refused now, not after the review.
+        return parse_bundle(data)
     except RecursionError as error:
         raise ConfigurationError('Profile file is nested too deeply') from error
     except (UnicodeError, ValueError, TypeError) as error:
@@ -163,10 +181,31 @@ def highlighted(action):
     return action.kind in {'launch', 'macro'} or (action.kind in {'keys', 'turbo'} and bool(SYSTEM_KEYS & set(action.keys)))
 
 
+def visible(text):
+    """Text from a file somebody else made, with what would hide or reorder its characters spelled out."""
+    return ''.join(f'\\u{ord(char):04x}' if unicodedata.category(char) in UNSEEN else char for char in text)
+
+
+def shortened(text):
+    """The start and the end of a very long text, and how much is missing between them."""
+    if len(text) <= START_SHOWN + END_SHOWN:
+        return text
+    hidden = len(text) - START_SHOWN - END_SHOWN
+    return f'{text[:START_SHOWN]} … {hidden} of {len(text)} characters not shown here … {text[-END_SHOWN:]}'
+
+
 def action_label(action):
+    """All that the action does, for somebody who decides whether to allow it."""
     text = describe(action)
     if action.kind == 'launch' and not action.desktop_id:
         text = 'Launch ' + shlex.join(action.argv)
+    elif action.kind == 'macro':
+        events = macro_events(action.steps)
+        if len(events) > FIRST_EVENTS + LAST_EVENTS:
+            hidden = f'… {len(events) - FIRST_EVENTS - LAST_EVENTS} of {len(events)} steps not shown here …'
+            events = [*events[:FIRST_EVENTS], hidden, *events[-LAST_EVENTS:]]
+        text += ': ' + ', '.join(events)
+    text = shortened(visible(text))
     settings = action.kind == 'device' or (action.kind == 'dpi' and action.target != 'clutch')
     return text + (' (changes mouse settings)' if settings else '')
 
@@ -206,7 +245,7 @@ class ImportPlan:
 
     @property
     def activation_issue(self):
-        return next((f'{entry.profile} · {entry.layer} · {entry.issue}' for entry in self.actions if entry.issue), '')
+        return next((f'{visible(entry.profile)} · {entry.layer} · {entry.issue}' for entry in self.actions if entry.issue), '')
 
     def configuration(self, *, activate_rules=False, allow_actions=False):
         """The configuration to save; imported input actions stay disabled unless allowed."""
@@ -242,7 +281,8 @@ def plan_import(config, bundle):
     used_names = {p.name for p in config.profiles.values()}
     choices = []
     for old_id, profile in bundle.profiles.items():
-        name = available_name(profile.name, ' imported', used_names, force=old_id in config.profiles)
+        # As the review shows it: a name that hides or reorders characters could pass for another in every list.
+        name = available_name(visible(profile.name)[:MAX_PROFILE_NAME], ' imported', used_names, force=old_id in config.profiles)
         used_names.add(name)
         rewritten = rewrite(profile, identifiers, name)
         result.profiles[rewritten.id] = rewritten

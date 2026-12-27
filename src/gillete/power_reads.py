@@ -8,7 +8,7 @@ allowlist and never submits any setter command.
 from typing import Any
 
 from .battery import BATTERY_QUERY, percentage
-from .protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
+from .protocol import Command, DeviceStatusError, ProtocolError, unanswered
 from .settings import decode_polling
 
 CHARGING_STATES = {
@@ -61,14 +61,10 @@ def _query(io, command: Command) -> bytes:
 def _try_query(io, command: Command):
     try:
         return _query(io, command), None
-    except DeviceUnavailable:
-        raise
-    except DeviceStatusError as error:
-        if error.status in (1, 4):
-            raise
-        return None, f'status {error.status}'
     except (OSError, ProtocolError) as error:
-        return None, str(error)
+        if unanswered(error):
+            raise  # That says nothing about whether the mouse has it.
+        return None, f'status {error.status}' if isinstance(error, DeviceStatusError) else str(error)
 
 
 def decode_idle_sleep(raw: bytes) -> int:

@@ -64,8 +64,19 @@ def test_configuration_error_is_reported_for_every_mouse():
     assert level == 'error' and 'Latest profile change was not applied' in headline and 'keeps remapping' in detail
 
 
+def test_buttons_that_wait_for_the_stop_shortcut_are_an_error():
+    running = status(requested=True, active=True, profile='default', transport=ROUTE)
+    running['emergency_error'] = 'Hyprland did not answer in time'
+    level, headline, detail = mouse_state(running, V2, [])
+    assert level == 'error' and headline == 'Buttons are on hold: Hyprland did not answer in time'
+    assert 'emergency shortcut is not bound' in detail
+    assert mouse_state(running, V3, []).level == 'off'  # Nothing of it is on hold.
+
+
 def test_unreachable_service_is_off_and_discovered_devices_name_the_connection():
-    assert mouse_state(None, V2, []).level == 'off'
+    assert mouse_state(None, V2, []) == ('off', 'Background service isn’t running', 'Start it in Settings to remap this mouse.')
+    # One that runs but gives no status is something else: there is nothing to start.
+    assert mouse_state(None, V2, [], 'It uses other profiles') == ('error', 'Background service can’t be used', 'It uses other profiles')
     assert connection(None, V2, []) == 'Not connected'
     assert connection(None, V2, [wired()]) == 'USB-C cable'
     assert connection(None, V3, [wired()]) == 'Not connected'

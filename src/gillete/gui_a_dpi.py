@@ -8,12 +8,14 @@ import asyncio
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QPushButton, QSpinBox, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QPushButton, QWidget
 
-from .gui_a_parts import card, push, restyle, text
-from .gui_hardware import HardwareJob
+from .gui_a_parts import labelled, card, push, text
+from .gui_jobs import HardwareJob
 from .gui_settings import SettingsDialog
-from .service import request
+from .gui_widgets import announce, FocusReturn, report, restyle, run_dialog, SpinBox, tab_before
+from .control_client import ChangeSaved, may_have_changed, request
+from .mapping_view import MODEL_NAMES
 
 
 def draft_json(draft):
@@ -37,13 +39,18 @@ class DpiCard:
         self.view = None
         self.job = None
         self.was_connected = False
+        self.due = False  # The mouse connected and was not read since.
         self.disconnected_during_request = False
+        self.unsaved = None  # Stages and polling that were entered and not saved, for the next time.
+        self.refused = False  # The message says why a request failed.
+        self.on_saved = None  # What to do once the mouse has what the running request changes.
+        self.shown_exact = None  # What the exact value was set to here; another one was typed and not applied.
         self.frame, layout = card('Pointer sensitivity')
+        self.focus = FocusReturn(self.frame)
         layout.setSpacing(13)
         self.summary = text(wrap=True)
         layout.addWidget(self.summary)
-        self.tip = text('Select a DPI stage to apply it immediately. Refresh to read changes made on the mouse.',
-                        muted=True, small=True, wrap=True)
+        self.tip = text(muted=True, small=True, wrap=True)
         layout.addWidget(self.tip)
         self.stages_row = QWidget()
         self.stages_layout = QHBoxLayout(self.stages_row)
@@ -55,12 +62,10 @@ class DpiCard:
         exact = QHBoxLayout(self.exact_row)
         exact.setContentsMargins(0, 0, 0, 0)
         exact.setSpacing(8)
-        exact.addWidget(text('Exact DPI'))
-        self.exact = QSpinBox()
+        self.exact = SpinBox()
         self.exact.setRange(100, 30000)
         self.exact.setSingleStep(50)
-        self.exact.setAccessibleName('Exact DPI')
-        exact.addWidget(self.exact)
+        labelled(exact, 'Exact DPI', self.exact, 'Exact DPI')
         self.set_button = push('Apply DPI', self.set_exact, primary=True)
         exact.addWidget(self.set_button)
         exact.addStretch(1)
@@ -87,57 +92,72 @@ class DpiCard:
 
     # ---- service ------------------------------------------------------------------------------
     def status_changed(self, visible):
-        """Read once when the mouse connects while the page shows; forget the read when it goes."""
+        """Read once each time the mouse connects, as soon as the page shows; forget the read when it goes."""
         connected = self.connected()
-        if connected and not self.was_connected and visible:
-            self.refresh()
+        if connected and not self.was_connected:
+            self.due = True
         elif not connected and self.was_connected:
             self.disconnected_during_request = self.job is not None
-            self.message.clear()
             self.show_view(None)
-        elif not connected and self.view is None and self.job is None:
-            self.update_idle_summary()
         self.was_connected = connected
+        if self.job is not None:
+            return
+        if connected and visible and self.due:
+            self.refresh()
+        elif self.view is None:
+            self.update_idle_summary()
 
     def sleeping(self):
-        status = self.tab.window.service.last
+        status = self.tab.editor_window.service.last
         state = status['devices'][self.model] if status else None
         return bool(state and state.get('active') and state.get('sleeping'))
 
     def connected(self):
-        status = self.tab.window.service.last
+        status = self.tab.editor_window.service.last
         state = status['devices'][self.model] if status else None
         return bool(state and state.get('active') and not state.get('sleeping'))
 
     def update_idle_summary(self):
         if self.sleeping():
             self.summary.setText('This mouse is asleep. Move it to wake it and load its current DPI and polling.')
+        elif self.connected():
+            self.summary.setText('The DPI and polling of this mouse were not read yet.')
         else:
             self.summary.setText('Gillete isn’t controlling this mouse. Use the direct settings below or '
                                  'enable software control on Status.')
 
-    def send(self, command, settings=None, message='Reading the mouse…'):
+    def send(self, command, settings=None, message='Reading the mouse…', *, saved=None):
         if self.job is not None:
             return
-        store = self.tab.window.service.store
+        store = self.tab.editor_window.service.store
         model = self.model
         self.job = HardwareJob(lambda: asyncio.run(request(command, model=model, settings=settings,
-                                                           config_path=store.path)), self.frame)
+                                                           config_path=store.path)),
+                               self.frame, changes=command != 'settings-read')
         self.disconnected_during_request = False
+        self.on_saved = saved
         self.job.succeeded.connect(self.received)
         self.job.failed.connect(self.failed)
         self.job.finished.connect(self.finished)
+        self.refused = False
         self.message.setText(message)
-        self.set_enabled(False)
+        with self.focus.leaving():
+            self.set_enabled(False)
         self.job.start()
 
     def refresh(self):
         if not self.connected():
             self.show_view(None)
             return
+        if self.job is None:
+            self.due = False
+        if self.view is None:
+            self.update_idle_summary()
         self.send('settings-read')
 
     def received(self, view):
+        if self.on_saved is not None:
+            self.on_saved()
         if self.disconnected_during_request:
             return
         self.message.setText('')
@@ -147,31 +167,66 @@ class DpiCard:
             self.view.update(keep_dpi=view.get('keep_dpi'), saved_dpi=view.get('saved_dpi'),
                              warning=view.get('warning'))
             self.show_view(self.view)
+        announce(self.frame, ' '.join(filter(None, (self.summary.text(), self.message.text()))))
 
     def failed(self, error):
+        failure = self.job.failure if self.job is not None and self.job.changes else None
+        saved = isinstance(failure, ChangeSaved)
+        if saved and self.on_saved is not None:
+            self.on_saved()
         if self.disconnected_during_request:
+            if failure is not None:
+                then = '' if saved else ' ' + self.still_entered()
+                self.tab.editor_window.say(f'The {MODEL_NAMES[self.model]} disconnected while its settings were being changed. '
+                                    f'{error.rstrip(".")}.{then}', error=True)
             return
-        # A click changes a checkable button before the service replies.
-        # Leave only the last confirmed selection checked on failure.
-        if self.view is not None:
+        self.refused = True
+        if failure is not None and may_have_changed(failure):
+            # What this card shows may be out of date now. Read it again with the next status.
+            self.show_view(None)
+            self.due = True
+        elif self.view is not None:
+            # A click changes a checkable button before the service replies.
+            # Leave only the last confirmed selection checked on failure.
             self.show_view(self.view)
-        self.message.setText(error)
+        report(self.message, error, error=True)
+
+    def still_entered(self):
+        """What to do about values that were entered and did not reach the mouse."""
+        if self.unsaved is not None:
+            return f'Choose “{self.advanced.text()}” once it is back to try again with what you entered.'
+        if self.exact_typed():
+            return f'Choose “{self.set_button.text()}” once it is back to try again.'
+        return 'Try again once it is back.'
 
     def finished(self):
         if self.job is not None:
             self.job.deleteLater()
             self.job = None
+        self.on_saved = None
         self.set_enabled(True)
+        self.focus.back()
         if self.disconnected_during_request and self.frame.isVisible() and self.connected():
             self.refresh()
 
     def apply(self, draft, message):
+        """Set the pointer speed. Once the mouse has it, a value that was only typed no longer counts."""
         if self.view is None:
             return
-        self.send('settings-apply', {'reviewed': self.view['settings'], 'draft': draft}, message)
+        self.send('settings-apply', {'reviewed': self.view['settings'], 'draft': draft}, message, saved=self.speed_chosen)
+
+    def speed_chosen(self):
+        self.shown_exact = self.exact.value()
+
+    def exact_typed(self):
+        """Whether an exact value was entered and not applied."""
+        return self.shown_exact is not None and self.exact.value() != self.shown_exact
 
     # ---- actions ------------------------------------------------------------------------------
-    def choose_stage(self, index, pair):
+    def choose_stage(self, index):
+        if self.view is None:
+            return
+        pair = self.view['stages']['values'][index - 1]
         self.apply({'active': index, 'dpi': list(pair)}, f'Selecting stage {index} ({dpi_label(pair)})…')
 
     def set_exact(self):
@@ -184,10 +239,26 @@ class DpiCard:
     def edit_stages(self):
         if self.view is None:
             return
-        snapshot = SimpleNamespace(model=self.model, product=self.view['product'], settings=self.view['settings'])
-        dialog = SettingsDialog(snapshot, self.frame)
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.draft is not None:
-            self.apply(draft_json(dialog.draft), 'Saving DPI stages and polling…')
+        # The mouse can go, and come back with other settings, while the dialog is open. The service
+        # compares these with the mouse, so it never writes over settings the user has not seen.
+        reviewed = self.view['settings']
+        dialog = SettingsDialog(SimpleNamespace(model=self.model, product=self.view['product'], settings=reviewed),
+                                self.frame, draft=self.unsaved)
+        again, self.unsaved = self.unsaved is not None, None
+        if not run_dialog(dialog):
+            if again and self.view is not None:
+                self.message.setText(self.notice())  # They were given up.
+            return
+        self.unsaved = dialog.draft  # Until the mouse has them.
+        if self.view is None or self.job is not None:
+            self.tab.editor_window.say('The DPI stages and polling were not changed: the mouse disconnected while you were '
+                                f'editing them. Choose “{self.advanced.text()}” to try again with what you entered.', error=True)
+            return
+        self.send('settings-apply', {'reviewed': reviewed, 'draft': draft_json(dialog.draft)},
+                  'Saving DPI stages and polling…', saved=self.stages_saved)
+
+    def stages_saved(self):
+        self.unsaved = None
 
     # ---- display ------------------------------------------------------------------------------
     def set_enabled(self, enabled):
@@ -204,13 +275,10 @@ class DpiCard:
         self.exact_row.setVisible(view is not None)
         for widget in (self.keep, self.keep_note, self.advanced):
             widget.setVisible(view is not None)
-        for button in self.stage_buttons:
-            self.stages_layout.removeWidget(button)
-            button.deleteLater()
-        self.stage_buttons = []
         if view is None:
             self.update_idle_summary()
-            self.message.clear()
+            if not self.refused:  # Why something failed stays when the mouse falls asleep right after.
+                self.message.clear()
             self.stages_row.setVisible(False)
             self.keep_note.setText('')
             self.set_enabled(self.job is None)
@@ -222,23 +290,14 @@ class DpiCard:
         stage = (f" · stage {active} of {len(stages['values'])}" if at_stage
                  else f' · custom DPI, stepping from stage {active}')
         self.summary.setText(f'Now: {dpi_label(current)}{stage}{polling}')
-        self.tip.setText('Select a DPI stage to apply it immediately. Refresh to see changes made on the mouse.'
+        self.tip.setText('Select a DPI stage to apply it immediately. Refresh to see what has changed on the mouse since, '
+                         'such as the polling rate of another profile.'
                          if view.get('writable', True) else 'This connection supports reading DPI and polling only.')
-        for index, pair in enumerate(stages['values'], 1):
-            button = QPushButton(dpi_label(pair).replace(' DPI', ''))
-            button.setCheckable(True)
-            button.setChecked(at_stage and index == active)
-            button.setProperty('seg', True)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setToolTip(f'Stage {index}: {dpi_label(pair)}')
-            button.setAccessibleName(button.toolTip())
-            button.clicked.connect(lambda _checked=False, i=index, p=tuple(pair): self.choose_stage(i, p))
-            restyle(button)
-            self.stages_layout.addWidget(button, 1)
-            self.stage_buttons.append(button)
-        self.stages_row.setVisible(True)
+        self.show_stages(stages['values'], active if at_stage else None)
         self.exact.setMaximum(view.get('dpi_max', 30000))
-        self.exact.setValue(current[0])
+        if not self.exact_typed() or self.exact.value() == current[0]:
+            self.exact.setValue(current[0])
+            self.shown_exact = self.exact.value()
         self.set_button.setToolTip('Sets both axes. Use Stages and polling for separate X and Y values.')
         self.keep.setChecked(bool(view.get('keep_dpi')))
         saved = view.get('saved_dpi')
@@ -249,8 +308,41 @@ class DpiCard:
         else:
             note = 'Gillete puts back the next DPI you set here or with a mapped DPI button.'
         self.keep_note.setText(note)
-        if view.get('warning'):
-            self.message.setText(view['warning'])
-        elif not view.get('writable', True):
-            self.message.setText('On the USB-C cable the DPI can be read but not yet changed here.')
+        self.message.setText(self.notice())
         self.set_enabled(self.job is None)
+
+    def notice(self):
+        """What to know about the settings shown, such as that something entered is not on the mouse yet."""
+        view = self.view or {}
+        notes = [view.get('warning') or '']
+        if not view.get('writable', True):
+            notes = notes if notes[0] else ['On the USB-C cable the DPI can be read but not yet changed here.']
+        elif self.unsaved is not None:
+            notes.append(f'The stages and polling you entered are not applied yet. Choose “{self.advanced.text()}” to see them.')
+        elif self.exact_typed():
+            notes.append(f'The exact DPI you entered is not applied yet. Choose “{self.set_button.text()}” to apply it.')
+        return ' '.join(filter(None, notes))
+
+    def show_stages(self, values, active):
+        """One button per stage. The buttons stay, so the one that was just pressed keeps the keyboard focus."""
+        if len(self.stage_buttons) != len(values):
+            for button in self.stage_buttons:
+                self.stages_layout.removeWidget(button)
+                button.deleteLater()
+            self.stage_buttons = [self.stage_button(index) for index in range(1, len(values) + 1)]
+            tab_before(self.exact, self.stage_buttons)
+        for index, (button, pair) in enumerate(zip(self.stage_buttons, values, strict=True), 1):
+            button.setText(dpi_label(pair).replace(' DPI', ''))
+            button.setChecked(index == active)
+            button.setToolTip(f'Stage {index}: {dpi_label(pair)}')
+            button.setAccessibleName(button.toolTip())
+        self.stages_row.setVisible(True)
+
+    def stage_button(self, index):
+        button = QPushButton()
+        button.setCheckable(True)
+        button.setProperty('seg', True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(lambda: self.choose_stage(index))
+        self.stages_layout.addWidget(button, 1)
+        return button

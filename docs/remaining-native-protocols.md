@@ -168,7 +168,7 @@ Status: question1 **partially answered** (builders/callers resolved; firmware in
 
 ## Implementation follow-up
 
-`polling_reads.py` and the explicit `firmware_probe --product 00e8 --sections polling`
+`lab/polling_reads.py` and the explicit `firmware_probe --product 00e8 --sections polling`
 option now prepare receiver-only observation of the two source-backed getter
 families. They require assigned selectors, validate length/echo and retain unknown
 codes without Synapse's 8000 Hz fallback. Successful reads are compared again;

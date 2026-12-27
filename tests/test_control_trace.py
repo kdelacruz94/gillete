@@ -1,6 +1,5 @@
 import asyncio
 import json
-from types import SimpleNamespace
 
 from gillete.control_trace import ControlTrace
 from gillete.device_session import DeviceSession
@@ -12,6 +11,7 @@ from gillete.profiles import ProfileStore
 from gillete.reports import Frame
 from gillete.runtime import Router
 from gillete.service import Daemon
+from session_helpers import idle_mouse
 
 
 def test_trace_observes_combined_interfaces_shift_order_pulses_and_suppression():
@@ -50,12 +50,12 @@ def test_ordinary_service_exposes_no_trace_and_opt_in_keeps_mice_independent(tmp
         session.engine = Engine(model, daemon.coordinator.config.profiles['default'], KeyLedger(RecordingOutput()))
         session.ready = True
         session.input_trace.record(session.engine, 'mouse', 'side_1', 'down', activate=True)
-        daemon.sessions[model] = session
+        daemon.supervisor.sessions[model] = session
     assert all('input_trace' not in state for state in daemon.status()['devices'].values())
     daemon.trace_controls = True
     states = daemon.status()['devices']
     assert states[MODELS[0]]['input_trace']['epoch'] != states[MODELS[1]]['input_trace']['epoch']
     assert all(state['input_trace']['entries'][0]['control'] == 'side_1' for state in states.values())
     assert 'private-serial' not in json.dumps(states)
-    plain = DeviceSession(SimpleNamespace(), daemon.coordinator, tmp_path, None)
+    plain = DeviceSession(idle_mouse(), daemon.coordinator, tmp_path, None)
     assert plain.input_trace is None

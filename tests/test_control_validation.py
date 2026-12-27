@@ -1,10 +1,9 @@
 import asyncio
 from copy import deepcopy
 
-from evdev import ecodes as E
 import pytest
 
-from gillete import control_validation as coverage
+from gillete.lab import control_validation as coverage
 from gillete.control_trace import ControlTrace
 from gillete.engine import Engine
 from gillete.macros import KeyLedger, RecordingOutput
@@ -12,82 +11,8 @@ from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile
 from gillete.profiles import Window
 from gillete.reports import Frame
 from gillete.runtime import Router
-from test_guided_service import snapshot
-
-
-NONCE = 'a' * 32
-
-
-class Clock:
-    def __init__(self): self.t = 10.
-    def __call__(self): return self.t
-    def advance(self, seconds=.01): self.t += seconds
-
-
-class DesktopOutput(RecordingOutput):
-    def __init__(self, clock):
-        super().__init__()
-        self.clock = clock
-        self.modifiers, self.desktop = set(), []
-
-    def key(self, code, value):
-        super().key(code, value)
-        self.clock.advance(.001)
-        names = {E.KEY_LEFTSHIFT: 'Shift', E.KEY_LEFTCTRL: 'Ctrl', E.KEY_LEFTALT: 'Alt',
-                 **{E.ecodes[f'KEY_F{i}']: f'F{i}' for i in range(13, 25)}}
-        key = names[code]
-        if key in ('Shift', 'Ctrl', 'Alt'):
-            if value: self.modifiers.add(key)
-            else: self.modifiers.discard(key)
-        self.desktop.append({'key': key, 'direction': 'down' if value else 'up',
-            't': self.clock(), 'modifiers': sorted(self.modifiers), 'repeat': False})
-
-
-def packet(trace, engine, clock, model=MODELS[0]):
-    return {'version': 1, 'model': model, 'nonce': NONCE, 't': clock(),
-            'focused': True, 'active': True, 'focus_pending': False, 'trace': trace.document(engine)}
-
-
-async def observe_step(step, engine, router, output, trace, clock, model):
-    initial = packet(trace, engine, clock, model)
-    trial = coverage.Trial(step, initial, now=clock())
-    output.desktop.clear()
-    held = {step['trigger']} if step['shifted'] else set()
-    if step['shifted'] and step['trigger'] not in router.held:
-        clock.advance()
-        await router.feed(Frame('mouse', frozenset(held)))
-    clock.advance()
-    await router.feed(Frame('mouse', frozenset(held | {step['control']})))
-    clock.advance()
-    await router.feed(Frame('mouse', frozenset(held)))
-    if step['release_trigger']:
-        clock.advance()
-        await router.feed(Frame('mouse'))
-    for event in output.desktop: trial.key(event)
-    clock.advance(.2)
-    current = packet(trace, engine, clock, model)
-    assert trial.update(current, now=clock()) == 'passed', trial.error
-    return trial.receipt(), initial, current
-
-
-def complete_report(model=MODELS[0]):
-    async def check():
-        clock = Clock()
-        config, _ = coverage.build(snapshot(model))
-        output = DesktopOutput(clock)
-        engine = Engine(model, config.profiles['validation'], KeyLedger(output))
-        trace = ControlTrace(clock=clock)
-        router = Router(engine, trace=trace)
-        results = []
-        for step in coverage.recipe(model)['steps']:
-            if engine.profile.id != step['profile']:
-                await engine.change_profile(config.profiles[step['profile']])
-            result, _, _ = await observe_step(step, engine, router, output, trace, clock, model)
-            results.append(result)
-        assert not engine.ledger.holders and not router.held
-        return {'version': 1, 'model': model, 'nonce': NONCE, 'status': 'complete',
-                'passed': results, 'failed_attempts': []}
-    return asyncio.run(check())
+from lab_helpers import Clock, complete_report, DesktopOutput, NONCE, packet
+from mouse_helpers import snapshot
 
 
 @pytest.mark.parametrize('model,count', [(MODELS[0], 42), (MODELS[1], 50)])
@@ -105,7 +30,11 @@ def test_recipe_covers_every_control_in_both_layers_and_the_trigger_itself(model
         assert profile.resolve(model, step['control'], step['shifted']).keys == tuple(step['keys'])
         assert profile.resolve(model, step['trigger']).kind == 'hypershift'
         assert step['control'] != step['trigger']
-        assert all(action.kind in {'keys', 'hypershift'} for layer in (profile.overrides[model].normal, profile.overrides[model].shifted) for action in layer.values())
+        assert all(
+            action.kind in {'keys', 'hypershift'}
+            for layer in (profile.overrides[model].normal, profile.overrides[model].shifted)
+            for action in layer.values()
+        )
     assert steps[-1]['control'] == coverage.TRIGGERS[model][0] and steps[-1]['release_trigger']
     assert not config.pinned and not config.startup_models
     coverage.bind_window(config, model, 'test[?]*', 'Input[?]*')
@@ -144,7 +73,9 @@ def test_complete_claim_is_recomputed_and_rejects_missing_or_misattributed_evide
         coverage.validate_results(document, MODELS[0], NONCE)
 
 
-@pytest.mark.parametrize('failure', ['focus', 'inactive', 'pending', 'epoch', 'generation', 'profile', 'stale', 'dropped', 'suppressed', 'blocked', 'rewound'])
+@pytest.mark.parametrize(
+    'failure', ['focus', 'inactive', 'pending', 'epoch', 'generation', 'profile', 'stale', 'dropped', 'suppressed', 'blocked', 'rewound']
+)
 def test_trial_rejects_context_loss_and_incomplete_physical_evidence(failure):
     result = complete_report()['passed'][0]
     final = deepcopy(result['final_packet'])
@@ -196,7 +127,9 @@ def test_marker_keys_alone_never_pass_and_quiet_tail_retains_extras():
 
 def test_trace_omits_motion_and_actions_and_is_bounded_and_optional():
     async def check():
-        engine = Engine(MODELS[0], Profile('p', 'P', Layers(normal={'side_1': Action('keys', keys=('KEY_F24',))})), KeyLedger(RecordingOutput()))
+        engine = Engine(
+            MODELS[0], Profile('p', 'P', Layers(normal={'side_1': Action('keys', keys=('KEY_F24',))})), KeyLedger(RecordingOutput())
+        )
         trace = ControlTrace()
         router = Router(engine, trace=trace)
         for _ in range(600): await router.feed(Frame('mouse', motion=(('REL_X', 999),)))
@@ -207,7 +140,10 @@ def test_trace_omits_motion_and_actions_and_is_bounded_and_optional():
         doc = trace.document(engine)
         assert doc['sequence'] == 600 and len(doc['entries']) == 512
         assert doc['entries'][0]['seq'] == 89 and not doc['held']
-        assert all(set(e) == {'seq', 't', 'source', 'control', 'direction', 'shifted', 'activate', 'blocked', 'profile', 'generation'} for e in doc['entries'])
+        assert all(
+            set(e) == {'seq', 't', 'source', 'control', 'direction', 'shifted', 'activate', 'blocked', 'profile', 'generation'}
+            for e in doc['entries']
+        )
         ordinary = Router(engine)
         await ordinary.feed(Frame('mouse', frozenset({'side_1'})))
         await ordinary.feed(Frame('mouse'))

@@ -51,6 +51,11 @@ class Engine:
         self.instance = f"device:{id(self)}"
 
     @property
+    def generating(self) -> bool:
+        """A button is held or a macro runs, so output may be held down."""
+        return bool(self.pressed or self.macros.jobs)
+
+    @property
     def shifted(self) -> bool:
         return (self.shift_latched or bool(self.shift_holders)
                 or (self.external_shifted is not None and self.external_shifted()))
@@ -86,72 +91,85 @@ class Engine:
             return self.pressed[control].action.kind != "passthrough"
         shifted = self.shifted
         if self.otf_active and control in ('wheel_up', 'wheel_down'):
-            direction = 'up' if control == 'wheel_up' else 'down'
-            action = Action('dpi', target=direction)
-            owner = self.owner(control, shifted=shifted, kind='press')
-            self.pressed[control] = Press(action, owner, False)
-            if self.dpi is None:
-                raise RuntimeError("No DPI control adapter attached")
-            await self.dpi(direction)
+            action = Action('dpi', target=control.removeprefix('wheel_'))
+            self.pressed[control] = Press(action, self.owner(control, shifted=shifted), False)
+            await self.change_dpi(action.target)
             return True
         action = self.resolve(control, shifted)
-        owner_kind = ('macro' if (action.kind in {'macro', 'turbo'}
-                                  or action.kind == 'scroll' and action.playback != 'once')
-                      else 'press')
-        owner = self.owner(control, shifted=shifted, kind=owner_kind)
-        native_pointer = {'left_click': 'BTN_LEFT', 'right_click': 'BTN_RIGHT', 'wheel_click': 'BTN_MIDDLE'}
-        preserve_pointer = (self.profile.resolve(self.model, control, shifted).kind == 'passthrough'
-                            and action.kind == 'keys' and action.keys == (native_pointer.get(control),))
-        self.pressed[control] = Press(action, owner, preserve_pointer)
+        # A button without a HyperShift action of its own plays the same macro on both layers.
+        shifted = shifted and resolve_action(self.profile, self.model, control, False, self.stored) != action
+        repeats = action.kind in {'macro', 'turbo'} or action.kind == 'scroll' and action.playback != 'once'
+        owner = self.owner(control, shifted=shifted, kind='macro' if repeats else 'press')
+        self.pressed[control] = Press(action, owner, self.keeps_pointer(control, action, shifted))
         if self.on_held_activity is not None:
             self.on_held_activity()
-        if action.kind == "keys":
-            for key in action.keys:
-                self.ledger.down(owner, key_code(key))
-        elif action.kind == "scroll":
-            if action.playback == "once":
-                self.ledger.output.relative(ecodes.ecodes[action.axis], action.value)
-            elif action.playback == "toggle" and self.macros.running(owner):
-                await self.macros.cancel(owner)
-            else:
-                await self.macros.start(owner, action)
-        elif action.kind == "dpi":
-            if action.target == "clutch":
-                self.clutch_holders.pop(control, None)
-                self.clutch_holders[control] = action.value
-            elif action.target == "on_the_fly":
-                self.otf_holders.add(control)
-            else:
-                if self.dpi is None:
-                    raise RuntimeError("No DPI control adapter attached")
-                await self.dpi(action.target)
-        elif action.kind == 'device':
-            if self.device_action is None:
-                raise RuntimeError('No native device action adapter attached')
-            await self.device_action(action.target)
-        elif action.kind in {"macro", "turbo"}:
-            if action.playback == "toggle" and self.macros.running(owner):
-                await self.macros.cancel(owner)
-            else:
-                await self.macros.start(owner, action)
-        elif action.kind == "hypershift":
-            if action.playback == "toggle":
-                self.shift_latched = not self.shift_latched
-                if self.on_shift_toggled is not None:
-                    self.on_shift_toggled(self.shift_latched)
-            else:
-                self.shift_holders.add(control)
-                if len(self.shift_holders) == 1 and self.on_hold_changed:
-                    self.on_hold_changed()
-        elif action.kind == "profile":
-            if self.select_profile is None:
-                raise RuntimeError("No profile-switch adapter attached")
-            await self.select_profile(action.target)
-        elif action.kind == "launch":
-            if self.launch is None:
-                raise RuntimeError("No program-launch adapter attached")
-            await self.launch(action)
+        play = PLAY.get(action.kind)
+        if play is not None:
+            await play(self, control, action, owner)
         return action.kind != "passthrough"
+
+    def keeps_pointer(self, control: str, action: Action, shifted: bool) -> bool:
+        """A click the profile leaves alone survives a profile change, so a drag is not dropped."""
+        native = {'left_click': 'BTN_LEFT', 'right_click': 'BTN_RIGHT', 'wheel_click': 'BTN_MIDDLE'}
+        return (self.profile.resolve(self.model, control, shifted).kind == 'passthrough'
+                and action.kind == 'keys' and action.keys == (native.get(control),))
+
+    async def change_dpi(self, target: str):
+        if self.dpi is None:
+            raise RuntimeError("No DPI control adapter attached")
+        await self.dpi(target)
+
+    # ---- What a press does, one method per action kind (see PLAY below) ----
+
+    async def play_keys(self, control: str, action: Action, owner: str):
+        for key in action.keys:
+            self.ledger.down(owner, key_code(key))
+
+    async def play_macro(self, control: str, action: Action, owner: str):
+        if action.playback == "toggle" and self.macros.running(owner):
+            await self.macros.cancel(owner)
+        else:
+            await self.macros.start(owner, action)
+
+    async def play_scroll(self, control: str, action: Action, owner: str):
+        if action.playback == "once":
+            self.ledger.output.relative(ecodes.ecodes[action.axis], action.value)
+        else:
+            await self.play_macro(control, action, owner)
+
+    async def play_dpi(self, control: str, action: Action, owner: str):
+        if action.target == "clutch":
+            self.clutch_holders.pop(control, None)
+            self.clutch_holders[control] = action.value
+        elif action.target == "on_the_fly":
+            self.otf_holders.add(control)
+        else:
+            await self.change_dpi(action.target)
+
+    async def play_device(self, control: str, action: Action, owner: str):
+        if self.device_action is None:
+            raise RuntimeError('No native device action adapter attached')
+        await self.device_action(action.target)
+
+    async def play_hypershift(self, control: str, action: Action, owner: str):
+        if action.playback == "toggle":
+            self.shift_latched = not self.shift_latched
+            if self.on_shift_toggled is not None:
+                self.on_shift_toggled(self.shift_latched)
+        else:
+            self.shift_holders.add(control)
+            if len(self.shift_holders) == 1 and self.on_hold_changed:
+                self.on_hold_changed()
+
+    async def play_profile(self, control: str, action: Action, owner: str):
+        if self.select_profile is None:
+            raise RuntimeError("No profile-switch adapter attached")
+        await self.select_profile(action.target)
+
+    async def play_launch(self, control: str, action: Action, owner: str):
+        if self.launch is None:
+            raise RuntimeError("No program-launch adapter attached")
+        await self.launch(action)
 
     async def release(self, control: str) -> bool:
         if control in self.disarmed:
@@ -175,6 +193,10 @@ class Engine:
     def block_until_release(self, control: str):
         """Observe an old held input without treating it as a fresh press."""
         self.disarmed.add(control)
+
+    def forget_held(self, controls):
+        """The mouse no longer reports these held, so no release will come: the next press is a new one."""
+        self.disarmed.difference_update(controls)
 
     async def cancel(self, *, preserve_pointer=True):
         """Cancel generated actions; a held trigger must be released before reuse.
@@ -210,12 +232,14 @@ class Engine:
                 self.on_hold_changed()
         self.clutch_holders.clear()
         self.otf_holders.clear()
-        self.shift_latched = False
+        latched, self.shift_latched = self.shift_latched, False
         # Capture already-buffered physical reports using the old generation.
         # There is no await between this boundary and publishing the new one.
         if self.input_boundary is not None:
             self.input_boundary()
         self.generation += 1
+        if latched and self.on_shift_toggled is not None:
+            self.on_shift_toggled(False)
         if failed:
             assert cause is not None
             raise ReleaseFailed(sorted(set(failed)), cause)
@@ -230,3 +254,11 @@ class Engine:
         await self.cancel(preserve_pointer=False)
         self.pressed.clear()
         self.disarmed.clear()
+
+
+# passthrough and disabled play nothing.
+PLAY = {
+    'keys': Engine.play_keys, 'macro': Engine.play_macro, 'turbo': Engine.play_macro,
+    'scroll': Engine.play_scroll, 'dpi': Engine.play_dpi, 'device': Engine.play_device,
+    'hypershift': Engine.play_hypershift, 'profile': Engine.play_profile, 'launch': Engine.play_launch,
+}

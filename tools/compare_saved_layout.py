@@ -1,6 +1,6 @@
 """Read-only check that connected mice still hold their reviewed saved layouts.
 
-Usage: .venv/bin/python tools/compare_saved_layout.py REFERENCE.json [REFERENCE.json ...]
+Usage: PYTHONPATH=src python tools/compare_saved_layout.py REFERENCE.json [REFERENCE.json ...]
 
 Each REFERENCE is a JSON document whose "snapshot" key holds an earlier
 hardware snapshot (for example an evidence/*.local/prepared.json). Every
@@ -17,7 +17,8 @@ import sys
 
 from gillete import wired_backend
 from gillete.devices import discover
-from gillete.hardware import inspect, load_snapshot
+from gillete.hardware import inspect
+from gillete.mouse_snapshot import load_snapshot
 
 
 def main(paths):

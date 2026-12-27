@@ -5,7 +5,7 @@ import pytest
 from gillete.compile_onboard import CONTROL_IDS, compile_profile
 from gillete.model import Action, Layers, MODELS, Profile, Step
 from gillete.native_macro_plan import preview_profile
-from gillete.onboard import Location
+from gillete.bindings import Location
 from gillete.protocol import ProtocolError
 
 

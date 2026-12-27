@@ -1,6 +1,6 @@
 import pytest
 
-from gillete.protocol import Binding, Command, DeviceStatusError, ProtocolError, V2_CONTROLS, checksum, v2_decode_inventory
+from gillete.protocol import Command, DeviceStatusError, ProtocolError, V2_CONTROLS, checksum
 
 
 def reply(command, payload=None, status=2):
@@ -13,26 +13,21 @@ def reply(command, payload=None, status=2):
     return bytes(b)
 
 
+def binding(control, layer=0):
+    """A read of one control's function."""
+    return Command(2, 0x8C, bytes((1, control, layer)) + bytes(7))
+
+
 def test_known_binding_request_bytes():
-    binding = Binding(1, 0x40, 1, bytes.fromhex("0c010100000000"))
-    request = binding.write_command().encode()
+    request = Command(2, 0x0C, bytes((1, 0x40, 1)) + bytes.fromhex("0c010100000000")).encode()
     assert len(request) == 90
     assert request[:18] == bytes.fromhex("001f0000000a020c0140010c010100000000")
     assert request[88] == 0x48
     assert request[89] == 0
 
 
-def test_response_layer_byte_is_not_used_as_request_layer():
-    command = Binding(1, 0x40, 0, bytes(7)).read_command()
-    payload = bytes.fromhex("01400102020004000000")
-    decoded = Binding.response(command.decode(reply(command, payload)), bank=1, control=0x40, layer=0)
-    assert decoded.layer == 0
-    assert decoded.write_command().payload[2] == 0
-    assert decoded.function == payload[3:]
-
-
 def test_reject_corrupt_stale_truncated_and_error_replies():
-    command = Binding(1, 0x40, 0, bytes(7)).read_command()
+    command = binding(0x40)
     frame = reply(command)
     with pytest.raises(ProtocolError):
         command.decode(frame[:-1])
@@ -40,7 +35,7 @@ def test_reject_corrupt_stale_truncated_and_error_replies():
     corrupt[10] ^= 1
     with pytest.raises(ProtocolError):
         command.decode(bytes(corrupt))
-    stale = reply(Binding(1, 0x41, 0, bytes(7)).read_command())
+    stale = reply(binding(0x41))
     assert not command.matches(stale)
     with pytest.raises(ProtocolError):
         command.decode(stale)
@@ -49,14 +44,9 @@ def test_reject_corrupt_stale_truncated_and_error_replies():
     assert error.value.status == 4
 
 
-def test_inventory_includes_scroll_directions_and_rejects_unknown_layout():
-    ids = bytes(V2_CONTROLS.values())
-    assert len(v2_decode_inventory(bytes([21]) + ids)) == 21
-    assert {9, 10} <= set(ids)
-    with pytest.raises(ProtocolError):
-        v2_decode_inventory(bytes([21]) + ids[:-1] + bytes([ids[0]]))
-    with pytest.raises(ProtocolError):
-        Binding(0, 0x40, 0, bytes(7)).write_command()
+def test_the_v2_controls_are_the_ones_its_receiver_lists():
+    assert len(set(V2_CONTROLS.values())) == len(V2_CONTROLS) == 21
+    assert (V2_CONTROLS['wheel_up'], V2_CONTROLS['wheel_down']) == (9, 10)
 
 
 def test_profile_queries_with_zero_declared_size_are_command_specific():

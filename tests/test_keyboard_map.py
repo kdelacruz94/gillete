@@ -1,13 +1,16 @@
 import asyncio
 from copy import deepcopy
+import errno
 import json
 import os
 from pathlib import Path
 
 import pytest
 
+from gillete import keyboard_map
 from gillete.function_keymap import XKB
-from gillete.keyboard_map import KeyboardMap
+from gillete.keyboard_map import KeyboardLost, KeyboardMap
+from gillete.session_errors import retry_reason
 
 
 NAME = 'gillete-virtual-input-test-' + '1' * 32
@@ -86,13 +89,36 @@ def test_changed_map_or_ownership_stops_verification_without_touching_new_user_s
     asyncio.run(check())
 
 
-def test_rejected_or_silently_fallback_setup_never_accepts_rmlvo_strings_as_keymap_proof():
+def test_rejected_or_silently_fallback_setup_never_accepts_rmlvo_strings_as_keymap_proof(monkeypatch):
+    monkeypatch.setattr(keyboard_map, 'SETTLE_SECONDS', .3)
+
     async def check():
         mapping, keyboard, _, commands, config = fixture_map(accept=False)
         with pytest.raises(RuntimeError, match='not retained'): await mapping.install()
         assert keyboard['options'] == '' and keyboard['active_keymap'] == 'German'
         assert config['file'] and not Path(config['file']).exists() and mapping.directory is None
         assert len(commands) == 1
+    asyncio.run(check())
+
+
+def test_a_hyprland_that_hangs_once_the_keymap_is_set_does_not_hold_up_a_disable(monkeypatch):
+    monkeypatch.setattr(keyboard_map, 'SETTLE_SECONDS', .1)
+    assert keyboard_map.SETTLE_SECONDS < 10
+
+    async def check():
+        mapping, _keyboard, _, commands, config = fixture_map()
+        answer, unanswered = mapping.hyprctl, []
+
+        async def hyprctl(*args):
+            if config['file']:
+                unanswered.append(args)
+                await asyncio.sleep(.05)
+                raise RuntimeError('Virtual keyboard setup: Hyprland did not answer in time')
+            return await answer(*args)
+        mapping.hyprctl = hyprctl
+        with pytest.raises(RuntimeError, match='did not answer'):
+            await mapping.install()
+        assert 1 <= len(unanswered) <= 3 and len(commands) == 1 and mapping.directory is None
     asyncio.run(check())
 
 
@@ -116,9 +142,33 @@ def test_inherited_custom_file_is_compiled_and_watched_without_editing_it(tmp_pa
         assert source.read_text() == original and mapping.source_hash
         assert keyboard['active_keymap'].endswith('English (US)')
         source.write_text(original + '\n// a user edit\n')
-        with pytest.raises(RuntimeError, match='Inherited custom keymap changed'): await mapping.verify()
+        with pytest.raises(KeyboardLost, match='custom keymap .* changed'): await mapping.verify()
         await mapping.restore()
         assert source.is_file()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('failure', ['removed', 'edited', 'no room'])
+def test_a_keymap_file_that_is_gone_is_made_again_by_a_new_session(monkeypatch, failure):
+    async def check():
+        mapping, *_ = fixture_map()
+        if failure == 'no room':
+            def full(*_args, **_options):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            monkeypatch.setattr(keyboard_map, 'TemporaryDirectory', full)
+            with pytest.raises(KeyboardLost, match='No space left') as error: await mapping.install()
+        else:
+            await mapping.install()
+            assert mapping.path.is_relative_to(os.environ['XDG_RUNTIME_DIR'])  # Files in /tmp are removed after some days.
+            if failure == 'removed':
+                mapping.path.unlink()
+                mapping.path.parent.rmdir()
+            else:
+                mapping.path.write_text('something else')
+            with pytest.raises(KeyboardLost, match='changed or removed') as error: await mapping.verify()
+        assert retry_reason(error.value, keymap_phase=True, seat_active=True) == 'keymap'
+        await mapping.restore()
+        assert mapping.directory is None and mapping.path is None
     asyncio.run(check())
 
 

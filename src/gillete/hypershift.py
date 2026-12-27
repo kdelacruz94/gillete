@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .model import MODEL_CONTROLS
+from .model import CONTROL_NAMES, MODEL_CONTROLS
 
 
 PULSE_CONTROLS = frozenset({'wheel_up', 'wheel_down'})
@@ -13,11 +13,11 @@ def pulse_playback_issue(control, action):
     if control not in PULSE_CONTROLS or action is None:
         return ''
     if action.kind in ('macro', 'turbo', 'scroll') and action.playback == 'held':
-        return (f'{control.replace("_", " ").title()}: held {action.kind} playback ends with each scroll event. '
+        return (f'{CONTROL_NAMES[control]}: held {action.kind} playback ends with each scroll event. '
                 'Choose Toggle on/off or assign a button that can be held.')
     if action.kind == 'dpi' and action.target in ('clutch', 'on_the_fly'):
         label = 'sensitivity clutch' if action.target == 'clutch' else 'on-the-fly sensitivity'
-        return (f'{control.replace("_", " ").title()}: {label} needs a button that can stay pressed. '
+        return (f'{CONTROL_NAMES[control]}: {label} needs a button that can stay pressed. '
                 'Assign it to a holdable button instead.')
     return ''
 
@@ -57,16 +57,19 @@ class Availability:
     unknown: tuple[str, ...]
     shifted: tuple[str, ...]
     issues: tuple[str, ...]
+    shared: bool = False
 
     @property
     def message(self):
         if self.triggers:
-            labels = [f'{t.control.replace("_", " ").title()} ({"hold" if t.playback == "held" else "toggle"}'
+            labels = [f'{CONTROL_NAMES[t.control]} ({"hold" if t.playback == "held" else "toggle"}'
                       + (', stored at last read)' if t.inherited else ')') for t in self.triggers]
             text = 'HyperShift trigger: ' + ', '.join(labels) + '.'
         elif self.unknown:
             text = ('HyperShift trigger unverified. It may be inherited from mouse memory. '
-                    'Assign a normal-layer HyperShift button, or read the active mouse slot to check.')
+                    'Assign HyperShift to a button on the Standard layer, or read the active mouse slot to check.')
+        elif self.shared:
+            text = 'No HyperShift trigger on this mouse. The trigger on the other mouse switches this layer.'
         elif self.shifted:
             text = 'HyperShift layer is unreachable on this mouse.'
         else:
@@ -74,7 +77,8 @@ class Availability:
         return '\n'.join((text, *self.issues))
 
 
-def availability(profile, model, stored=None):
+def availability(profile, model, stored=None, *, shared=False):
+    """shared: Inter-Device HyperShift is on, so a trigger on the other mouse switches this layer as well."""
     triggers, unknown, issues = [], [], []
     for control in MODEL_CONTROLS[model]:
         action = resolve_action(profile, model, control, stored=stored)
@@ -89,12 +93,12 @@ def availability(profile, model, stored=None):
             unknown.append(control)
         elif action.kind == 'hypershift':
             if control in PULSE_CONTROLS and action.playback == 'held':
-                issues.append(f'{control.replace("_", " ").title()}: held HyperShift ends with each scroll event. '
+                issues.append(f'{CONTROL_NAMES[control]}: held HyperShift ends with each scroll event. '
                               'Choose Toggle on/off or assign a button that can be held.')
             else:
                 triggers.append(Trigger(control, action.playback,
                                         profile.resolve(model, control).kind == 'passthrough'))
     shifted = shifted_controls(profile, model)
-    if shifted and not triggers and not unknown:
-        issues.append('Assign HyperShift to a normal-layer button to use this mouse\'s shifted mappings.')
-    return Availability(tuple(triggers), tuple(unknown), shifted, tuple(issues))
+    if shifted and not triggers and not unknown and not shared:
+        issues.append('Assign HyperShift to a button on the Standard layer to use this mouse\'s shifted mappings.')
+    return Availability(tuple(triggers), tuple(unknown), shifted, tuple(issues), shared)

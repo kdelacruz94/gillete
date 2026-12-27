@@ -1,4 +1,5 @@
-from types import SimpleNamespace
+"""What Status > Connection checks says about a mouse, its permissions and the service."""
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +8,7 @@ from gillete.devices import Device, PRODUCTS
 from gillete.diagnostics import feature_validation, findings, label, transport_identity
 from gillete.profiles import ProfileStore
 from gillete.service import Daemon
+from session_helpers import FakeSession
 
 
 def mouse(product=0xB4, port='/usb/1-2'):
@@ -52,14 +54,14 @@ def test_accessible_wired_reads_do_not_enable_unverified_onboard_writes():
     assert rows['Mouse configuration'].status == 'Accessible'
     assert rows['Software input'].status == 'Accessible'
     features = feature_validation(0xE7)
-    assert [row.status for row in features] == ['Live reads passed', 'Captured on device', 'Complete suite passed', 'Unavailable']
+    assert [row.status for row in features] == ['Live test passed', 'Live reads passed', 'Not offered', 'Not offered']
 
 
 def test_service_status_reports_exact_transport_without_serial_or_window(tmp_path):
     daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
     device = mouse(0xE8)
-    daemon.requested.add(device.model)
-    daemon.sessions[device.model] = SimpleNamespace(device=device, ready=True, engine=None)
+    daemon.supervisor.requested.add(device.model)
+    daemon.supervisor.sessions[device.model] = FakeSession(device, ready=True)
     state = daemon.status()['devices'][device.model]
     assert state['transport'] == transport_identity(device)
     assert state['transport'] == {'product': 0xE8, 'usb_path': '/usb/1-2', 'transport': '2.4 GHz'}
@@ -69,8 +71,8 @@ def test_service_status_reports_exact_transport_without_serial_or_window(tmp_pat
 def test_active_receiver_is_not_reported_as_ownership_of_the_wired_mouse(tmp_path):
     receiver, cable = mouse(0xE8), mouse(0xE7, '/usb/1-3')
     daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
-    daemon.requested.add(receiver.model)
-    daemon.sessions[receiver.model] = SimpleNamespace(device=receiver, ready=True, engine=None)
+    daemon.supervisor.requested.add(receiver.model)
+    daemon.supervisor.sessions[receiver.model] = FakeSession(receiver, ready=True)
     state = daemon.status()
     own = {r.name: r for r in findings(receiver, [receiver, cable], service=state)}
     other = {r.name: r for r in findings(cable, [receiver, cable], service=state)}
@@ -78,6 +80,24 @@ def test_active_receiver_is_not_reported_as_ownership_of_the_wired_mouse(tmp_pat
     assert own['Software session'].status == 'Active' and own['Input ownership'].status == 'Held by Gillete'
     assert other['Software session'].status == 'Other transport' and other['Input ownership'].status == 'Not tested here'
     assert '00e8' in other['Software session'].detail
+
+
+def test_one_connected_mouse_needs_nothing_unplugged():
+    row = checks(mouse())['Transport selection']
+    assert row.status == 'One connected' and 'Disconnect' not in row.detail
+    twice = {r.name: r for r in findings(mouse(), [mouse(), mouse(port='/usb/1-3')])}['Transport selection']
+    assert 'Disconnect the extra receiver/cable or mouse' in twice.detail
+
+
+def test_the_stop_shortcut_is_reported_with_its_keys_or_with_why_it_is_missing(tmp_path):
+    daemon = Daemon(ProfileStore(tmp_path / 'profiles.json'))
+    state = daemon.status()
+    row = checks(mouse(), service=state)['Emergency shortcut']
+    assert row.status == 'Not installed' and f'The service checks {state["emergency_shortcut_configured"]}' in row.detail
+    row = checks(mouse(), service={**state, 'emergency_error': 'Already bound to another command'})['Emergency shortcut']
+    assert (row.status, row.detail) == ('Not installed', 'Already bound to another command')
+    row = checks(mouse(), service={**state, 'emergency_shortcut': 'Ctrl+Alt+Shift+F12'})['Emergency shortcut']
+    assert (row.status, row.detail) == ('Installed', 'Ctrl+Alt+Shift+F12')
 
 
 def test_old_service_status_cannot_prove_ownership_of_a_specific_unit(tmp_path):
@@ -115,35 +135,39 @@ def test_connected_monitor_with_pending_focus_is_not_reported_ready(tmp_path):
     assert checks(device, service=data)['Desktop monitoring'].status == 'Ready'
 
 
-def test_development_validation_remains_distinct_from_implemented_or_pending_work():
-    v2, v3 = ({r.name: r for r in feature_validation(product)} for product in (0xB4, 0xE8))
-    assert v2['Program profiles, macros and turbo'].status == 'Live test pending'
-    assert v3['Program profiles, macros and turbo'].status == 'Live examples passed'
-    for rows in (v2, v3):
-        assert rows['Saved mappings and held HyperShift'].status == 'Partially verified'
-        assert 'replug' in rows['Saved mappings and held HyperShift'].detail
-        assert rows['Per-program hardware DPI'].status == 'Unavailable'
-        assert rows['DPI stages and polling rate'].status == 'Live write test pending'
-    assert v2['Every-control software mapping'].status == 'Live test passed'
-    assert 'All 42 normal' in v2['Every-control software mapping'].detail
-    assert 'macro/turbo' in v2['Program profiles, macros and turbo'].detail
-    assert v3['Every-control software mapping'].status == 'Live test passed'
-    assert 'All 50 normal' in v3['Every-control software mapping'].detail
-    assert 'restoration verified' in v3['Every-control software mapping'].detail
-    assert v2['Native onboard macros and turbo'].status == 'Unavailable'
-    assert 'references do not' in v2['Native onboard macros and turbo'].detail
-    assert v3['Native onboard macros and turbo'].status == 'Partially verified'
-    assert 'firmware1.1' in v3['Native onboard macros and turbo'].detail
-    assert 'once-only keyboard sequences and counted single-key' in v3['Native onboard macros and turbo'].detail
-    assert 'F13–F23' in v3['Native onboard macros and turbo'].detail
-    assert v3['Scalar sensitivity'].status == 'Live examples passed'
-    assert 'receiver replug' in v3['Scalar sensitivity'].detail
-    assert v2['Scalar sensitivity'].status == 'Live write test pending'
-    assert v3['High-speed polling'].status == 'Diagnostic prepared'
-    assert 'measured rates remain unverified' in v3['High-speed polling'].detail
-    assert v2['High-speed polling'].status == 'Unavailable'
-    assert v3['Native storage compaction'].status == 'Unavailable'
-    assert 'omits settings and opaque data' in v3['Native storage compaction'].detail
+def test_feature_validation_agrees_with_the_readme_about_what_each_mouse_can_do():
+    """The tab went stale once: it still called settings untested that were in daily use."""
+    root = Path(__file__).parents[1]
+    table = [[cell.strip() for cell in line.strip('|').split('|')]
+             for line in (root / 'README.md').read_text().splitlines() if line.startswith('| ')]
+    readme = {row[0]: dict(zip((0xB4, 0xE8, 0xE7), row[1:], strict=True)) for row in table if len(row) == 4}
+    rows = {product: {row.name: row for row in feature_validation(product)} for product in (0xB4, 0xE8, 0xE7)}
+    for row, titles in {'Remapping, macros, profiles': ('Remapping',),
+                        'DPI, polling, power, sensor settings': ('DPI and polling rate', 'Changing settings'),
+                        'Saving assignments to the mouse': ('Saved mappings', 'Saving to the mouse'),
+                        'Saving macros to the mouse': ('Macros saved on the mouse', 'Saving to the mouse')}.items():
+        for product, says in readme[row].items():
+            finding = next(rows[product][title] for title in titles if title in rows[product])
+            assert (finding.status == 'Not offered') == says.startswith(('no', 'shown')), (row, hex(product))
+    assert {finding.status for found in rows.values() for finding in found.values()} == {
+        'Live test passed', 'Live reads passed', 'In daily use', 'Partly tried', 'Not offered', 'One slot', 'Read only'}
+
+
+def test_sysfs_discovery_says_which_nodes_a_new_mouse_does_not_have_yet(tmp_path, monkeypatch):
+    usb = tmp_path / 'sys/devices/pci/usb1/1-2'
+    usb.mkdir(parents=True)
+    (usb / 'idVendor').write_text('1532\n')
+    (usb / 'idProduct').write_text('00b4\n')
+    listed = tmp_path / 'sys/bus/usb/devices'
+    listed.mkdir(parents=True)
+    (listed / '1-2').symlink_to(usb)
+    for kinds, missing in (((), ('hidraw', 'input')), (('hidraw/hidraw0',), ('input',)), (('input/event3',), ())):
+        for name in kinds:
+            node = tmp_path / 'sys/class' / name
+            node.mkdir(parents=True)
+            (node / 'device').symlink_to(usb)
+        mouse, = discovery.discover(tmp_path / 'sys', tmp_path / 'dev')
+        assert mouse.missing == missing
 
 
 def test_sysfs_discovery_reports_nearest_hid_driver_without_opening_input(tmp_path, monkeypatch):
@@ -155,6 +179,7 @@ def test_sysfs_discovery_reports_nearest_hid_driver_without_opening_input(tmp_pa
     (usb / 'idVendor').write_text('1532')
     (usb / 'idProduct').write_text('00b4')
     (usb / 'serial').write_text('private-unit-serial')
+    (usb / 'devnum').write_text('7\n')
     (hid.parent / 'bInterfaceNumber').write_text('00')
     (hid / 'driver').symlink_to(sysfs / 'bus/hid/drivers/razermouse')
     (hid.parent / 'driver').symlink_to(sysfs / 'bus/usb/drivers/usbhid')
@@ -167,3 +192,7 @@ def test_sysfs_discovery_reports_nearest_hid_driver_without_opening_input(tmp_pa
     assert len(found) == 1 and len(found[0].interfaces) == 2
     assert {n['driver'] for n in found[0].interfaces} == {'razermouse'}
     assert {n['number'] for n in found[0].interfaces} == {'00'}
+    first = found[0].plugged
+    assert first == discovery.discover(sysfs, dev)[0].plugged
+    (usb / 'devnum').write_text('8\n')  # Out and in again, on the same port.
+    assert first != discovery.discover(sysfs, dev)[0].plugged

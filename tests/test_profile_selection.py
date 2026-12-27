@@ -38,6 +38,48 @@ def test_confirmed_offline_pin_is_per_mouse_persistent_and_preserves_fresh_edits
     assert saved.read().pinned == {MODELS[0]: 'default'} and not path.exists()
 
 
+@pytest.mark.parametrize('choice', ['default', None])
+def test_an_offline_pin_needs_the_file_it_is_saved_in(tmp_path, monkeypatch, choice):
+    async def absent(*args, **kwargs): raise FileNotFoundError()
+    monkeypatch.setattr(selection, 'request', absent)
+    empty = ProfileStore(tmp_path / 'profiles.json')
+    with pytest.raises(ConfigurationError, match='no profiles file'):
+        asyncio.run(selection.select(empty, MODELS[1], choice, path=tmp_path / 'runtime/control.sock'))
+    assert not empty.path.exists()
+
+
+@pytest.mark.parametrize('fails_at, said', [(0, 'Refused'), (1, 'Refused (the other change was saved)')])
+@pytest.mark.parametrize('error', [RuntimeError, TimeoutError])
+def test_what_was_saved_of_two_changes_is_said(tmp_path, monkeypatch, fails_at, said, error):
+    sent = []
+
+    async def request(command, **_options):
+        sent.append(command)
+        if len(sent) > fails_at:
+            raise error('Refused')
+        return {}
+    monkeypatch.setattr(selection, 'request', request)
+    changes = [('polling-profile', MODELS[0], {}), ('sensitivity-profile', MODELS[0], {})]
+    with pytest.raises((RuntimeError, OSError)) as failed:
+        asyncio.run(selection.change_preferences(store(tmp_path), changes, lambda _preferences: pytest.fail('changed here')))
+    assert str(failed.value) == said and len(sent) == fails_at + 1
+
+
+def test_a_service_that_stops_between_two_changes_leaves_both_to_the_file(tmp_path, monkeypatch):
+    sent, changed = [], []
+
+    async def request(command, **_options):
+        sent.append(command)
+        if len(sent) == 2:
+            raise selection.ServiceNotRunning('stopped')
+        return {}
+    monkeypatch.setattr(selection, 'request', request)
+    changes = [('polling-profile', MODELS[0], {}), ('sensitivity-profile', MODELS[0], {})]
+    assert asyncio.run(selection.change_preferences(store(tmp_path), changes, lambda _preferences: changed.append(1),
+                                                    path=tmp_path / 'runtime/control.sock')) is None
+    assert changed == [1]
+
+
 def test_offline_preference_does_not_race_a_starting_or_stopping_daemon(tmp_path, monkeypatch):
     saved = store(tmp_path)
     path = tmp_path / 'runtime/control.sock'
@@ -104,7 +146,7 @@ def test_live_preflight_rejection_preserves_the_saved_pin(tmp_path, monkeypatch)
         saved = store(tmp_path)
         daemon = Daemon(saved)
         def rejected(config): raise ConfigurationError('Selected profile has unresolved stored actions')
-        monkeypatch.setattr(daemon, 'validate_config', rejected)
+        monkeypatch.setattr(daemon.config, 'validate', rejected)
         async def routed(command, **kwargs):
             return await daemon.command({'command': command, 'model': kwargs['model'], 'profile': kwargs['profile'],
                                          'config_path': str(kwargs['config_path'].resolve())})

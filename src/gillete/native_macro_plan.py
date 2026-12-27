@@ -13,21 +13,9 @@ from uuid import NAMESPACE_URL, uuid5
 from .compile_onboard import SoftwareOnly, compile_profile, encode_action
 from .macro_reads import MAX_ID, MAX_IDS
 from .model import MODELS
-from .native_macro import compile_macro, metadata
+from .native_macro import MacroAsset, compile_macro, metadata
 from .native_profile_support import action_issue
 from .protocol import ProtocolError
-
-
-@dataclass(frozen=True)
-class MacroAsset:
-    identifier: int
-    guid: str
-    name: str
-    data: bytes
-    metadata: bytes
-    items: int
-    allocation_bytes: int
-    reused: bool = False
 
 
 @dataclass

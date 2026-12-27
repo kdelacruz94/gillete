@@ -4,9 +4,12 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from copy import deepcopy
 import pytest
 import shiboken6
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 
-from gillete.gui import ActionDialog, MainWindow
+from gillete.gui import MainWindow
+from gillete.gui_action_dialog import ActionDialog
 from gillete.model import Action, Layers, MODEL_CONTROLS, MODELS, Profile, Step
 from gillete.gui_controls import ControlSelector
 from gillete.gui_applications import ApplicationPicker
@@ -21,21 +24,14 @@ from gillete.gui_launch import InstalledApplicationPicker
 from gillete.gui_recording import RecordingDialog
 from gillete.settings import plan
 from types import SimpleNamespace
+from gillete.mouse_snapshot import Snapshot
+from gui_helpers import own_windows, settings_snapshot
 
 
 @pytest.fixture(scope='module')
 def app(app):
-    """The shared application, with the windows this module left behind deleted at its end.
-
-    Windows from earlier modules are left alone: deleting them can crash.
-    """
-    earlier = {shiboken6.getCppPointer(window)[0] for window in app.topLevelWidgets()}
-    yield app
-    app.closeAllWindows()
-    app.processEvents()
-    for window in app.topLevelWidgets():
-        if shiboken6.getCppPointer(window)[0] not in earlier:
-            shiboken6.delete(window)
+    with own_windows(app):
+        yield app
 
 
 def test_wheel_assignment_editor_omits_held_playback_and_saves_toggle_turbo(app):
@@ -84,7 +80,7 @@ def test_action_dialog_opens_for_imported_keys_action_that_carried_argv(app):
 def test_wired_mouse_read_exposes_copy_and_backup_but_keeps_onboard_writes_disabled(app,monkeypatch):
     from gillete import gui_hardware
     from gillete.devices import Device
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     source=snapshot(MODELS[1]);source.product=0xE7;source.metadata['firmware']='01010000'
     device=Device(MODELS[1],'Test wired','USB wired',0xE7,'/test','')
     monkeypatch.setattr(gui_hardware,'discover',lambda:[device])
@@ -103,7 +99,7 @@ def test_wired_mouse_read_exposes_copy_and_backup_but_keeps_onboard_writes_disab
 
 def test_copied_native_count_keeps_its_zero_extra_gap_in_the_editor(app):
     from gillete.stored_actions import from_snapshot
-    from test_stored_native_sequences import combined
+    from macro_helpers import combined
     _,source=combined()
     action=from_snapshot(source)[0]['side_12',True]
     dialog=ActionDialog(action,{})
@@ -122,7 +118,7 @@ def test_copied_native_count_keeps_its_zero_extra_gap_in_the_editor(app):
 def test_mouse_profile_review_keeps_unknowns_until_rows_are_explicitly_disabled(app):
     from gillete.gui_profile_from_mouse import MouseProfileReview
     from gillete.profile_from_mouse import MouseProfileDraft
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     source = snapshot(MODELS[0])
     before = deepcopy(source)
     draft = MouseProfileDraft(source)
@@ -150,9 +146,9 @@ def test_mouse_profile_review_keeps_unknowns_until_rows_are_explicitly_disabled(
 def test_mouse_profile_review_explains_unavailable_device_actions_and_keeps_trigger_layers_consistent(app):
     from gillete.compile_onboard import CONTROL_IDS, encode_action
     from gillete.gui_profile_from_mouse import MouseProfileReview
-    from gillete.onboard import Location
+    from gillete.bindings import Location
     from gillete.profile_from_mouse import MouseProfileDraft
-    from test_guided_service import snapshot
+    from mouse_helpers import snapshot
     source = snapshot(MODELS[1])
     source.assigned = (1, 2)
     where = Location(1, CONTROL_IDS[MODELS[1]]['profile_button'], 0)
@@ -176,11 +172,11 @@ def test_mouse_profile_review_explains_unavailable_device_actions_and_keeps_trig
 
 @pytest.mark.parametrize('outcome', ['accept', 'cancel', 'disk', 'conflict'])
 def test_create_profile_from_mouse_is_local_only_and_preserves_selection_rules_and_originals(app, tmp_path, monkeypatch, outcome):
-    import gillete.gui as gui
+    from gillete import gui_editor_window
     import gillete.gui_hardware as hardware_ui
     from gillete.profiles import Rule
-    from test_guided_service import snapshot
-    monkeypatch.setattr(hardware_ui, 'discover', lambda: [])
+    from mouse_helpers import snapshot
+    monkeypatch.setattr(hardware_ui, 'discover', list)
     store = ProfileStore(tmp_path / 'profiles.json')
     config = store.read()
     config.profiles['game'] = Profile('game', 'Existing game')
@@ -192,19 +188,19 @@ def test_create_profile_from_mouse_is_local_only_and_preserves_selection_rules_a
     window = MainWindow(store)
     source = snapshot(MODELS[1])
     original = deepcopy(source)
-    opened, warnings, commands = [], [], []
-    class Review:
-        def __init__(self, draft, identifier, name, parent):
-            opened.append((draft, identifier, name))
-            self.profile = draft.profile(identifier, name)
+    opened, refusals, commands = [], [], []
+    class Review(gui_editor_window.MouseProfileReview):
         def exec(self):
+            opened.append(self.identifier)
             if outcome == 'conflict':
                 external = store.read()
                 external.profiles['game'].name = 'Renamed elsewhere'
                 store.save(external, expected_revision=external.revision)
-            return gui.QDialog.DialogCode.Rejected if outcome == 'cancel' else gui.QDialog.DialogCode.Accepted
-    monkeypatch.setattr(gui, 'MouseProfileReview', Review)
-    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[-1]))
+            self.reject() if outcome == 'cancel' else self.accept()
+            if not self.result():
+                refusals.append(self.note.text())
+            return self.result()
+    monkeypatch.setattr(gui_editor_window, 'MouseProfileReview', Review)
     monkeypatch.setattr(window.service, 'send', lambda *args, **kwargs: commands.append((args, kwargs)))
     if outcome == 'disk':
         def fail(*args, **kwargs): raise OSError('Disk full')
@@ -219,19 +215,18 @@ def test_create_profile_from_mouse_is_local_only_and_preserves_selection_rules_a
         assert saved.defaults == before.defaults and saved.pinned == before.pinned
         assert saved.rules == before.rules and saved.startup_models == before.startup_models
         if outcome == 'accept':
-            identifier = opened[0][1]
+            identifier = opened[0]
             assert set(saved.profiles) == {'default', 'game', identifier}
             assert set(saved.profiles[identifier].overrides) == {MODELS[1]}
             assert window.current().id == identifier and window.model.currentData() == MODELS[1]
             assert window.scope.currentData() == 'device' and window.tabs.currentIndex() == 0
             assert 'private-test-identity' not in store.path.read_text()
-            assert not warnings
         elif outcome == 'conflict':
-            assert set(saved.profiles) == {'default', 'game'}
-            assert saved.profiles['game'].name == 'Renamed elsewhere' and warnings
+            assert set(saved.profiles) == {'default', 'game', opened[0]}  # Added to what was saved elsewhere.
+            assert saved.profiles['game'].name == 'Renamed elsewhere'
         else:
             assert store.path.read_bytes() == before_bytes
-            assert bool(warnings) == (outcome == 'disk')
+            assert ('Disk full' in refusals) == (outcome == 'disk')  # The dialog stays open and says why.
         window.hardware.invalidate()
         assert not window.hardware.create_profile_button.isEnabled()
     finally:
@@ -242,7 +237,7 @@ def test_create_profile_from_mouse_is_local_only_and_preserves_selection_rules_a
 
 def test_native_macro_review_has_mapping_rows_but_no_save_action_or_writes(app):
     from gillete.gui_native_profile import NativeProfileReview
-    from test_native_profile_probe import prepared_mouse
+    from macro_helpers import prepared_mouse
     from PySide6.QtWidgets import QPushButton
     mouse, prepared = prepared_mouse()
     previous = deepcopy(prepared)
@@ -257,7 +252,7 @@ def test_native_macro_review_has_mapping_rows_but_no_save_action_or_writes(app):
 
 def test_explicit_native_save_preview_checks_firmware_and_preserves_cancelled_plan(app):
     from gillete.gui_native_profile import NativeProfileReview
-    from test_native_profile_support import fixture
+    from macro_helpers import fixture
     mouse, prepared, _ = fixture()
     previous = deepcopy(prepared)
     dialog = NativeProfileReview(prepared, allow_save=True)
@@ -274,18 +269,19 @@ def test_explicit_native_save_preview_checks_firmware_and_preserves_cancelled_pl
 def test_native_save_waits_for_read_worker_then_runs_once(app, tmp_path, monkeypatch):
     from gillete import gui_hardware, gui_native_profile, native_profile_review
     from PySide6.QtTest import QTest
-    from test_native_profile_support import fixture
+    from macro_helpers import fixture
     _, prepared, device = fixture()
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
-    monkeypatch.setattr(gui_hardware.hardware, 'journal_directory', lambda: tmp_path)
+    monkeypatch.setattr(gui_hardware, 'discover', list)
+    monkeypatch.setattr(gui_hardware, 'journal_directory', lambda: tmp_path)
     monkeypatch.setattr(gui_native_profile, 'NativeProfileReview', lambda *args, **kwargs:
-                        SimpleNamespace(exec=lambda: gui_hardware.QDialog.DialogCode.Accepted))
+                        SimpleNamespace(deleteLater=lambda: None, exec=lambda: gui_hardware.QDialog.DialogCode.Accepted))
     calls = []
     monkeypatch.setattr(native_profile_review, 'save_review', lambda *args: calls.append(args) or {})
     panel = gui_hardware.HardwarePanel(lambda: Profile.parse(prepared['profile']))
-    panel.run_job = lambda message, operation, success: operation()
+    panel.run_job = lambda _device, message, operation, success, **_options: operation()
     panel.job = object()
     panel.native_reviewed(device, prepared)
+    panel.bind(MODELS[0])  # The page shows the other mouse now; the reviewed one is written all the same.
     QTest.qWait(20)
     assert not calls and panel.busy
     panel.job = None
@@ -296,27 +292,30 @@ def test_native_save_waits_for_read_worker_then_runs_once(app, tmp_path, monkeyp
 
 
 def test_closing_pending_native_save_panel_cancels_deferred_write(app, tmp_path, monkeypatch):
-    from gillete import gui_hardware, gui_native_profile, native_profile_review
+    from gillete import gui_hardware, gui_native_profile
     from PySide6.QtTest import QTest
-    from test_native_profile_support import fixture
+    from macro_helpers import fixture
     _, prepared, device = fixture()
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
-    monkeypatch.setattr(gui_hardware.hardware, 'journal_directory', lambda: tmp_path)
+    monkeypatch.setattr(gui_hardware, 'discover', list)
+    monkeypatch.setattr(gui_hardware, 'journal_directory', lambda: tmp_path)
     monkeypatch.setattr(gui_native_profile, 'NativeProfileReview', lambda *args, **kwargs:
-                        SimpleNamespace(exec=lambda: gui_hardware.QDialog.DialogCode.Accepted))
-    monkeypatch.setattr(native_profile_review, 'save_review', lambda *args:
-                        (_ for _ in ()).throw(AssertionError('Deferred write ran after close')))
+                        SimpleNamespace(deleteLater=lambda: None, exec=lambda: gui_hardware.QDialog.DialogCode.Accepted))
+    started = []
     panel = gui_hardware.HardwarePanel(lambda: Profile.parse(prepared['profile']))
+    panel.run_job = lambda *args, **_options: started.append(args)
     panel.job = object()
     panel.native_reviewed(device, prepared)
+    assert panel.native_save_pending
+    panel.job = None  # It would be written the next time the panel looks.
     shiboken6.delete(panel)
     QTest.qWait(30)
+    assert started == []
 
 
 def test_native_library_review_requires_explicit_unused_selection_and_undo_acknowledgement(app, tmp_path):
     from PySide6.QtCore import Qt
     from gillete.gui_native_library import NativeLibraryReview
-    from test_native_cleanup import library
+    from macro_helpers import library
     mouse, prepared = library(tmp_path)
     before = len(mouse.writes)
     dialog = NativeLibraryReview(prepared)
@@ -337,12 +336,12 @@ def test_native_library_review_requires_explicit_unused_selection_and_undo_ackno
 def test_native_storage_write_waits_for_reader_and_passes_exact_selection(app, tmp_path, monkeypatch):
     from gillete import gui_hardware, gui_native_library, native_profile_review
     from PySide6.QtTest import QTest
-    from test_native_cleanup import library
+    from macro_helpers import library
     _, prepared = library(tmp_path)
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
-    monkeypatch.setattr(gui_hardware.hardware, 'journal_directory', lambda: tmp_path)
+    monkeypatch.setattr(gui_hardware, 'discover', list)
+    monkeypatch.setattr(gui_hardware, 'journal_directory', lambda: tmp_path)
     monkeypatch.setattr(gui_native_library, 'NativeLibraryReview', lambda *args:
-        SimpleNamespace(exec=lambda: gui_hardware.QDialog.DialogCode.Accepted, selected=lambda: [2],
+        SimpleNamespace(deleteLater=lambda: None, exec=lambda: gui_hardware.QDialog.DialogCode.Accepted, selected=lambda: [2],
                         acknowledge=SimpleNamespace(isChecked=lambda: True)))
     class Progress:
         def __init__(self, *args): self.canceled = SimpleNamespace(connect=lambda callback: None)
@@ -354,10 +353,11 @@ def test_native_storage_write_waits_for_reader_and_passes_exact_selection(app, t
     calls = []
     monkeypatch.setattr(native_profile_review, 'cleanup_review', lambda *args, **kwargs: calls.append((args, kwargs)) or {})
     panel = gui_hardware.HardwarePanel(lambda: Profile('test', 'Test'))
-    panel.run_job = lambda message, operation, success, **kwargs: operation(lambda value: None)
+    panel.run_job = lambda _device, message, operation, success, **kwargs: operation(lambda value: None)
     device = SimpleNamespace(model=MODELS[1], product_id=0xE8)
     panel.job = object()
     panel.library_reviewed(device, prepared)
+    panel.bind(MODELS[0])  # The page shows the other mouse now.
     QTest.qWait(20)
     assert not calls and panel.busy
     panel.job = None
@@ -371,7 +371,7 @@ def test_native_storage_write_waits_for_reader_and_passes_exact_selection(app, t
 def test_native_storage_acknowledgement_is_reset_when_selection_changes(app, tmp_path):
     from PySide6.QtCore import Qt
     from gillete.gui_native_library import NativeLibraryReview
-    from test_native_cleanup import library
+    from macro_helpers import library
     _, prepared = library(tmp_path, both=True)
     dialog = NativeLibraryReview(prepared)
     for identifier in (1, 2):
@@ -385,11 +385,11 @@ def test_native_storage_acknowledgement_is_reset_when_selection_changes(app, tmp
 
 def test_discarding_native_storage_dialog_never_schedules_deletion(app, tmp_path, monkeypatch):
     from gillete import gui_hardware, gui_native_library, native_profile_review
-    from test_native_cleanup import library
+    from macro_helpers import library
     _, prepared = library(tmp_path)
-    monkeypatch.setattr(gui_hardware, 'discover', lambda: [])
+    monkeypatch.setattr(gui_hardware, 'discover', list)
     monkeypatch.setattr(gui_native_library, 'NativeLibraryReview', lambda *args:
-        SimpleNamespace(exec=lambda: gui_hardware.QDialog.DialogCode.Rejected))
+        SimpleNamespace(deleteLater=lambda: None, exec=lambda: gui_hardware.QDialog.DialogCode.Rejected))
     monkeypatch.setattr(native_profile_review, 'cleanup_review', lambda *args, **kwargs:
         (_ for _ in ()).throw(AssertionError('Deletion ran after Cancel')))
     panel = gui_hardware.HardwarePanel(lambda: Profile('test', 'Test'))
@@ -399,10 +399,10 @@ def test_discarding_native_storage_dialog_never_schedules_deletion(app, tmp_path
 
 
 def test_native_sequence_pad_records_desktop_modifiers_and_only_after_ready(app, tmp_path):
-    from gillete.native_sequence_pad import Pad
+    from gillete.lab.native_sequence_pad import Pad
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent
-    from gillete.hardware import read_journal
+    from gillete.durable import read_journal
     output, ready = tmp_path / 'desktop.json', tmp_path / 'ready.json'
     pad = Pad(output, ready)
     pad.isActiveWindow = lambda: True
@@ -420,34 +420,30 @@ def test_native_sequence_pad_records_desktop_modifiers_and_only_after_ready(app,
     shiboken6.delete(pad)
 
 
-def test_failed_save_restores_ui_and_does_not_query_hardware(app, tmp_path, monkeypatch):
+def test_failed_save_changes_nothing_in_the_window_and_does_not_query_hardware(app, tmp_path, monkeypatch):
     from gillete import hardware
     monkeypatch.setattr(hardware, 'transport', lambda _: (_ for _ in ()).throw(AssertionError('Implicit hardware access')))
-    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: None)
+    warned = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warned.append(args[2]))
+    offered, answers = [], [('Unsaved rename', True), ('', False)]
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, text: offered.append(text) or answers.pop(0))
     store = ProfileStore(tmp_path / 'profiles.json')
     window = MainWindow(store)
     original = deepcopy(window.config.json())
-    window.config.pinned[MODELS[0]] = 'default'
-    window.config.profiles['default'].name = 'Unsaved rename'
     def fail(*args, **kwargs): raise OSError('Disk full')
     monkeypatch.setattr(store, 'save', fail)
-    assert window.save_config() is False
+    window.rename()
+    assert warned == ['Disk full'] and offered == ['Default', 'Unsaved rename']  # The name is not typed twice.
     assert window.config.json() == original
     assert window.profile.currentText() == 'Default'
     window.close()
     shiboken6.delete(window)
 
 
-def settings_snapshot():
-    return SimpleNamespace(product=0xB4, settings={
-        'dpi': '01070807080000', 'polling': '01',
-        'stages': '0101050104b004b000000203e803e800000304b004b000000406400640000005070807080000'})
-
-
 @pytest.mark.parametrize('model', MODELS)
 def test_validation_pad_starts_countdown_only_for_matching_ready_signal(app, tmp_path, model):
-    from gillete.validation_pad import Pad
-    from gillete.onboard import durable_json
+    from gillete.lab.validation_pad import Pad
+    from gillete.durable import durable_json
     ready = tmp_path / 'ready.json'
     pad = Pad(tmp_path / 'input.json', model=model, title='unique test', seconds=30, ready=ready)
     try:
@@ -468,8 +464,8 @@ def test_validation_pad_starts_countdown_only_for_matching_ready_signal(app, tmp
 
 
 def test_validation_pad_rejects_another_tests_readiness(app, tmp_path):
-    from gillete.validation_pad import Pad
-    from gillete.onboard import durable_json
+    from gillete.lab.validation_pad import Pad
+    from gillete.durable import durable_json
     ready = tmp_path / 'ready.json'
     pad = Pad(tmp_path / 'input.json', model=MODELS[0], title='test one', seconds=30, ready=ready)
     try:
@@ -513,7 +509,6 @@ def test_settings_dialog_shrinking_stages_keeps_selection_valid_and_allows_split
     dialog.current[0].setValue(1350)
     assert dialog.collect().dpi == (1350, 1000)
     assert dialog.current[0].maximum() == 30000
-    dialog.reject()
     assert dialog.draft is None
     shiboken6.delete(dialog)
 
@@ -588,6 +583,7 @@ def test_live_profile_selection_waits_for_the_service_and_close_hides_to_tray(ap
 
 def test_missing_cached_service_status_still_routes_pin_through_worker(app, tmp_path, monkeypatch):
     store = ProfileStore(tmp_path / 'profiles.json')
+    store.save(store.read(), expected_revision=0)
     window = MainWindow(store)
     window.service.timer.stop()
     window.service.last = None
@@ -596,7 +592,7 @@ def test_missing_cached_service_status_still_routes_pin_through_worker(app, tmp_
     window.select_pin(MODELS[1], 'default')
     window.select_pin(MODELS[1], None)
     assert calls == [(('pin', MODELS[1]), {'profile': 'default'}), (('pin', MODELS[1]), {'profile': None})]
-    assert not store.path.exists()
+    assert not store.read().pinned
     shiboken6.delete(window)
 
 
@@ -630,8 +626,8 @@ def test_shared_editor_uses_shared_value_and_keeps_mouse_overrides(app, tmp_path
     seen = []
     def edit(dialog):
         seen.append((dialog.action, dialog.windowTitle(), [label.text() for label in dialog.findChildren(QLabel)]))
-        dialog.action = c
-        return dialog.DialogCode.Accepted
+        dialog.finish(c)
+        return dialog.result()
     from PySide6.QtWidgets import QLabel
     monkeypatch.setattr(ActionDialog, 'exec', edit)
     asked = []
@@ -659,8 +655,8 @@ def hidden_shared_edit(app, tmp_path, monkeypatch, choice):
                       {MODELS[0]: Layers(normal={'side_1': b})})
     window, store = profile_editor(tmp_path, profile)
     def edit(dialog):
-        dialog.action = c
-        return dialog.DialogCode.Accepted
+        dialog.finish(c)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', edit)
     window.choose_hidden_shared_scope = lambda *args: choice
     try:
@@ -688,8 +684,8 @@ def test_shared_edit_without_hiding_override_does_not_ask(app, tmp_path, monkeyp
     a, c = Action('keys', keys=('KEY_A',)), Action('keys', keys=('KEY_C',))
     window, store = profile_editor(tmp_path, Profile('default', 'Default', Layers(normal={'side_1': a})))
     def edit(dialog):
-        dialog.action = c
-        return dialog.DialogCode.Accepted
+        dialog.finish(c)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', edit)
     window.choose_hidden_shared_scope = lambda *args: pytest.fail('asked without a hiding override')
     try:
@@ -711,7 +707,7 @@ def test_hidden_shared_prompt_names_the_mice_it_would_reach(app, tmp_path, monke
     try:
         assert window.choose_hidden_shared_scope(MODELS[0], 'dpi_down', False, [MODELS[1]]) == 'device'
         text, info, buttons = seen[0]
-        assert 'Dpi Down' in text and 'won’t reach it' in text
+        assert 'DPI down' in text and 'won’t reach it' in text
         assert 'Naga V3 Pro' in info
         assert 'Save as shared anyway' in buttons
         seen.clear()
@@ -729,8 +725,8 @@ def test_override_editor_creates_and_removes_only_selected_layer_with_roundtrip(
     seen = []
     def edit(dialog):
         seen.append(dialog.action)
-        dialog.action = c
-        return dialog.DialogCode.Accepted
+        dialog.finish(c)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', edit)
     try:
         window.scope.setCurrentIndex(1)
@@ -817,8 +813,8 @@ def test_shared_shift_edit_is_available_behind_a_mouse_specific_trigger(app, tmp
     window, store = profile_editor(tmp_path, profile)
     def edit(dialog):
         assert dialog.action == a
-        dialog.action = b
-        return dialog.DialogCode.Accepted
+        dialog.finish(b)
+        return dialog.result()
     monkeypatch.setattr(ActionDialog, 'exec', edit)
     # An override there would not reach this mouse either: the trigger stays active.
     window.choose_hidden_shared_scope = lambda *args: pytest.fail('asked behind a HyperShift trigger')
@@ -884,7 +880,7 @@ def detached_spawns(monkeypatch):
 
 
 def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file(app, tmp_path, monkeypatch):
-    from gillete.gui_service import ServicePanel
+    from gillete.gui_service import ServicePanel, start_service_process
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     spawned = detached_spawns(monkeypatch)
     for start_status in (0, 1):
@@ -892,13 +888,13 @@ def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file
         panel = ServicePanel(ProfileStore())
         panel.timer.stop()
         try:
-            panel.spawn_service()
-            assert calls() == [['--user', 'cat', 'gillete.service'], ['--user', 'start', 'gillete.service']]
-            text = panel.info.toPlainText()
             if start_status:
-                assert 'Could not start gillete.service' in text and 'exit status 1' in text and 'failed' in text
+                with pytest.raises(RuntimeError, match='Could not start gillete.service .*exit status 1.*failed'):
+                    start_service_process(panel.store.path)
             else:
-                assert text.startswith('Starting service')
+                panel.service_started(start_service_process(panel.store.path))
+                assert panel.info.toPlainText().startswith('Starting service')
+            assert calls() == [['--user', verb, 'gillete.service'] for verb in ('cat', 'reset-failed', 'start')]
         finally:
             shiboken6.delete(panel)
     assert spawned == []
@@ -906,7 +902,7 @@ def test_service_start_uses_the_installed_user_unit_for_the_default_profile_file
 
 def test_service_start_keeps_the_detached_spawn_for_an_alternate_profile_file_or_no_unit(app, tmp_path, monkeypatch):
     import sys
-    from gillete.gui_service import ServicePanel
+    from gillete.gui_service import ServicePanel, start_service_process
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     calls = fake_systemctl(tmp_path, monkeypatch)
     spawned = detached_spawns(monkeypatch)
@@ -914,7 +910,7 @@ def test_service_start_keeps_the_detached_spawn_for_an_alternate_profile_file_or
     panel = ServicePanel(ProfileStore(alternate))
     panel.timer.stop()
     try:
-        panel.spawn_service()
+        panel.service_started(start_service_process(panel.store.path))
         assert calls() == []
         assert spawned == [(sys.executable, ['-m', 'gillete.cli', '--config', str(alternate), 'daemon'])]
         assert panel.info.toPlainText().startswith('Starting service')
@@ -926,8 +922,40 @@ def test_service_start_keeps_the_detached_spawn_for_an_alternate_profile_file_or
     panel = ServicePanel(default)
     panel.timer.stop()
     try:
-        panel.spawn_service()
+        panel.service_started(start_service_process(panel.store.path))
         assert spawned[-1] == (sys.executable, ['-m', 'gillete.cli', '--config', str(default.path), 'daemon'])
+    finally:
+        shiboken6.delete(panel)
+
+
+@pytest.mark.parametrize('look', ['journalctl --user -u gillete.service -n 50', 'gillete --config /x/profiles.json daemon'])
+def test_a_service_that_was_started_but_never_answers_is_reported_once(app, tmp_path, monkeypatch, look):
+    from gillete import gui_service
+    from gillete.service import Daemon
+    clock = [100.0]
+    monkeypatch.setattr(gui_service, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    store = ProfileStore(tmp_path / 'profiles.json')
+    panel = gui_service.ServicePanel(store)
+    panel.timer.stop()
+    told = []
+    panel.command_failed.connect(lambda command, problem: told.append((command, problem)))
+    try:
+        panel.service_started(gui_service.ServiceStart(look))
+        clock[0] += 2
+        panel.failed('The service is not running', True, absent=True)
+        assert not told and panel.info.toPlainText() == gui_service.STARTING
+        clock[0] += gui_service.START_SECONDS
+        for _ in range(3):
+            panel.failed('The service is not running', True, absent=True)
+        (command, problem), = told
+        assert command == 'ensure-service' and 'does not answer' in problem and f'“{look}”' in problem
+        assert panel.info.toPlainText() == problem and panel.start_button.isEnabled()
+        # One that does answer is not reported when it stops much later.
+        panel.service_started(gui_service.ServiceStart(look))
+        panel.status(Daemon(store).status())
+        clock[0] += 3600
+        panel.failed('The service is not running', True, absent=True)
+        assert len(told) == 1 and 'Lost contact' in panel.info.toPlainText()
     finally:
         shiboken6.delete(panel)
 
@@ -984,7 +1012,7 @@ def test_diagnostics_keeps_selected_transport_across_discovery_order_changes(app
         devices.reverse()
         panel.refresh_devices()
         assert panel.selector.currentData().product_id == 0xE7
-        assert panel.capabilities.item(0, 1).text() == 'Live reads passed'
+        assert panel.capabilities.item(2, 1).text() == 'Not offered'
         def fail(): raise OSError('Discovery failed')
         monkeypatch.setattr(gui_diagnostics, 'discover', fail)
         panel.refresh_devices()
@@ -1050,6 +1078,28 @@ def test_rule_preview_explains_per_mouse_pins_matches_and_no_focused_window(app)
         shiboken6.delete(dialog)
 
 
+def test_the_rule_preview_says_what_a_change_decides_once(app, monkeypatch):
+    from gillete import gui_rule_preview
+    from gillete.profiles import Rule
+    config = Configuration()
+    config.profiles['game'] = Profile('game', 'Game')
+    config.profiles['work'] = Profile('work', 'Work')
+    config.rules = [Rule('game', app_class='wine', title='Raid', executable='/wow'), Rule('work', app_class='wine')]
+    spoken = []
+    monkeypatch.setattr(gui_rule_preview, 'announce', lambda _widget, message: spoken.append(message))
+    dialog = gui_rule_preview.RulePreviewDialog(config)
+    try:
+        dialog.show()
+        dialog.set_windows([Window('0x1', 'wine', 'Raid', '/wow')])
+        dialog.windows.setCurrentIndex(1)  # Fills three boxes. With the first alone it would be Work.
+        assert spoken == ['Naga V2 HyperSpeed: Game (rule 1, priority 0)\nNaga V3 Pro: Game (rule 1, priority 0)']
+        dialog.fields['title'].setText('Raids')
+        dialog.fields['title'].setText('Raids!')  # Decides the same.
+        assert spoken[1:] == ['Naga V2 HyperSpeed: Work (rule 2, priority 0)\nNaga V3 Pro: Work (rule 2, priority 0)']
+    finally:
+        shiboken6.delete(dialog)
+
+
 def test_rule_preview_keeps_manual_input_on_window_load_failure_or_oversized_details(app):
     from gillete.gui_rule_preview import RulePreviewDialog
     dialog = RulePreviewDialog(Configuration())
@@ -1071,9 +1121,9 @@ def test_rule_preview_keeps_manual_input_on_window_load_failure_or_oversized_det
 
 
 def test_startup_preferences_preserve_external_profile_edits_and_do_not_activate(app, tmp_path, monkeypatch):
-    from gillete import service
+    from gillete import control_client
     async def forbidden(*args, **kwargs): raise AssertionError('Preferences must not send service commands')
-    monkeypatch.setattr(service, 'request', forbidden)
+    monkeypatch.setattr(control_client, 'request', forbidden)
     store = ProfileStore(tmp_path / 'profiles.json')
     entry = AutostartEntry(store.path, path=tmp_path / 'autostart/gillete.desktop')
     panel = StartupPanel(store, entry=entry)
@@ -1099,9 +1149,9 @@ def test_startup_preferences_preserve_external_profile_edits_and_do_not_activate
 
 
 def test_emergency_shortcut_preferences_are_local_and_preserve_unrelated_edits(app, tmp_path, monkeypatch):
-    from gillete import service
+    from gillete import control_client
     async def forbidden(*args, **kwargs): raise AssertionError('Saving must not contact the compositor or service')
-    monkeypatch.setattr(service, 'request', forbidden)
+    monkeypatch.setattr(control_client, 'request', forbidden)
     store = ProfileStore(tmp_path / 'profiles.json')
     entry = AutostartEntry(store.path, path=tmp_path / 'autostart/gillete.desktop')
     panel = StartupPanel(store, entry=entry)
@@ -1134,7 +1184,7 @@ def test_software_control_displays_active_and_pending_emergency_shortcuts(app, t
     from gillete.service import Daemon
     store = ProfileStore(tmp_path / 'profiles.json')
     daemon = Daemon(store)
-    daemon.emergency.installed = daemon.coordinator.emergency_ready = True
+    daemon.emergency.shortcut.installed = daemon.coordinator.emergency_ready = True
     daemon.coordinator.config.emergency_shortcut = 'Super+F8'
     panel = ServicePanel(store)
     try:
@@ -1142,6 +1192,9 @@ def test_software_control_displays_active_and_pending_emergency_shortcuts(app, t
         text = panel.info.toPlainText()
         assert 'Active emergency stop: Ctrl+Alt+Pause' in text
         assert 'Saved emergency shortcut: Super+F8' in text and 'restart' in text
+        daemon.coordinator.emergency_ready, daemon.emergency.error = False, 'Hyprland did not answer in time'
+        panel.status(daemon.status())
+        assert 'Emergency stop is not bound: Hyprland did not answer in time' in panel.info.toPlainText()
     finally:
         panel.shutdown_ui()
         shiboken6.delete(panel)
@@ -1173,16 +1226,16 @@ def test_installed_app_picker_filters_and_saves_only_the_selected_target(app, mo
 def test_macro_builder_timing_and_bulk_retime_preserve_shortcut_order(app, monkeypatch):
     from PySide6.QtWidgets import QInputDialog
     dialog = ActionDialog(Action(), {})
-    dialog.sequence_text.setText('Alt+H, O, A')
-    dialog.sequence_hold.setValue(65)
-    dialog.sequence_gap.setValue(175)
-    dialog.build()
-    steps = dialog.read_steps()
+    dialog.macro.typed.setText('Alt+H, O, A')
+    dialog.macro.hold.setValue(65)
+    dialog.macro.gap.setValue(175)
+    dialog.macro.build()
+    steps = dialog.macro.read()
     assert [s.milliseconds for s in steps if s.kind == 'wait'] == [65, 175, 65, 175, 65]
     monkeypatch.setattr(QInputDialog, 'getInt', lambda *_args: (80, True))
-    dialog.retime()
-    assert [s for s in dialog.read_steps() if s.kind != 'wait'] == [s for s in steps if s.kind != 'wait']
-    assert [s.milliseconds for s in dialog.read_steps() if s.kind == 'wait'] == [80] * 5
+    dialog.macro.retime()
+    assert [s for s in dialog.macro.read() if s.kind != 'wait'] == [s for s in steps if s.kind != 'wait']
+    assert [s.milliseconds for s in dialog.macro.read() if s.kind == 'wait'] == [80] * 5
     dialog.save()
     assert dialog.result() == dialog.DialogCode.Accepted
     shiboken6.delete(dialog)
@@ -1252,6 +1305,50 @@ def setup_recording(monkeypatch, sources, *, virtual=()):
     monkeypatch.setattr(recording, 'InputDevice', open_source)
     monkeypatch.setattr(recording.fcntl, 'ioctl', lambda *_args: 0)
     return opened
+
+
+@pytest.mark.parametrize('key', [Qt.Key.Key_Space, Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_A, Qt.Key.Key_Tab,
+                                 Qt.Key.Key_Backtab])
+def test_a_key_that_is_being_recorded_does_nothing_to_the_dialog(app, monkeypatch, key):
+    from evdev import ecodes as E
+    pressed = [recording_event(10, E.EV_KEY, E.KEY_SPACE, 1), recording_event(10.1, E.EV_KEY, E.KEY_SPACE, 0),
+               recording_event(10.2, E.EV_KEY, E.KEY_F12, 1)]
+    source = RecordingSource('keyboard', [])
+    setup_recording(monkeypatch, {'keyboard': source})
+    dialog, closed = RecordingDialog(), []
+    dialog.finished.connect(closed.append)
+    try:
+        dialog.show()
+        dialog.activateWindow()
+        QTest.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert app.focusWidget() is dialog.status and dialog.stop_button.isEnabled()
+        QTest.keyClick(app.focusWidget(), key)
+        assert not closed and dialog.sources and app.focusWidget() is dialog.status
+        source.events = pressed
+        dialog.drain(source)
+        assert closed == [QDialog.DialogCode.Accepted]
+        assert [step.key for step in dialog.action.steps if step.key] == ['KEY_SPACE'] * 2
+    finally:
+        dialog.reject()
+        dialog.deleteLater()
+
+
+def test_the_desktops_close_shortcut_does_not_lose_a_recording(app, monkeypatch):
+    source = RecordingSource('keyboard', [])
+    setup_recording(monkeypatch, {'keyboard': source})
+    dialog, closed = RecordingDialog(), []
+    dialog.finished.connect(closed.append)
+    try:
+        dialog.show()
+        dialog.begin()
+        assert not dialog.close() and dialog.isVisible() and dialog.sources == [source] and not closed
+        assert dialog.status.text() == 'Still recording. Press F12 to finish, or choose Discard.'
+        dialog.failed('The keyboard is gone.')
+        assert dialog.close() and closed == [QDialog.DialogCode.Rejected]
+    finally:
+        dialog.reject()
+        dialog.deleteLater()
 
 
 def test_recording_merges_interfaces_sorts_timestamps_and_excludes_synthetic_and_stop_key(app, monkeypatch):
@@ -1340,7 +1437,7 @@ def test_editor_updates_hypershift_feedback_from_active_snapshot_without_reading
     from gillete import hardware
     from gillete.compile_onboard import CONTROL_IDS
     from gillete.model import Layers
-    from gillete.onboard import Location
+    from gillete.bindings import Location
     monkeypatch.setattr(hardware, 'inspect', lambda *_: (_ for _ in ()).throw(AssertionError('Implicit mouse read')))
     window = MainWindow(ProfileStore(tmp_path / 'profiles.json'))
     window.model.setCurrentIndex(1)
@@ -1352,12 +1449,12 @@ def test_editor_updates_hypershift_feedback_from_active_snapshot_without_reading
     records = {Location(1, c, layer): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
                for c in CONTROL_IDS[MODELS[1]].values() for layer in (0, 1)}
     records[Location(1, 0x39, 0)] = bytes((1, 0x39, 0)) + bytes.fromhex('0c013900000000')
-    snapshot = hardware.Snapshot(0xE8, MODELS[1], 'test', 1, (1,), 1,
+    snapshot = Snapshot(0xE8, MODELS[1], 'test', 1, (1,), 1,
                                  set(CONTROL_IDS[MODELS[1]].values()), records, {})
     window.hardware.loaded(snapshot)
-    assert 'Ring Finger (hold, stored at last read)' in window.shift_status.text()
+    assert 'Ring finger (hold, stored at last read)' in window.shift_status.text()
     row = MODEL_CONTROLS[MODELS[1]].index('ring_finger')
-    assert window.mapping.item(row, 2).text().startswith('Stored HyperShift trigger (hold)\nMouse memory · Normal')
+    assert window.mapping.item(row, 2).text().startswith('Stored HyperShift trigger (hold)\nMouse memory · Standard')
     window.control_selector.select('ring_finger')
     window.control_selector.layer.setCurrentIndex(1)
     assert 'Stored HyperShift trigger' in window.control_selector.assignment.text()
@@ -1365,7 +1462,7 @@ def test_editor_updates_hypershift_feedback_from_active_snapshot_without_reading
     messages = []
     monkeypatch.setattr(QMessageBox, 'information', lambda *args: messages.append(args[2]))
     window.edit_mapping(row, 2)
-    assert 'Normal assignment' in messages[-1]
+    assert 'Standard assignment' in messages[-1]
     assert profile.common.shifted['ring_finger'].keys == ('KEY_X',)
     profile.overrides[MODELS[1]] = Layers(normal={'ring_finger': Action('disabled')})
     window.refresh()
@@ -1373,7 +1470,7 @@ def test_editor_updates_hypershift_feedback_from_active_snapshot_without_reading
     window.hardware.invalidate()
     assert 'unverified' in window.shift_status.text()
     window.model.setCurrentIndex(0)
-    assert 'Ring Finger (hold' not in window.shift_status.text()
+    assert 'Ring finger (hold' not in window.shift_status.text()
     assert profile.common.shifted['ring_finger'].keys == ('KEY_X',)
     shiboken6.delete(window)
 
@@ -1402,6 +1499,24 @@ def test_standalone_editor_keeps_linux_actions_and_shows_normal_inheritance(app)
     shiboken6.delete(dialog)
 
 
+def test_a_standalone_choice_says_what_the_button_does_now(app, monkeypatch):
+    from gillete import gui_standalone
+    spoken = []
+    monkeypatch.setattr(gui_standalone, 'announce', lambda _widget, message: spoken.append(message))
+    profile = Profile('default', 'Default', Layers(normal={'side_1': Action('launch', argv=('/usr/bin/true',))}))
+    dialog = gui_standalone.StandaloneDialog(profile, MODELS[0])
+    try:
+        dialog.table.selectRow(dialog.rows.index(('side_1', False)))
+        assert dialog.status.text().startswith('2 layer assignments still require')  # HyperShift inherits it.
+        dialog.choose(Action())
+        assert dialog.status.text().startswith('Choices use')
+        assert spoken == [f'Side 1, Standard: Stored mouse assignment. {dialog.status.text()}']
+        dialog.choose(None)
+        assert spoken[1].startswith('Side 1, Standard: Follow profile') and 'require a supported' in spoken[1]
+    finally:
+        shiboken6.delete(dialog)
+
+
 def test_standalone_action_editor_blocks_software_only_choices_and_unsupported_chords(app):
     dialog = ActionDialog(Action(), {}, standalone_model=MODELS[0], control='side_12')
     assert all(dialog.kind.findData(kind) < 0 for kind in ('macro', 'launch', 'turbo', 'profile', 'device'))
@@ -1415,7 +1530,7 @@ def test_standalone_action_editor_blocks_software_only_choices_and_unsupported_c
     shiboken6.delete(dialog)
 
 
-def test_standalone_choices_save_locally_and_failed_save_rolls_back_without_hardware(app, tmp_path, monkeypatch):
+def test_standalone_choices_save_locally_and_a_failed_save_keeps_the_dialog_without_hardware(app, tmp_path, monkeypatch):
     from gillete import hardware
     from gillete.gui_standalone import StandaloneDialog
     from gillete.model import sequence
@@ -1429,11 +1544,12 @@ def test_standalone_choices_save_locally_and_failed_save_rolls_back_without_hard
     config.profiles['default'].common.normal['side_12'] = macro
     store.save(config, expected_revision=0)
     window = MainWindow(store)
-    chosen = [Action('keys', keys=('KEY_F24',))]
+    chosen, errors = [Action('keys', keys=('KEY_F24',))], []
     def accept_choices(dialog):
         dialog.table.selectRow(dialog.rows.index(('side_12', False)))
         dialog.choose(chosen[0])
-        dialog.accept()
+        dialog.save()
+        errors.append(dialog.error.text())
         return dialog.result()
     monkeypatch.setattr(StandaloneDialog, 'exec', accept_choices)
     window.edit_standalone()
@@ -1443,6 +1559,7 @@ def test_standalone_choices_save_locally_and_failed_save_rolls_back_without_hard
     chosen[0] = Action('disabled')
     monkeypatch.setattr(store, 'save', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('Disk full')))
     window.edit_standalone()
+    assert errors == ['', 'Disk full']
     assert window.current().json() == saved.json() == store.read().profiles['default'].json()
     shiboken6.delete(window)
 
@@ -1450,9 +1567,9 @@ def test_standalone_choices_save_locally_and_failed_save_rolls_back_without_hard
 def test_onboard_preview_shows_both_actions_and_keep_stored_without_claiming_a_macro_save(app):
     from gillete.compile_onboard import CONTROL_IDS
     from gillete.gui_hardware import SavePreview
-    from gillete.hardware import Snapshot
+    from gillete.mouse_snapshot import Snapshot
     from gillete.model import Layers, sequence
-    from gillete.onboard import Location
+    from gillete.bindings import Location
     records = {Location(1, c, layer): bytes((1, c, 0)) + bytes.fromhex('0202001e000000')
                for c in CONTROL_IDS[MODELS[0]].values() for layer in (0, 1)}
     snapshot = Snapshot(0xB4, MODELS[0], 'test', 1, (1,), 1, set(CONTROL_IDS[MODELS[0]].values()), records, {})
@@ -1541,7 +1658,7 @@ def test_invalid_unsaved_rules_cannot_open_a_misleading_preview(transfer_editor,
 
 @pytest.mark.parametrize('failure',[False,True])
 def test_rule_preview_loads_running_windows_through_a_read_only_worker(transfer_editor,monkeypatch,app,failure):
-    from gillete import gui
+    from gillete import gui_editor_window
     from gillete.gui_rule_preview import RulePreviewDialog
     window,store,warnings = transfer_editor
     before = store.path.read_bytes()
@@ -1550,11 +1667,11 @@ def test_rule_preview_loads_running_windows_through_a_read_only_worker(transfer_
         calls.append(True)
         if failure: raise RuntimeError('Desktop query failed')
         return [Window('0x1','code','Document','/usr/bin/code')]
-    monkeypatch.setattr(gui,'query_windows',windows)
+    monkeypatch.setattr(gui_editor_window, 'query_windows', windows)
     def inspect(dialog):
         dialog.request_windows()
         worker=window.application_job
-        assert worker is not None and worker.wait(2000)
+        assert worker is not None and worker.wait(15000)
         app.processEvents()
         assert dialog.load_button.isEnabled() and window.application_job is None
         if failure:
@@ -1573,16 +1690,16 @@ def test_rule_preview_loads_running_windows_through_a_read_only_worker(transfer_
 def test_closing_rule_preview_during_window_query_keeps_worker_until_it_finishes(transfer_editor,monkeypatch,app,capsys):
     import threading
     from PySide6.QtCore import QCoreApplication,QEvent
-    from gillete import gui
+    from gillete import gui_editor_window
     from gillete.gui_rule_preview import RulePreviewDialog
     window,store,warnings = transfer_editor
     before=store.path.read_bytes()
     release=threading.Event()
     dialogs=[]
     async def windows():
-        release.wait(2)
+        release.wait(15)
         return [Window('0x1','code','Document')]
-    monkeypatch.setattr(gui,'query_windows',windows)
+    monkeypatch.setattr(gui_editor_window, 'query_windows', windows)
     def close_early(dialog):
         dialogs.append(dialog)
         dialog.request_windows()
@@ -1597,7 +1714,7 @@ def test_closing_rule_preview_during_window_query_keeps_worker_until_it_finishes
         assert not shiboken6.isValid(dialogs[0])
     finally:
         release.set()
-        if worker is not None: assert worker.wait(2000)
+        if worker is not None: assert worker.wait(15000)
         app.processEvents()
     assert window.application_job is None and window.application_button.isEnabled()
     assert not warnings and store.path.read_bytes() == before
@@ -1626,9 +1743,10 @@ def test_gui_export_keeps_saved_rules_and_linked_profiles(transfer_editor, tmp_p
     from PySide6.QtWidgets import QFileDialog
     from gillete.profile_transfer import read_bundle
     window, store, warnings = transfer_editor
-    window.config.profiles['linked'] = Profile('linked', 'Linked')
-    window.current().common.shifted['side_2'] = Action('profile', target='linked')
-    assert window.save_config()
+    def link(config):
+        config.profiles['linked'] = Profile('linked', 'Linked')
+        config.profiles['default'].common.shifted['side_2'] = Action('profile', target='linked')
+    window.commit(link)
     window.rules.item(0, 1).setText('not yet saved')
     path = tmp_path / 'export.json'
     monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: (str(path), 'JSON'))
@@ -1636,7 +1754,7 @@ def test_gui_export_keeps_saved_rules_and_linked_profiles(transfer_editor, tmp_p
     bundle = read_bundle(path)
     assert set(bundle.profiles) == {'default', 'linked'}
     assert bundle.rules == tuple(store.read().rules) and bundle.rules[0].app_class == 'code'
-    assert 'saved program rules' in window.status.text() and not warnings
+    assert window.toast.message.text() == 'Exported 2 profiles and 1 window rule.' and not warnings
 
 
 @pytest.mark.parametrize('activate', [False, True])
@@ -1676,7 +1794,7 @@ def test_gui_import_saves_imported_input_actions_disabled_unless_enabled(transfe
     from PySide6.QtWidgets import QFileDialog
     from gillete.gui_profile_transfer import ALLOW_ACTIONS, ImportPreview
     from gillete.profile_transfer import write_export
-    from test_profile_transfer import NINE, risky_document
+    from gui_helpers import NINE, risky_document
     window, store, warnings = transfer_editor
     path = tmp_path / 'risky.json'
     document = risky_document()
@@ -1684,7 +1802,7 @@ def test_gui_import_saves_imported_input_actions_disabled_unless_enabled(transfe
     monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *args: (str(path), 'JSON'))
     def review(dialog):
         assert dialog.allow_actions.text() == ALLOW_ACTIONS and not dialog.allow_actions.isChecked()
-        assert dialog.actions.rowCount() == 9 and 'Check first' in dialog.actions.item(0, 3).text()
+        assert dialog.actions_table.rowCount() == 9 and 'Check first' in dialog.actions_table.item(0, 3).text()
         assert '9 imported button actions will be saved disabled' in dialog.actions_caption.text()
         dialog.allow_actions.setChecked(allow)
         return dialog.DialogCode.Accepted
@@ -1752,21 +1870,26 @@ def test_cancelled_import_and_stale_preview_leave_disk_unchanged(transfer_editor
     assert len(warnings) == 1 and 'changed elsewhere and were reloaded' in warnings[0]
 
 
-def test_classic_save_after_an_outside_save_reloads_once_and_the_next_save_succeeds(app, tmp_path, monkeypatch):
+def test_classic_save_after_an_outside_save_keeps_both_unless_the_same_thing_changed(app, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QInputDialog
     window, store = profile_editor(tmp_path, Profile('default', 'Default'))
     window.service.timer.stop()
     warnings = []
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
-    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: ('Mine', True))
+    answers = [('Mine', True), ('Mine', True), ('', False), ('Mine', True)]  # Refused, it is asked again.
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args, **kwargs: answers.pop(0))
     try:
         changed = store.read()
         changed.profiles['other'] = Profile('other', 'Other')
         store.save(changed, expected_revision=changed.revision)
         window.rename()
+        saved = store.read()
+        assert not warnings and saved.profiles['default'].name == 'Mine' and window.profile.findData('other') >= 0
+        saved.profiles['default'].name = 'Theirs'
+        store.save(saved, expected_revision=saved.revision)
+        window.rename()
         assert len(warnings) == 1 and 'changed elsewhere' in warnings[0]
-        assert window.config == store.read() and window.current().name == 'Default'
-        assert window.profile.findData('other') >= 0
+        assert window.config == store.read() and window.current().name == 'Theirs'
         window.rename()
         saved = store.read()
         assert len(warnings) == 1 and saved.profiles['default'].name == 'Mine' and 'other' in saved.profiles
@@ -1781,7 +1904,7 @@ def wait_for_gui(app, predicate):
     from PySide6.QtTest import QTest
     # A hang guard, not a speed check: it returns as soon as the predicate holds.
     # Shared CI runners can take seconds to schedule a worker thread.
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 15
     while not predicate() and time.monotonic() < deadline:
         app.processEvents()
         QTest.qWait(1)
@@ -1793,7 +1916,8 @@ def persistence_dialog(app, tmp_path, monkeypatch):
     from gillete import gui_persistence as gui, persistence as core
     from gillete.compile_onboard import CONTROL_IDS
     from gillete.devices import Device
-    from gillete.onboard import Location, durable_json
+    from gillete.bindings import Location
+    from gillete.durable import durable_json
     model = MODELS[0]
     device = Device(model, 'Test mouse', '2.4 GHz', 0xB4, '/test', 'test',
                     [{'kind': 'hidraw', 'number': '00', 'path': '/dev/hidraw9'}])
@@ -1859,13 +1983,13 @@ def test_persistence_dialog_waits_for_inflight_read_before_closing(app, persiste
     started, finish = threading.Event(), threading.Event()
     def delayed(device):
         started.set()
-        assert finish.wait(2)
+        assert finish.wait(15)
         return original(device)
     monkeypatch.setattr(core, 'read_state', delayed)
     dialog.show()
     dialog.advance()
     try:
-        assert started.wait(1)
+        assert started.wait(15)
         dialog.close_check(outcome)
         assert dialog.isVisible() and dialog.job is not None and dialog.pending_close == outcome
         assert not dialog.timer.isActive() and not dialog.action.isEnabled()
@@ -1918,12 +2042,12 @@ def test_cancelling_final_persistence_read_does_not_leave_a_completed_outcome(ap
     read = core.read_state
     def delayed(device):
         started.set()
-        assert finish.wait(2)
+        assert finish.wait(15)
         return read(device)
     monkeypatch.setattr(core, 'read_state', delayed)
     dialog.advance()
     try:
-        assert started.wait(1)
+        assert started.wait(15)
         dialog.reject()
         assert dialog.pending_close == 'cancelled'
     finally:
@@ -1989,8 +2113,8 @@ def test_action_editor_explains_native_limits_without_discarding_draft_or_onboar
 
 def test_mapping_and_selector_availability_follow_effective_overrides_and_last_read(transfer_editor):
     from gillete.compile_onboard import CONTROL_IDS
-    from gillete.hardware import Snapshot
-    from gillete.onboard import Location
+    from gillete.mouse_snapshot import Snapshot
+    from gillete.bindings import Location
     window, store, warnings = transfer_editor
     profile = window.current()
     profile.common.normal['side_1'] = Action('device', target='wheel_mode_cycle')

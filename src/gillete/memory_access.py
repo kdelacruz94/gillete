@@ -10,7 +10,7 @@ import asyncio
 
 from .model import MODELS
 from .protocol import ProtocolError
-from .service import request
+from .control_client import request
 
 
 def verify_status(status, model):
@@ -39,7 +39,7 @@ async def check(model, *, path=None):
         status = await asyncio.wait_for(request('status', path=path), 5)
     except (FileNotFoundError, ConnectionRefusedError):
         return  # No live listener; no socket is removed and nothing is started.
-    except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as error:
+    except (TimeoutError, OSError, ValueError, RuntimeError) as error:
         raise ProtocolError('Cannot verify mouse input ownership; stop the background service or retry: ' + str(error)) from error
     verify_status(status, model)
 

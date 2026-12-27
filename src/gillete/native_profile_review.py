@@ -1,19 +1,22 @@
 """Read-only desktop preparation and explicit native profile save/undo."""
 
 from . import hardware
+from . import native_cleanup
 from . import native_profile_transaction as tx
-from .model import MODELS
+from .durable import journal_directory, read_journal
+from .model import MODEL_CONTROLS, MODELS, Profile
 from .memory_access import require_idle
-from .native_macro_probe import MacroHID
-from .onboard import Location
+from .native_profile_support import action_issue
+from .native_profile_undo import undo
+from .native_state import MacroHID
+from .bindings import Location
 from .protocol import ProtocolError
-from .service import socket_path
+from .control_client import socket_path
 from .settings import SPECS
 
 
 def _transport(device):
-    selected = hardware.transport(device)
-    return MacroHID(selected.path, selected.product)
+    return MacroHID.over(hardware.transport(device))
 
 
 def eligible(snapshot):
@@ -41,8 +44,24 @@ def prepare_review(device, snapshot, profile):
     return document
 
 
+def save_issues(prepared):
+    preview = tx.validate(prepared)
+    issues = list(preview.issues)
+    before = prepared['before']
+    if before['product'] != 0xE8 or before['firmware'] != '0101':
+        issues.append('Native macro saving is currently validated for the V3 receiver with firmware 1.1.')
+    profile = Profile.parse(prepared['profile']).for_onboard(MODELS[1])
+    for control in MODEL_CONTROLS[MODELS[1]]:
+        for shifted in (False, True):
+            action = profile.resolve(MODELS[1], control, shifted)
+            location = f'{control} ({"HyperShift" if shifted else "Standard"})'
+            issue = action_issue(action)
+            if issue:
+                issues.append(f'{location}: {issue}; use the Linux service or choose a standalone alternative.')
+    return issues
+
+
 def save_review(device, prepared, path):
-    from .native_profile_support import save_issues
     issues = save_issues(prepared)
     if issues:
         raise ProtocolError('Native macro save blocked: ' + '; '.join(issues))
@@ -59,25 +78,24 @@ def save_review(device, prepared, path):
 
 
 def restore_review(device, path):
-    document = hardware.read_journal(path)
+    document = read_journal(path)
     tx.validate_recovery(document, path)
     if device.product_id != document['before']['product'] or device.model != MODELS[1]:
         raise ProtocolError('Selected device differs from the native macro recovery identity')
     require_idle(device.model, path=socket_path())
     # Recovery remains available even if a later release tightens save gates.
     with _transport(device) as io:
-        try: return tx.undo(io, path, preserve_unrelated=True)
+        try: return undo(io, path, preserve_unrelated=True)
         except (OSError, ValueError) as error:
             raise ProtocolError(f'Native undo failed: {error}. Recovery journal: {path}') from error
 
 
 def prepare_library(device, snapshot):
-    from . import native_cleanup
     if not eligible(snapshot) or device.product_id != snapshot.product or device.model != snapshot.model:
         raise ProtocolError('Managed macro storage requires the V3 receiver and only active slot1')
     require_idle(device.model, path=socket_path())
     with _transport(device) as io:
-        result = native_cleanup.prepare(io, hardware.journal_directory())
+        result = native_cleanup.prepare(io, journal_directory())
     before = result['before']
     if (before['serial'] != snapshot.serial or before['firmware'] != snapshot.metadata.get('firmware')
             or before['controls'] != sorted(snapshot.controls)
@@ -90,13 +108,12 @@ def prepare_library(device, snapshot):
 
 def cleanup_review(device, prepared, selected, path, *, acknowledge_undo=False,
                    stopped=lambda: False, progress=lambda message: None):
-    from . import native_cleanup
     if device.product_id != 0xE8 or device.model != MODELS[1]:
         raise ProtocolError('Selected device differs from managed storage review')
     require_idle(device.model, path=socket_path())
     with _transport(device) as io:
         try:
-            return native_cleanup.apply(io, prepared, selected, path, hardware.journal_directory(),
+            return native_cleanup.apply(io, prepared, selected, path, journal_directory(),
                 acknowledge_undo=acknowledge_undo, stopped=stopped, progress=progress)
         except (OSError, ValueError, InterruptedError) as error:
             receipt = f'Receipt: {path}' if path.exists() else 'No deletion receipt was created.'

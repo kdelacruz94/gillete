@@ -4,23 +4,21 @@ from pathlib import Path
 
 import pytest
 
-from gillete import wired_probe as wired
-from gillete.compile_onboard import CONTROL_IDS
+from gillete import wired_routes as routes
 from gillete.descriptors import report_sizes
 from gillete.devices import Device
 from gillete.hid import CONFIG_INTERFACE
+from gillete.lab import wired_probe as wired
 from gillete.model import MODELS
 from gillete.protocol import Command, DeviceStatusError, DeviceUnavailable, ProtocolError
-
-
-FIXTURE = json.loads((Path(__file__).parent / 'fixtures/naga_v3_descriptors.json').read_text())
+from mouse_helpers import fake_sysfs, WIRED_FIXTURE as FIXTURE, WiredMouse as Mouse
 
 
 def test_public_descriptor_sizes_are_transport_specific_without_claiming_button_correlations():
     products = FIXTURE['products']
     wire, receiver = ({number: report_sizes(bytes.fromhex(raw)) for number, raw in products[product].items()}
                       for product in ('00e7', '00e8'))
-    assert wire == wired.LAYOUTS
+    assert wire == routes.LAYOUTS
     assert wire['00'] == receiver['00'] and wire['02'] == receiver['02'] and wire['03'] == receiver['03']
     assert receiver['01']['input'] == {**wire['01']['input'], '8': 16, '9': 16, '10': 9}
     assert receiver['01']['output'] == {'1': 2} and not wire['01']['output']
@@ -44,36 +42,9 @@ def test_malformed_or_unsupported_descriptors_are_not_interpreted_as_known_layou
     with pytest.raises(ProtocolError): report_sizes(raw)
 
 
-def fake_sysfs(tmp_path):
-    sysfs = tmp_path / 'sys'
-    usb = sysfs / 'devices/usb1/1-2'
-    usb.mkdir(parents=True)
-    (usb / 'idVendor').write_text('1532\n')
-    (usb / 'idProduct').write_text('00e7\n')
-    (usb / 'busnum').write_text('1\n')
-    (usb / 'devnum').write_text('23\n')
-    interfaces = []
-    # USB listing order differs from bInterfaceNumber order on this product.
-    for number in ('00', '02', '01', '03'):
-        interface = usb / f'1-2:1.{int(number)}'
-        hid = interface / f'0003:1532:00E7.000{number}'
-        hid.mkdir(parents=True)
-        (interface / 'bInterfaceNumber').write_text(number)
-        (interface / 'driver').symlink_to(sysfs / 'bus/usb/drivers/usbhid')
-        (hid / 'driver').symlink_to(sysfs / 'bus/hid/drivers/razermouse')
-        (hid / 'report_descriptor').write_bytes(bytes.fromhex(FIXTURE['products']['00e7'][number]))
-        node = f'hidraw{int(number) + 10}'
-        entry = sysfs / 'class/hidraw' / node
-        entry.mkdir(parents=True)
-        (entry / 'device').symlink_to(hid)
-        interfaces.append({'kind': 'hidraw', 'number': number, 'path': f'/dev/{node}'})
-    device = Device(MODELS[1], 'Naga V3 Pro', 'USB wired', 0xE7, str(usb), '', interfaces)
-    return sysfs, device
-
-
 def test_sysfs_capture_uses_usb_ancestor_and_interface_numbers_not_order(tmp_path):
     sysfs, device = fake_sysfs(tmp_path)
-    entries = wired.descriptors(device, sysfs)
+    entries = routes.descriptors(device, sysfs)
     assert list(entries) == ['00', '01', '02', '03']
     assert [entry['bytes'] for entry in entries.values()] == [79, 159, 61, 22]
     assert all(entry['matches_reference_sizes'] and len(entry['sha256']) == 64 for entry in entries.values())
@@ -93,51 +64,11 @@ def test_changed_sysfs_identity_or_interfaces_abort_before_any_query(tmp_path, p
             link.unlink()
             link.symlink_to(tmp_path)
         else: (link / 'report_descriptor').write_bytes(bytes(4097))
-    with pytest.raises(ProtocolError): wired.descriptors(device, sysfs)
-
-
-class Mouse(wired.WiredQueryHID):
-    def __init__(self, *, fail_first=None, mode=bytes(2), drift=False, preflight_error=False, verification_error=False):
-        super().__init__('/dev/hidraw-test')
-        self.fail_first, self.mode, self.drift = fail_first, mode, drift
-        self.preflight_error, self.verification_error = preflight_error, verification_error
-        self.commands, self.mode_queries = [], 0
-        known = set(CONTROL_IDS[MODELS[1]].values())
-        self.controls = sorted(known | set(sorted(set(range(1, 256)) - known)[:8]))
-
-    def __enter__(self): return self
-    def __exit__(self, *_): pass
-
-    def _exchange(self, command):
-        self.commands.append(command)
-        if self.fail_first and len(self.commands) == 1:
-            raise self.fail_first
-        pair, data = (command.category, command.operation), command.payload
-        if pair == (0, 0x81): return bytes.fromhex('01010000')
-        if pair == (0, 0x84):
-            self.mode_queries += 1
-            if self.verification_error and self.mode_queries == 3: raise DeviceUnavailable('Unplugged')
-            return self.mode
-        if pair == (0, 0x85): return b'\1'
-        if pair == (7, 0x80): return bytes((0, 204))
-        if pair == (0, 0x82): return b'wired-test' + bytes(12)
-        if pair == (5, 0x80):
-            if self.preflight_error: raise DeviceStatusError(3)
-            return b'\1'
-        if pair == (5, 0x81): return b'\5\1'
-        if pair == (5, 0x84): return b'\1'
-        if pair == (2, 0x84): return bytes((len(self.controls), *self.controls))[:len(data)]
-        if pair == (2, 0x8C):
-            function = bytes.fromhex('05020000000000')
-            if self.drift and self.mode_queries == 3: function = bytes.fromhex('0202001e000000')
-            return data[:2] + b'\1' + function
-        if pair == (4, 0x85): return bytes.fromhex('01032003200000')
-        if pair == (4, 0x86): return bytes.fromhex('01010101032003200000') + bytes(28)
-        raise AssertionError('Unexpected read or any setter')
+    with pytest.raises(ProtocolError): routes.descriptors(device, sysfs)
 
 
 def document():
-    return {'descriptors': {number: {'node': f'/dev/hidraw{number}', 'matches_reference_sizes': True} for number in wired.LAYOUTS},
+    return {'descriptors': {number: {'node': f'/dev/hidraw{number}', 'matches_reference_sizes': True} for number in routes.LAYOUTS},
             'routes': [], 'read_only_route': None}
 
 
@@ -207,10 +138,10 @@ def test_wired_transport_rejects_mutations_unrelated_getters_and_unverified_pack
 
 def test_public_firmware_reply_requires_four_byte_framing():
     raw = bytes.fromhex(FIXTURE['wired_firmware_reply'])
-    assert wired.BOOTSTRAP['firmware'].decode(raw) == bytes.fromhex('01010000')
+    assert routes.BOOTSTRAP['firmware'].decode(raw) == bytes.fromhex('01010000')
     with pytest.raises(ProtocolError): Command(0, 0x81, bytes(2)).decode(raw)
-    echo = bytearray(wired.BOOTSTRAP['firmware'].encode())
-    with pytest.raises(DeviceStatusError): wired.BOOTSTRAP['firmware'].decode(echo)
+    echo = bytearray(routes.BOOTSTRAP['firmware'].encode())
+    with pytest.raises(DeviceStatusError): routes.BOOTSTRAP['firmware'].decode(echo)
 
 
 def test_descriptor_only_command_never_opens_a_device_and_keeps_a_connected_receiver_distinct(tmp_path, monkeypatch):
@@ -249,7 +180,7 @@ def test_topology_changes_abort_the_whole_probe_without_trying_another_route(whe
         nonlocal checks
         checks += 1
         if checks == {'before-open': 1, 'after-open': 2, 'after-query': 3}[when]:
-            raise wired.RouteIdentityChanged('Device node was reused')
+            raise routes.RouteIdentityChanged('Device node was reused')
     def open_hid(path):
         opened.append(path)
         return mouse
@@ -281,7 +212,7 @@ def test_descriptor_change_during_full_inspection_rejects_the_route_result(tmp_p
                     link.unlink()
                     link.symlink_to(new)
             return reply
-    monkeypatch.setattr(wired, 'WiredQueryHID', lambda _: Replacement())
+    monkeypatch.setattr(routes, 'WiredQueryHID', lambda _: Replacement())
     result = wired.run(tmp_path / 'changed.json', query=True, sysfs=sysfs)
     assert result['status'] == 'identity-changed' and result['read_only_route'] is None
     assert len(result['routes']) == 1

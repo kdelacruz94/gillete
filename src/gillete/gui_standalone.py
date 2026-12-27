@@ -1,41 +1,45 @@
 """Explicit per-mouse alternatives for use without the Linux service."""
 
+from collections.abc import Callable
 from copy import deepcopy
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView, QLabel,
-                              QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+                              QMessageBox, QPushButton, QTableWidgetItem)
 
-from .gui_review import review_table, size_dialog, wrapping_caption
+from .gui_review import review_table, review_page, wrapping_caption
 from .compile_onboard import SoftwareOnly, encode_action
 from .hypershift import PULSE_CONTROLS
-from .model import Action, Layers, MODEL_CONTROLS, STANDALONE_KINDS
+from .mapping_view import LAYER_NAMES, MODEL_NAMES
+from .model import Action, CONTROL_NAMES, Layers, MODEL_CONTROLS, STANDALONE_KINDS
 from .shortcuts import describe
+from .gui_widgets import announce, may_discard, Problem, run_dialog, Table
 
 
 class StandaloneDialog(QDialog):
     def __init__(self, profile, model, parent=None):
         super().__init__(parent)
         self.profile, self.model = deepcopy(profile), model
+        self.commit: Callable[[], object] | None = None  # Saves the choices. The dialog stays open while it raises ValueError.
         self.layers = self.profile.standalone.setdefault(model, Layers())
+        self.shown = deepcopy(self.layers)  # As saved.
         self.rows = [(control, shifted) for control in MODEL_CONTROLS[model] for shifted in (False, True)]
-        self.setWindowTitle('Standalone mappings — ' + model.replace('_', ' ').title())
-        size_dialog(self, 1000, 650)
-        layout = QVBoxLayout(self)
+        self.setWindowTitle('Standalone mappings — ' + MODEL_NAMES[model])
+        layout, footer = review_page(self, 'Standalone mappings', 1000, 650)
         explanation = QLabel(f'{profile.name} · Choose what works without the Linux service. These choices save locally. '
                              'Use Preview Save to Mouse to review and write them.\n'
                              'HyperShift inherits Standard unless assigned. Keep stored leaves that layer unchanged.')
         explanation.setTextFormat(Qt.TextFormat.PlainText)
         wrapping_caption(explanation)
         layout.addWidget(explanation)
-        self.table = QTableWidget(len(self.rows), 5)
+        self.table = Table(len(self.rows), 5)
         review_table(self.table, 'Standalone choices')
         self.table.setHorizontalHeaderLabels(['Control', 'Layer', 'Linux service action', 'Standalone action', 'Choice'])
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(Table.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(Table.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(Table.SelectionMode.SingleSelection)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.cellDoubleClicked.connect(lambda *_: self.edit())
+        self.table.cellActivated.connect(lambda *_: self.edit())
         layout.addWidget(self.table)
         actions = QHBoxLayout()
         for label, callback in (('Edit alternative…', self.edit), ('Keep stored', lambda: self.choose(Action())),
@@ -47,14 +51,36 @@ class StandaloneDialog(QDialog):
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.status)
+        footer.addWidget(self.status)
+        self.error = Problem()
+        footer.addWidget(self.error)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         buttons.addButton('Save choices locally', QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer.addWidget(buttons)
         self.refresh()
         self.table.selectRow(0)
+
+    def apply_to(self, profile):
+        """Give a profile the choices made here."""
+        if self.layers.normal or self.layers.shifted:
+            profile.standalone[self.model] = deepcopy(self.layers)
+        else:
+            profile.standalone.pop(self.model, None)
+
+    def reject(self):
+        if self.layers == self.shown or may_discard(self, 'Standalone choices were changed'):
+            super().reject()
+
+    def save(self):
+        try:
+            if self.commit is not None:
+                self.commit()
+        except ValueError as error:
+            self.error.show_message(str(error))
+        else:
+            self.accept()
 
     def refresh(self):
         effective = self.profile.for_onboard(self.model)
@@ -73,7 +99,7 @@ class StandaloneDialog(QDialog):
                 description += ' — needs an alternative'
                 blocked += 1
             choice = describe(target[control]) if control in target else 'Follow profile / inherit normal'
-            for column, text in enumerate((control.replace('_', ' ').title(), 'HyperShift' if shifted else 'Normal',
+            for column, text in enumerate((CONTROL_NAMES[control], LAYER_NAMES[shifted],
                                           describe(software), description, choice)):
                 self.table.setItem(row, column, QTableWidgetItem(text))
         self.status.setText(f'{blocked} layer assignments still require a supported standalone alternative.' if blocked else
@@ -86,7 +112,7 @@ class StandaloneDialog(QDialog):
     def trigger_locked(self, control, shifted):
         if shifted and self.profile.for_onboard(self.model).resolve(self.model, control).kind == 'hypershift':
             QMessageBox.information(self, 'HyperShift activation button',
-                                    'Edit the Normal standalone assignment to change this trigger. '
+                                    'Edit the Standard standalone assignment to change this trigger. '
                                     'It stays available on both layers.')
             return True
         return False
@@ -104,6 +130,9 @@ class StandaloneDialog(QDialog):
         else:
             target[control] = action
         self.refresh()
+        choice = self.table.item(self.table.currentRow(), 4)
+        if choice is not None:
+            announce(self.status, f'{CONTROL_NAMES[control]}, {LAYER_NAMES[shifted]}: {choice.text()}. {self.status.text()}')
 
     def edit(self):
         selected = self.selected()
@@ -112,7 +141,7 @@ class StandaloneDialog(QDialog):
         control, shifted = selected
         if self.trigger_locked(control, shifted):
             return
-        from .gui import ActionDialog
+        from .gui_action_dialog import ActionDialog
         action = self.profile.for_onboard(self.model).resolve(self.model, control, shifted)
         if (action.kind not in STANDALONE_KINDS
                 or action.kind == 'hypershift' and action.playback != 'held'
@@ -120,6 +149,6 @@ class StandaloneDialog(QDialog):
                 or action.kind == 'dpi' and action.target not in {'up', 'down'}):
             action = Action()
         dialog = ActionDialog(action, {}, self, standalone_model=self.model, control=control)
-        dialog.setWindowTitle('Standalone alternative — ' + control.replace('_', ' ').title())
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        dialog.setWindowTitle('Standalone alternative — ' + CONTROL_NAMES[control])
+        if run_dialog(dialog):
             self.choose(dialog.action)

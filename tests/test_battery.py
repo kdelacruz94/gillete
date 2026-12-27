@@ -7,12 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from gillete import battery, cli, device_session, service
+from gillete import battery, cli, control_client, device_session, service
 from gillete.model import MODELS
 from gillete.protocol import Command, DeviceStatusError, ProtocolError
-from gillete.wired_probe import validate_query
-from test_service import fake_mouse, keys_store, until, until_ready
-from test_wake_and_dpi import MOTION, cache_session, CachedMouse, finish, two_inputs
+from gillete.wired_routes import validate_query
+from service_helpers import cache_session, CachedMouse, fake_mouse, finish, keys_store, MOTION, two_inputs, until, until_ready
 
 V2, V3 = MODELS
 
@@ -41,14 +40,42 @@ def test_wired_battery_query_accepts_only_the_read_shape():
 
 
 def test_reconnect_does_not_reuse_a_level_from_the_binding_cache(monkeypatch):
-    cache = {}
-    session, _ = cache_session(monkeypatch, CachedMouse(), cache)
-    snapshot = SimpleNamespace(serial='test', bank=1, active=1, assigned=(1,), metadata={'battery': '007d'})
-    monkeypatch.setattr(device_session, 'inspect', lambda _: snapshot)
-    assert session.inspect_mouse() is snapshot and session.battery.percent == 49
-    other, full = cache_session(monkeypatch, CachedMouse(), cache)
-    assert other.inspect_mouse() is snapshot and not full
-    assert other.battery.status(time.monotonic()) is None
+    async def check():
+        cache = {}
+        monkeypatch.setattr(device_session, 'recover_leases', lambda *_: None)
+        session, _ = cache_session(monkeypatch, CachedMouse(), cache)
+        snapshot = SimpleNamespace(serial='test', bank=1, active=1, assigned=(1,), metadata={'battery': '007d'},
+                                   settings={}, unread='')
+        monkeypatch.setattr(device_session, 'inspect', lambda _: snapshot)
+        await session.read_mouse()
+        assert session.snapshot is snapshot and session.battery.percent == 49
+        other, full = cache_session(monkeypatch, CachedMouse(), cache)
+        await other.read_mouse()
+        assert other.snapshot is snapshot and not full
+        assert other.battery.status(time.monotonic()) is None
+    asyncio.run(check())
+
+
+def test_a_mouse_that_is_low_when_it_connects_is_reported(tmp_path, monkeypatch):
+    """The first reading comes with the inspection, in a worker thread, where no toast could be sent."""
+    async def check():
+        daemon, shown = service.Daemon(keys_store(tmp_path)), []
+        daemon.coordinator.available = True
+        daemon.notifier._sender = lambda summary, body, **_: shown.append((summary, body)) or 1
+        mouse = fake_mouse(monkeypatch, daemon, tmp_path)
+        device_session.inspect(mouse.device).metadata['battery'] = '0026'
+        daemon.session_factory = mouse.factory
+        session = daemon.supervisor.sessions[V2] = daemon.create_session(V2, mouse.device)
+        daemon.supervisor.tasks[V2] = asyncio.create_task(session.run())
+        await until_ready(daemon, session)
+        await until(lambda: shown)
+        session.record_battery(14)
+        await asyncio.gather(*daemon.notifier._tasks)
+        assert shown == [('Naga V2 HyperSpeed battery low', '15% remaining')]
+        session.stop_requested.set()
+        await daemon.supervisor.tasks[V2]
+        mouse.made[0][1].close()
+    asyncio.run(check())
 
 
 def test_periodic_read_needs_new_input_and_a_failed_read_leaves_remapping_running(tmp_path, monkeypatch):
@@ -60,7 +87,7 @@ def test_periodic_read_needs_new_input_and_a_failed_read_leaves_remapping_runnin
         session, unused = mouse.make()
         unused.close()
         writers = two_inputs(monkeypatch, session)
-        daemon.sessions[V2] = session
+        daemon.supervisor.sessions[V2] = session
         snapshot = device_session.inspect(mouse.device)
         snapshot.metadata['battery'] = '009c'
         io = device_session.transport(mouse.device)
@@ -77,7 +104,7 @@ def test_periodic_read_needs_new_input_and_a_failed_read_leaves_remapping_runnin
             return bytes((0, 51))
 
         io.execute = execute
-        daemon.tasks[V2] = asyncio.create_task(session.run())
+        daemon.supervisor.tasks[V2] = asyncio.create_task(session.run())
         try:
             await until_ready(daemon, session)
             for _ in range(10):
@@ -100,6 +127,42 @@ def test_periodic_read_needs_new_input_and_a_failed_read_leaves_remapping_runnin
     asyncio.run(check())
 
 
+@pytest.mark.parametrize('state', ['sleeping', 'waking', 'a command waits', 'a command runs'])
+def test_no_level_is_asked_for_while_the_mouse_sleeps_wakes_or_has_a_command(tmp_path, monkeypatch, state):
+    async def check():
+        daemon = service.Daemon(keys_store(tmp_path))
+        session, unused = fake_mouse(monkeypatch, daemon, tmp_path).make()
+        unused.close()
+        asked = []
+
+        async def ask(call, *_args):
+            asked.append(call)
+            await asyncio.Future()  # Once is enough.
+        session.hardware_call = ask
+        pause = asyncio.sleep
+        monkeypatch.setattr(battery, 'asyncio', SimpleNamespace(sleep=lambda _seconds: pause(0)))
+        mode = SimpleNamespace(sleeping=state == 'sleeping', waking=state == 'waking')
+        session.mode = mode
+        if state == 'a command waits':
+            session.control_queue.put_nowait('dpi')
+        elif state == 'a command runs':
+            await session.io_lock.acquire()
+        used = SimpleNamespace(clear=lambda: None, wait=lambda: pause(0))  # The mouse is in use all the time.
+        watching = asyncio.create_task(battery.watch(session, used))
+        for _ in range(20):
+            await pause(0)
+        assert session.busy and not asked
+        mode.sleeping = mode.waking = False
+        if state == 'a command waits':
+            session.control_queue.get_nowait()
+        elif state == 'a command runs':
+            session.io_lock.release()
+        await until(lambda: asked)
+        assert asked == [battery.read_percent]
+        watching.cancel()
+    asyncio.run(check())
+
+
 def test_expired_and_inactive_readings_are_not_shown_as_fresh():
     level = battery.Battery()
     level.record(0, 20)
@@ -107,6 +170,8 @@ def test_expired_and_inactive_readings_are_not_shown_as_fresh():
     live = battery.view(V2, state)
     assert live.label == '0%' and live.low and 'AA' in live.detail
     assert 'USB-C' in battery.view(V3, state).detail
+    plugged = battery.view(V3, state | {'transport': {'product': 0xE7}})
+    assert plugged.low and plugged.detail == 'Battery 0% · just now · USB connected'
     state['battery'] = level.status(20 + 2 * battery.REFRESH_SECONDS)
     stale = battery.view(V2, state)
     assert stale.label == '~0%' and '2 h ago' in stale.detail and 'replace' not in stale.detail
@@ -132,7 +197,7 @@ def test_widget_command_only_exposes_battery_data(monkeypatch, capsys):
         return {'focus': {'title': 'private'}, 'devices': {
             V2: {'active': True, 'profile': 'private', 'battery': {'percent': 12, 'age_seconds': 45, 'stale': False}},
             V3: {'active': False, 'requested': True, 'error': 'private'}}}
-    monkeypatch.setattr(service, 'request', request)
+    monkeypatch.setattr(control_client, 'request', request)
     assert cli.main(['battery', '--json']) == 0
     raw = capsys.readouterr().out
     levels = json.loads(raw)
