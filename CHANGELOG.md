@@ -1,9 +1,40 @@
 # Changelog
 
 Releases are numbered by the Arch package release: `gillete --version` prints
-`0.1.0-23 (<commit>)` for release 23. Newest first.
+`0.1.0-26 (<commit>)` for release 26. Newest first.
 
-## Unreleased
+## Release 26 (2026-12-26)
+
+Tried with simulated mice only when it was packaged.
+
+### Fixed
+
+- **HyperShift went off while you held its button** when another window got the focus. A button that
+  switches workspaces on that layer worked once per hold. HyperShift stays on now until you let go.
+
+## Release 25 (2026-12-26)
+
+Tried on the real mice before this was packaged, except the restore after a mouse was switched
+off as a part of the running service: only its code was run on the V2.
+
+### Added
+
+- **Separate lift-off and landing distances on the V2**, as Synapse has them: a lift-off distance of
+  2 to 26 and a lower landing distance of 1 to 25. They need Smart Tracking, so choosing them turns it on.
+
+### Fixed
+
+- **Smart Tracking could not be turned off on the V2**, and Gillete showed an error. The mouse confirms
+  the command and stays as it is until you switch it off and on. Gillete says so now, and leaves
+  Smart Tracking off after that. A change that turned it on and then failed can be undone again, too.
+- **Smart Tracking was off after you switched the mouse off and on**, on both mice, and the separate
+  lift-off and landing distances need it. The service now sets what you chose in Gillete again when
+  the mouse is back. If you turned Smart Tracking on with an earlier release, choose it once more.
+
+## Release 24 (2026-12-26)
+
+The changes to the V3's settings were tried on the real mouse before this was packaged. The
+ones to saved DPI, interrupted changes and the computer's sleep were not.
 
 ### Added
 
@@ -11,9 +42,6 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   tactile: **Wheel button uses** on Performance, or `gillete extras set --model v3
   --wheel-button-modes tactile,precision_tactile`. The mouse keeps the choice. It does not
   switch to a mode that the button skips, so the tray and the editor cannot choose it either.
-- **Separate lift-off and landing distances on the V2**, as Synapse has them: a lift-off distance of
-  2 to 26 and a lower landing distance of 1 to 25. They need Smart Tracking,
-  so choosing them turns it on.
 
 ### Fixed
 
@@ -48,14 +76,6 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   lower landing distance of 1 to 25. They need Smart Tracking, so choosing them turns it on.
 - **Turning the V3's Smart Tracking off** also set the lift-off distance to High, because the
   mouse does that by itself. Your distance is put back now.
-- **Smart Tracking could not be turned off on the V2**, and Gillete showed an error. The mouse confirms
-  the command and stays as it is until you switch it off and on. Gillete says so now, and leaves
-  Smart Tracking off after that. A change that turned it on and then failed can be undone again, too.
-- **Smart Tracking was off after you switched the mouse off and on**, on both mice, and the separate
-  lift-off and landing distances need it. The service now sets what you chose in Gillete again when
-  the mouse is back. If you turned Smart Tracking on with an earlier release, choose it once more.
-- **HyperShift went off while you held its button** when another window got the focus. A button that
-  switches workspaces on that layer worked once per hold. HyperShift stays on now until you let go.
 - **Settings the V3's wheel does not have** are no longer offered: the browsing mode, which the
   mouse confirmed but never kept, and buttons for the next or previous HyperScroll preset.
 
