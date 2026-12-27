@@ -148,9 +148,9 @@ class Controls:
         return ExtrasTransaction(self.io, path, self.snapshot.serial, mode=DRIVER_MODE, owner=SERVICE).apply(draft)
 
     def restore_sensor(self, settings) -> bool:
-        """Make the sensor settings again after the V2 was switched off, which turns Smart Tracking off.
+        """Make the sensor settings again after the mouse was switched off, which turns Smart Tracking off.
 
-        Nothing else turns it off, so while it is on, the mouse has what was chosen last.
+        While that is on, the mouse was not switched off and has what was chosen last.
         """
         if tracking_is_on(self.io):
             return False

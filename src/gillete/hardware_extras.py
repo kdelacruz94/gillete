@@ -13,12 +13,13 @@ Uses first-party Razer Synapse 4 protocol commands (Class 0x02, 0x0B and 0x15):
     asymmetric landing/lift-off pairs 1-2, 1-3, 2-3)
   - separate lift-off and landing distances (mode 4 of 0B:8B/0B, with the steps in 0B:85/05)
 
-Measured on 2026-12-26: the separate distances need Smart Tracking on both mice.
+Measured on 2026-12-26: the separate distances need Smart Tracking on both mice, and switching the mouse off and on
+turns that off, so the service sets both again (see sensor_to_restore).
 - The V3 rejects the asymmetric pairs, and turning Smart Tracking off sets its lift-off distance to high, whatever
   it was. A wheel mode that is not in use is acknowledged and not set, and taking the current one out of use makes
   the wheel go to another by itself.
 - The V2 acknowledges turning Smart Tracking off and leaves it on. Only switching the mouse off and on turns it off.
-  The separate distances stay but need it, so the service sets both again (see sensor_to_restore).
+  It keeps the separate distances over that.
 
 Wired V3 (0xE7) writes remain gated pending separate physical retention validation.
 """
@@ -306,7 +307,7 @@ class ExtrasDraft:
 
 
 def sensor_to_restore(draft: ExtrasDraft, view: dict, saved: dict) -> dict:
-    """The settings to make again after the V2 was switched off and on, given a change that was just made.
+    """The settings to make again after the mouse was switched off and on, given a change that was just made.
 
     Smart Tracking that is on because of another program is not among them until somebody chooses it here.
     """
@@ -441,7 +442,7 @@ class ExtrasTransaction(DraftWrite):
 
     def send(self, name, value):
         separate = name == 'lift_off_distance' and value[2] == SEPARATE_MODE
-        if separate:  # As Synapse does. The steps are rejected without it, and the V2 may have been switched off since.
+        if separate:  # As Synapse does. The steps are rejected without it, and the mouse may have been switched off since.
             super().send('smart_tracking', TRACKING_ON)
         super().send(name, value[:4] if name == 'lift_off_distance' else value)
         if separate and value[4:]:

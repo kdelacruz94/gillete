@@ -5,7 +5,7 @@ running) its own DPI buttons change the DPI stored on it. When "keep DPI" is
 on, the service remembers the last DPI set through Gillete (the editor or a
 mapped DPI button) and sets it again whenever a session starts.
 
-The V2 turns Smart Tracking off when it is switched off, and its separate lift-off and landing
+Both mice turn Smart Tracking off when they are switched off, and the separate lift-off and landing
 distances need that. What was chosen in Gillete is remembered and set again as well.
 
 Kept in its own file next to profiles.json, so the profile file's schema is

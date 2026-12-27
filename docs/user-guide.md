@@ -417,9 +417,9 @@ With separate distances the mouse stops tracking at the lift-off distance when y
 again at the landing distance when you put it down. The landing distance has to be the lower one. They
 need Smart Tracking: choosing them turns it on, and to turn it off choose low, medium or high.
 
-The V2 turns Smart Tracking off only when you switch the mouse itself off and on. Turn it off in Gillete
-first: otherwise the service turns it on again when the mouse is back, together with the separate
-distances, which need it. The lift-off setting itself is stored on the mouse.
+Both mice turn Smart Tracking off when you switch them off. The service turns it on again when the mouse
+is back, together with the separate distances, if that is what you chose in Gillete. On the V2 this is also
+the only way to turn it off: turn it off in Gillete first, then switch the mouse off and on.
 
 The button behind the V3's wheel steps through the three wheel modes when its assignment
 is **Cycle wheel mode**. To skip one, choose the others under **Wheel button uses**. The mouse then

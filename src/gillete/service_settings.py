@@ -7,7 +7,7 @@ import logging
 
 from .device_prefs import DevicePreferences
 from .durable import durable_json
-from .hardware_extras import ExtrasDraft, sensor_to_restore, TRACKING_STAYS, V2_PRODUCT
+from .hardware_extras import ExtrasDraft, sensor_to_restore, TRACKING_STAYS
 from .mapping_view import MODEL_NAMES
 from .power_controls import PowerDraft, max_battery_preset
 from .session_errors import already_saved
@@ -230,9 +230,8 @@ class SettingsCommands:
         with already_saved(READ_BACK, outcome):
             view = await session.read_extras()
         answer = {**view, 'outcome': outcome.get('status', 'applied')}
-        if session.device.product_id == V2_PRODUCT:
-            saved = self.preferences.sensor_target(model)
-            await self.save_if(self.preferences.remember_sensor(model, sensor_to_restore(draft, view, saved)))
-            if draft.smart_tracking is False and view.get('smart_tracking'):
-                answer['notice'] = TRACKING_STAYS
+        saved = self.preferences.sensor_target(model)
+        await self.save_if(self.preferences.remember_sensor(model, sensor_to_restore(draft, view, saved)))
+        if draft.smart_tracking is False and view.get('smart_tracking'):
+            answer['notice'] = TRACKING_STAYS
         return answer

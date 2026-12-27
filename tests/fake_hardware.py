@@ -152,6 +152,6 @@ class FakeHardwareIO:
         return False
 
     def switched_off_and_on(self):
-        """The V2 keeps the lift-off setting over this, separate steps included, but not Smart Tracking."""
+        """Both mice lose Smart Tracking. The V2 keeps the lift-off setting, separate steps included."""
         self.mode = 0
         self.state[(0x0B, 0x83)] = bytes((0, 4, 0))

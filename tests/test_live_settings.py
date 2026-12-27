@@ -181,12 +181,21 @@ def test_the_v2_gets_its_sensor_settings_again_after_it_was_switched_off(tmp_pat
     asyncio.run(check())
 
 
-def test_the_v3_keeps_its_sensor_settings_by_itself(tmp_path, monkeypatch):
+def test_the_v3_gets_its_sensor_settings_again_too_but_not_on_the_cable(tmp_path, monkeypatch):
     async def check():
-        async with taken_over(monkeypatch, tmp_path) as (ask, _, session):
-            assert 'notice' not in await ask('extras-apply', smart_tracking=False)
-            await ask('extras-apply', lift_off_distance='separate')
-            assert not session.sensor_target()
+        async with taken_over(monkeypatch, tmp_path) as (ask, mouse, session):
+            separate = (await ask('extras-apply', lift_off_steps=20, landing_steps=5))['lift_off_distance']
+            mouse.switched_off_and_on()
+            mouse.mode, mouse.state[0x0B, 0x8B] = 3, b'\0\4\1\1'  # Whether it keeps the separate distances is not known.
+            session.device.product_id, writes = 0xE7, len(mouse.writes)
+            await session.restore_sensor()
+            assert len(mouse.writes) == writes
+            session.device.product_id = 0xE8
+            await session.restore_sensor()
+            again = await ask('extras-read')
+            assert again['smart_tracking'] is True and again['lift_off_distance'] == separate
+            after = await ask('extras-apply', smart_tracking=False, lift_off_distance='low')
+            assert after['smart_tracking'] is False and 'notice' not in after and not session.sensor_target()
     asyncio.run(check())
 
 

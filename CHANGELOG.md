@@ -12,8 +12,8 @@ Releases are numbered by the Arch package release: `gillete --version` prints
   --wheel-button-modes tactile,precision_tactile`. The mouse keeps the choice. It does not
   switch to a mode that the button skips, so the tray and the editor cannot choose it either.
 - **Separate lift-off and landing distances on the V2**, as Synapse has them: a lift-off distance of
-  2 to 26 and a lower landing distance of 1 to 25. They need Smart Tracking, which the V2
-  turns off whenever you switch it off. The service sets both again when the mouse is back.
+  2 to 26 and a lower landing distance of 1 to 25. They need Smart Tracking,
+  so choosing them turns it on.
 
 ### Fixed
 
@@ -51,6 +51,9 @@ Releases are numbered by the Arch package release: `gillete --version` prints
 - **Smart Tracking could not be turned off on the V2**, and Gillete showed an error. The mouse confirms
   the command and stays as it is until you switch it off and on. Gillete says so now, and leaves
   Smart Tracking off after that. A change that turned it on and then failed can be undone again, too.
+- **Smart Tracking was off after you switched the mouse off and on**, on both mice, and the separate
+  lift-off and landing distances need it. The service now sets what you chose in Gillete again when
+  the mouse is back. If you turned Smart Tracking on with an earlier release, choose it once more.
 - **Settings the V3's wheel does not have** are no longer offered: the browsing mode, which the
   mouse confirmed but never kept, and buttons for the next or previous HyperScroll preset.
 

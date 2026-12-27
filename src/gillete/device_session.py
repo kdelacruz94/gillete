@@ -21,7 +21,7 @@ from .device_controls import Controls
 from .driver_mode import ModeLease, recover_leases
 from .engine import Engine
 from .hardware import inspect, transport
-from .hardware_extras import read_extras, V2_PRODUCT
+from .hardware_extras import read_extras
 from .hypershift import availability
 from .input_stream import InputStream
 from .journaled_write import by_itself
@@ -504,9 +504,9 @@ class DeviceSession(SessionOutcome):
         await self.restore_saved('DPI', put_back)
 
     async def restore_sensor(self):
-        """Make the sensor settings again after the V2 was switched off."""
-        if self.device.product_id != V2_PRODUCT or self.sensor_target is None or not self.sensor_target():
-            return
+        """Make the sensor settings again after the mouse was switched off."""
+        if self.sensor_target is None or not self.sensor_target() or self.device.product_id == 0xE7:
+            return  # On the cable they cannot be written yet.
 
         def put_back():
             target = self.sensor_target()  # As above.

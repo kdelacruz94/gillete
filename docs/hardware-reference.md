@@ -67,7 +67,7 @@ own checks. The guides themselves are not stored in the repository.
   lift-off and landing distances (mode 4, then both steps minus one with `0B:05`). The V3 rejects the
   V2's asymmetric pairs (mode 2). `0B:05` is rejected without Smart Tracking or in another mode. Reading it
   back (`0B:85`) puts the height of the single distance in front of the two steps. Turning **Smart
-  Tracking** off sets the distance to high. Synapse offers 2 to 26 and 1 to 25, starts at 13 and 12, and
+  Tracking** off sets the distance to high. Switching the mouse off turns it off too, and keeps a single distance. Synapse offers 2 to 26 and 1 to 25, starts at 13 and 12, and
   always turns Smart Tracking on. The mouse itself does not check that landing is the lower one.
 - **Lighting effects:** profile 1 is the stored effect. The V3 answers a read of it with a 0 in place of
   the 1. An effect written to profile 0 is not stored.
