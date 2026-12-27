@@ -397,10 +397,10 @@ extras` command read and change:
 
 | Setting | Command line | Mice |
 | --- | --- | --- |
-| Wheel mode: tactile, free spin or Smart-Reel | `--wheel-mode` | V3 |
-| Smart-Reel automatic switching and its threshold | `--smart-reel-auto`, `--smart-reel-level 1..5` | V3 |
+| Wheel mode: tactile, free spin or precision tactile (finer steps) | `--wheel-mode` | V3 |
+| Smart-Reel automatic switching and its sensitivity | `--smart-reel-auto`, `--smart-reel-level 0..4` | V3 |
 | Haptic scroll preset | `--scroll-stage` | V3 |
-| Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 1..5` | V3 |
+| Scroll acceleration and its level | `--scroll-accel`, `--scroll-accel-level 0..4` | V3 |
 | Haptic browsing mode | `--browsing-mode` | V3 |
 | Smart Tracking | `--smart-tracking` | both |
 | Lift-off distance, also with separate landing and lift-off | `--lift-off` | both |
@@ -409,6 +409,12 @@ extras` command read and change:
 gillete extras --model v3
 gillete extras set --model v3 --wheel-mode free_spin --lift-off low
 ```
+
+The button behind the V3's wheel steps through the three wheel modes when its assignment
+is **Cycle wheel mode**. Smart-Reel is not one of them but a setting of its own: it lets
+a tactile wheel spin freely while you scroll fast. The higher its sensitivity, the more easily
+the wheel lets go. Up to release 23 Gillete called precision tactile "Smart-Reel" by mistake;
+`--wheel-mode smart_reel` still selects it.
 
 A setting the mouse does not report stays greyed out and is never written. The
 V3's 2-, 6- and 12-button side plates are recognized when they are swapped; only

@@ -35,7 +35,7 @@ class FakeHardwareIO:
             (2, 0x96): bytes((1, 0)),                    # scroll accel off
             (2, 0x97): bytes((1, 0)),                    # Smart-Reel auto off (variable-length reply)
             (2, 0xA2): bytes((1, 2)),                    # scroll accel level 2
-            (2, 0xA3): bytes((1, 2)),                    # Smart-Reel threshold level 2
+            (2, 0xA3): bytes((1, 2)),                    # Smart-Reel sensitivity 2
             (0x15, 0x80): bytes((1, 1)),                 # standard preset
             (0x15, 0x87): bytes((1, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0)),
             (0x15, 0x88): bytes((0,)),                   # browsing mode off
@@ -83,6 +83,8 @@ class FakeHardwareIO:
             (0x0B, 0x03): (0x0B, 0x83),
             (0x0B, 0x0B): (0x0B, 0x8B),
         }
+        if (cat, op) in ((2, 0x22), (2, 0x23)) and payload[1] > 4:
+            raise DeviceStatusError(3)  # As the V3 does.
         if (cat, op) == (2, 0x17):
             self.state[(2, 0x97)] = payload[:2]
             return payload[:2]
